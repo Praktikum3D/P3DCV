@@ -122,6 +122,24 @@ if [[ -n "${CAMERA_AUG:-}" ]]; then
         "${EXTRA_ARGS[@]}"
     )
 fi
+# CAMERA_AUG_RANGES widens or narrows the bounds CAMERA_AUG draws from, as whitespace separated
+# triples of name, low and high, for example
+#   CAMERA_AUG_RANGES="pinhole 45 130 fisheye 110 215 ucm 110 215 alpha 0.25 0.95"
+# Whitespace rather than commas because sbatch --export cuts values at every comma, and one value
+# rather than one per bound because -s parses a single scalar; `normalize_aug_ranges` in
+# training/camera_augmentation.py reads this form and fills the rest from the defaults. Unset means
+# the bounds every run so far has drawn from, pinhole 60 to 120, fisheye and UCM 120 to 195,
+# alpha 0.3 to 0.9.
+if [[ -n "${CAMERA_AUG_RANGES:-}" ]]; then
+    if [[ -z "${CAMERA_AUG:-}" ]]; then
+        echo "WARNING: CAMERA_AUG_RANGES without CAMERA_AUG, no sample is resampled and the" \
+             "bounds do nothing" >&2
+    fi
+    EXTRA_ARGS=(
+        -s dataset.camera_aug_ranges "$CAMERA_AUG_RANGES"
+        "${EXTRA_ARGS[@]}"
+    )
+fi
 # LEARN_BETA=1 lets CAMERA_MODEL=eucm learn its beta. Unset keeps beta at exactly 1, which is the UCM.
 if [[ -n "${LEARN_BETA:-}" ]]; then
     EXTRA_ARGS=(

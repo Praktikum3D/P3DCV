@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -44,6 +44,21 @@ MODEL_CODES: Dict[str, int] = {"pinhole": 0, "fisheye": 1, "ucm": 2}
 
 DEFAULT_MIX: Dict[str, float] = {"pinhole": 0.25, "fisheye": 0.25, "ucm": 0.5}
 """Default share of each model. UCM carries the most weight because it is the training target."""
+
+DEFAULT_AUG_RANGES: Dict[str, Tuple[float, float]] = {
+    "pinhole": (60.0, 120.0),
+    "fisheye": (120.0, 195.0),
+    "ucm": (120.0, 195.0),
+    "alpha": (0.3, 0.9),
+}
+"""Bounds `sample_camera` draws from: a field of view in degrees per model, plus the UCM alpha.
+
+These are the values every run so far has used, so leaving them alone keeps those runs comparable.
+They are also exactly the range the evaluation harness tests, which puts the hardest test cameras
+on the edge of the training distribution; widening them is what `camera_aug_ranges` is for.
+"""
+
+_RANGE_KEYS: Tuple[str, ...] = ("pinhole", "fisheye", "ucm", "alpha")
 
 DEFAULT_SUPERSAMPLE = 2
 """Render at twice the output size and shrink with INTER_AREA.
@@ -368,28 +383,101 @@ def normalize_mix(mix: Optional[Dict[str, float]] = None) -> Dict[str, float]:
     return {k: w / total for k, w in weights.items()}
 
 
-def sample_camera(rng: np.random.Generator, mix: Optional[Dict[str, float]] = None) -> AugCamera:
-    """Draw one camera: a model from `mix`, then its field of view and alpha.
+AugRanges = Union[str, Mapping[str, Any]]
+"""What `camera_aug_ranges` accepts: a mapping key to (low, high), or the flat string form.
 
-    Ranges: pinhole 60 to 120 degrees, equidistant fisheye 120 to 195, UCM 120 to 195 with alpha
-    0.3 to 0.9. A UCM draw whose alpha cannot reach its field of view is redrawn, which is why the
-    alpha of a wide UCM camera is biased towards 0.5 and never close to 0.9.
+The string form exists because the only way a cluster job reaches `train.py` is `-s`, which parses
+one scalar, and because `sbatch --export` cannot carry a comma inside a value. So the bounds travel
+as whitespace separated triples, `"pinhole 45 130 fisheye 110 215 ucm 110 215 alpha 0.25 0.95"`.
+"""
+
+
+def _check_range(name: str, low: float, high: float) -> Tuple[float, float]:
+    if not (math.isfinite(low) and math.isfinite(high)):
+        raise ValueError(f"camera_aug_ranges[{name!r}] must be finite, got ({low}, {high})")
+    if low > high:
+        raise ValueError(f"camera_aug_ranges[{name!r}] is empty: low {low} is above high {high}")
+    if name == "alpha":
+        if not (0.0 <= low and high <= 1.0):
+            raise ValueError(f"camera_aug_ranges['alpha'] must stay inside [0, 1], got ({low}, {high})")
+    else:
+        if low <= 0.0:
+            raise ValueError(f"camera_aug_ranges[{name!r}] must be a positive field of view, got {low}")
+        if name == "pinhole" and high >= 180.0:
+            raise ValueError(f"a pinhole camera covers less than 180 degrees, got {high}")
+        if high > 360.0:
+            raise ValueError(f"camera_aug_ranges[{name!r}] must be at most 360 degrees, got {high}")
+    return float(low), float(high)
+
+
+def normalize_aug_ranges(ranges: Optional[AugRanges] = None) -> Dict[str, Tuple[float, float]]:
+    """Check drawing bounds and fill in `DEFAULT_AUG_RANGES` for everything not given.
+
+    `None` returns the defaults, so an unset `camera_aug_ranges` draws exactly as before.
+    """
+    chosen: Dict[str, Tuple[float, float]] = dict(DEFAULT_AUG_RANGES)
+    if ranges is None:
+        return chosen
+
+    if isinstance(ranges, str):
+        tokens = ranges.split()
+        if len(tokens) % 3 != 0:
+            raise ValueError(
+                "camera_aug_ranges as text needs triples of name, low and high, "
+                f"got {len(tokens)} words in {ranges!r}"
+            )
+        items = [(tokens[i], tokens[i + 1 : i + 3]) for i in range(0, len(tokens), 3)]
+    else:
+        items = list(ranges.items())
+
+    seen = set()
+    for name, bounds in items:
+        if name not in _RANGE_KEYS:
+            raise ValueError(f"unknown key in camera_aug_ranges: {name!r}, known are {list(_RANGE_KEYS)}")
+        if name in seen:
+            raise ValueError(f"camera_aug_ranges names {name!r} twice")
+        seen.add(name)
+        pair = list(bounds)
+        if len(pair) != 2:
+            raise ValueError(f"camera_aug_ranges[{name!r}] needs a low and a high, got {bounds!r}")
+        try:
+            low, high = float(pair[0]), float(pair[1])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"camera_aug_ranges[{name!r}] must be two numbers, got {bounds!r}") from exc
+        chosen[name] = _check_range(name, low, high)
+    return chosen
+
+
+def sample_camera(
+    rng: np.random.Generator,
+    mix: Optional[Dict[str, float]] = None,
+    ranges: Optional[AugRanges] = None,
+) -> AugCamera:
+    """Draw one camera: a model from `mix`, then its field of view and alpha from `ranges`.
+
+    Default ranges are `DEFAULT_AUG_RANGES`: pinhole 60 to 120 degrees, equidistant fisheye 120 to
+    195, UCM 120 to 195 with alpha 0.3 to 0.9. A UCM draw whose alpha cannot reach its field of
+    view is redrawn, which is why the alpha of a wide UCM camera is biased towards 0.5 and never
+    close to 0.9.
     """
     weights = normalize_mix(mix)
+    bounds = normalize_aug_ranges(ranges)
     names = list(MODEL_CODES)
     model = str(rng.choice(names, p=[weights[n] for n in names]))
 
     if model == "pinhole":
-        return AugCamera("pinhole", float(rng.uniform(60.0, 120.0)), None)
+        return AugCamera("pinhole", float(rng.uniform(*bounds["pinhole"])), None)
     if model == "fisheye":
-        return AugCamera("fisheye", float(rng.uniform(120.0, 195.0)), None)
+        return AugCamera("fisheye", float(rng.uniform(*bounds["fisheye"])), None)
 
     for _ in range(1000):
-        fov = float(rng.uniform(120.0, 195.0))
-        alpha = float(rng.uniform(0.3, 0.9))
+        fov = float(rng.uniform(*bounds["ucm"]))
+        alpha = float(rng.uniform(*bounds["alpha"]))
         if math.radians(fov) / 2.0 < ucm_theta_max(alpha):
             return AugCamera("ucm", fov, alpha)
-    raise RuntimeError("could not draw a valid UCM camera")
+    raise RuntimeError(
+        f"could not draw a valid UCM camera from fov {bounds['ucm']} and alpha {bounds['alpha']}"
+    )
 
 
 def remap_views(

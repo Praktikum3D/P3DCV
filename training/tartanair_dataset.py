@@ -20,7 +20,9 @@ from training.camera_augmentation import (
     FISH_SIZE,
     IDENTITY_FISHEYE,
     AugCamera,
+    AugRanges,
     map_fisheye_pixels,
+    normalize_aug_ranges,
     normalize_mix,
     remap_views,
     sample_camera,
@@ -263,6 +265,7 @@ class TartanAirDataset(Dataset):
         is_eval: bool = False,
         camera_augmentation: bool = False,
         camera_aug_mix: Optional[Dict[str, float]] = None,
+        camera_aug_ranges: Optional[AugRanges] = None,
         camera_aug_supersample: int = DEFAULT_SUPERSAMPLE,
         detect_lines: bool = False,
         line_detector: str = "auto",
@@ -284,6 +287,11 @@ class TartanAirDataset(Dataset):
         self.camera_augmentation = bool(camera_augmentation)
         self.camera_aug_supersample = max(1, int(camera_aug_supersample))
         self.camera_aug_mix = normalize_mix(camera_aug_mix) if self.camera_augmentation else None
+        # Checked here rather than at the first draw so a wrong bound fails before the job trains.
+        # `None` is the whole point of the default: it draws exactly what every run so far drew.
+        self.camera_aug_ranges = (
+            normalize_aug_ranges(camera_aug_ranges) if self.camera_augmentation else None
+        )
         if self.camera_augmentation and "fish" not in str(self.camera_name or ""):
             raise ValueError(
                 "dataset.camera_augmentation needs a fisheye source, set dataset.camera_name to "
@@ -470,7 +478,7 @@ class TartanAirDataset(Dataset):
         camera and the source frames it was drawn from.
         """
         rng = np.random.default_rng(random.getrandbits(63))
-        camera = sample_camera(rng, self.camera_aug_mix)
+        camera = sample_camera(rng, self.camera_aug_mix, self.camera_aug_ranges)
         frames = [self._load_native_image(record, frame_idx) for frame_idx in indices]
         images, data_mask, intr_px, alpha_true = remap_views(
             frames, camera, self.image_size, self.camera_aug_supersample

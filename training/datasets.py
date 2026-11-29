@@ -93,6 +93,7 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             is_eval=split == "eval",
             camera_augmentation=bool(dataset.get("camera_augmentation", False)),
             camera_aug_mix=dataset.get("camera_aug_mix"),
+            camera_aug_ranges=dataset.get("camera_aug_ranges"),
             camera_aug_supersample=int(dataset.get("camera_aug_supersample", DEFAULT_SUPERSAMPLE)),
             detect_lines=bool(dataset.get("detect_lines", False)),
             line_detector=str(dataset.get("line_detector", "auto")),
