@@ -405,7 +405,9 @@ def _check_range(name: str, low: float, high: float) -> Tuple[float, float]:
             raise ValueError(f"camera_aug_ranges[{name!r}] must be a positive field of view, got {low}")
         if name == "pinhole" and high >= 180.0:
             raise ValueError(f"a pinhole camera covers less than 180 degrees, got {high}")
-        if high > 360.0:
+        # Exclusive, because a full turn is not a camera: `fit_ucm_alpha` and the remap would only
+        # give up at the first draw, which is in a data loader worker halfway into a job.
+        if high >= 360.0:
             raise ValueError(f"camera_aug_ranges[{name!r}] must be at most 360 degrees, got {high}")
     return float(low), float(high)
 

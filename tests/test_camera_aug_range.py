@@ -78,7 +78,10 @@ def _draw(seed: int, count: int, **kwargs):
 
 @pytest.mark.parametrize("seed", sorted(REFERENCE_DRAWS))
 def test_the_default_bounds_draw_exactly_what_they_drew_before(seed):
-    for camera, (model, fov, alpha) in zip(_draw(seed, 12), REFERENCE_DRAWS[seed]):
+    drawn = _draw(seed, 12)
+    # Without this the zip below would silently compare a prefix and pass on a short draw.
+    assert len(drawn) == len(REFERENCE_DRAWS[seed]) == 12
+    for camera, (model, fov, alpha) in zip(drawn, REFERENCE_DRAWS[seed]):
         assert camera.model == model
         assert camera.fov_deg == fov, "bit identity, not closeness"
         assert camera.alpha == alpha
@@ -143,6 +146,8 @@ def test_a_partial_range_leaves_the_others_at_their_default():
         {"pinhole": (60.0, 185.0)},
         {"fisheye": (0.0, 195.0)},
         {"alpha": (0.3, 1.5)},
+        {"fisheye": (360.0, 360.0)},
+        {"ucm": (120.0, 400.0)},
         {"ucm": (120.0,)},
         "pinhole 45",
         "pinhole 45 ninety",
@@ -312,16 +317,42 @@ def test_ranges_without_the_augmentation_warn_instead_of_passing_silently(tmp_pa
     assert "CAMERA_AUG_RANGES without CAMERA_AUG" in log
 
 
-def test_the_dataset_takes_the_key_the_script_sets(tmp_path):
-    """The name in the script, the name in `training/datasets.py` and the dataset argument agree."""
-    import inspect
+def _build_from_config(root, ranges=None, extra=()):
+    """Go the way a job goes: `-s` pairs into `load_config`, then `build_dataset`."""
+    from train import load_config
+    from training.datasets import build_dataset
 
-    from training.datasets import build_dataset  # noqa: F401
-    from training.tartanair_dataset import TartanAirDataset
+    overrides = [
+        ("dataset.train_path", str(root)),
+        ("dataset.camera_name", "lcam_fish"),
+        ("dataset.camera_augmentation", "true"),
+        ("training.num_views", "2"),
+        ("training.num_input_views", "1"),
+        ("model.image_tokenizer.image_size", "32"),
+        *extra,
+    ]
+    if ranges is not None:
+        overrides.append(("dataset.camera_aug_ranges", ranges))
+    config = load_config(os.path.join(REPO, "config", "erayzer_train_tartanair.yaml"), overrides)
+    return build_dataset(config, split="train")
 
-    assert "camera_aug_ranges" in inspect.signature(TartanAirDataset.__init__).parameters
-    factory = inspect.getsource(sys.modules["training.datasets"])
-    assert 'camera_aug_ranges=dataset.get("camera_aug_ranges")' in factory
+
+def test_the_bounds_survive_the_whole_way_from_a_minus_s_pair_to_the_dataset(tiny_root):
+    wide = "pinhole 45 130 fisheye 110 215 ucm 110 215 alpha 0.25 0.95"
+    dataset = _build_from_config(tiny_root, wide)
+    assert dataset.camera_aug_ranges == {
+        "pinhole": (45.0, 130.0),
+        "fisheye": (110.0, 215.0),
+        "ucm": (110.0, 215.0),
+        "alpha": (0.25, 0.95),
+    }
+    assert _build_from_config(tiny_root).camera_aug_ranges == DEFAULT_AUG_RANGES
+
+
+@pytest.mark.parametrize("bad", ["pinhole 120 60", "pinhole 45 130 fishey 110 215", "pinhole 45"])
+def test_a_misspelled_bound_fails_when_the_dataset_is_built_not_mid_training(tiny_root, bad):
+    with pytest.raises(ValueError):
+        _build_from_config(tiny_root, bad)
 
 
 # And the whole way through: a dataset given bounds really draws inside them.

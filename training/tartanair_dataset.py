@@ -287,7 +287,9 @@ class TartanAirDataset(Dataset):
         self.camera_augmentation = bool(camera_augmentation)
         self.camera_aug_supersample = max(1, int(camera_aug_supersample))
         self.camera_aug_mix = normalize_mix(camera_aug_mix) if self.camera_augmentation else None
-        # Checked here rather than at the first draw so a wrong bound fails before the job trains.
+        # Checked here so a malformed or empty bound fails at construction rather than in a data
+        # loader worker. It does not check that a UCM field of view and alpha can ever be feasible
+        # together; that pair is only rejected at the first draw, where `sample_camera` gives up.
         # `None` is the whole point of the default: it draws exactly what every run so far drew.
         self.camera_aug_ranges = (
             normalize_aug_ranges(camera_aug_ranges) if self.camera_augmentation else None
