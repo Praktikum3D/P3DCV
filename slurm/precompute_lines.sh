@@ -26,10 +26,12 @@ CAMERA="${CAMERA:-lcam_fish}"
 SOURCE_SIZE="${SOURCE_SIZE:-0}"
 LINE_SAMPLES="${LINE_SAMPLES:-8}"
 LINE_MAX_COUNT="${LINE_MAX_COUNT:-32}"
-# Detector processes. The detection is one frame at a time and perfectly parallel, and a whole
-# environment is hours of single threaded work, so this is what decides whether the job is minutes
-# or a day. 0 lets the script take half the cores it can see.
-WORKERS="${WORKERS:-0}"
+# Detector processes. The detection is perfectly parallel, so this decides whether the job is
+# minutes or a day, but it also decides whether it survives: this cluster rejects --cpus-per-task
+# and --mem, so the job lives inside the partition's default allocation and cannot ask for more.
+# Sixteen workers blew through it and the job was OOM killed after 12 hours on its first archive.
+# Four is the safe default; raise it only with evidence about the allocation.
+WORKERS="${WORKERS:-4}"
 
 mkdir -p "$CACHE_DIR"
 

@@ -50,7 +50,34 @@ from training.line_cache import (  # noqa: E402
     write_cache,
 )
 from training.line_detection import DEFAULT_MAX_COUNT, DEFAULT_NUM_SAMPLES  # noqa: E402
-from training.tartanair_dataset import FISH_SIZE, _discover_trajectories  # noqa: E402
+
+DEFAULT_WORKERS = 4
+"""Detector processes. Low on purpose.
+
+This cluster rejects `--cpus-per-task` and `--mem`, so a job gets the partition's default
+allocation and cannot ask for more. Sixteen workers exceeded it and the job was killed with 41 out
+of memory events after 12 hours on its first archive. With torch kept out of the workers each one
+costs roughly a tenth of what it did, but the allocation is still whatever the partition hands out,
+so the default stays where it is safe and the knob stays for a machine whose limits are known.
+"""
+
+FISH_SIZE = 1000
+"""The `lcam_fish` source side. Hardcoded rather than imported from `training.tartanair_dataset`,
+which pulls in torch: see `discover`, and `training/line_cache.py` on why torch must stay out of
+this module. A test pins the two against each other."""
+
+
+def discover(data_path: str, camera_name: str):
+    """`_discover_trajectories`, imported only when the parent actually needs it.
+
+    The detector processes re-import this module, and `training.tartanair_dataset` imports torch,
+    numpy's full stack and the camera augmentation with it. Sixteen workers each paying that is
+    what the first precompute job was OOM killed for, on a partition where the allocation cannot be
+    raised. The workers never call this, so the import belongs inside it.
+    """
+    from training.tartanair_dataset import _discover_trajectories
+
+    return _discover_trajectories(data_path, camera_name=camera_name)
 
 
 def open_frame(archive: Optional[zipfile.ZipFile], entry: str) -> np.ndarray:
@@ -93,19 +120,6 @@ def frames_of(records, *, expect_size: Optional[int]) -> Iterator[Tuple[str, np.
             archive.close()
 
 
-def jobs_of(records) -> List[Tuple[Optional[str], str, str]]:
-    """`(archive_path, record_name, entry)` for every frame, the unit a worker process gets.
-
-    The frame itself is NOT passed: a decoded 1000 pixel frame is three megabytes, and shipping it
-    to a worker costs more than the worker saves. Each process opens the archive itself instead.
-    """
-    return [
-        (record.archive_path, record.name, entry)
-        for record in records
-        for entry in record.frame_entries
-    ]
-
-
 _WORKER: Dict[str, object] = {}
 """Per process state of the pool: the open archive and the header to detect with."""
 
@@ -144,36 +158,68 @@ def _worker_detect(job: Tuple[Optional[str], str, str]) -> Tuple[str, np.ndarray
     return frame_key(archive_path, record_name, entry), pixels
 
 
+class WorkerDied(RuntimeError):
+    """A detector process was killed, almost always by the out of memory killer."""
+
+
 def detect_in_parallel(
-    jobs: List[Tuple[Optional[str], str, str]],
+    records,
     header: CacheHeader,
     *,
     workers: int,
     expect_size: Optional[int],
-    progress_every: int,
+    label: str = "",
 ) -> List[Tuple[str, np.ndarray]]:
-    """`build_cache_for_frames` spread over a process pool, in the same order.
+    """`build_cache_for_frames` spread over worker processes, in exactly the serial order.
 
-    Detection of one frame does not depend on any other, so this is exactly the serial result;
-    `imap` with a chunk size keeps the order and the per task overhead low. At 1.2 seconds a frame
-    a whole TartanAir environment is hours of single threaded work and minutes of parallel work,
-    which is the difference between one job and a weekend.
+    Detection of one frame does not depend on any other, so the result is the serial list; a test
+    pins that. At 1.2 seconds a frame an environment is hours of single threaded work, which is the
+    difference between one job and a weekend.
+
+    Two things here are the scars of the first attempt, which ran 12 hours on one archive and was
+    killed with 41 out of memory events:
+
+    * `ProcessPoolExecutor` and not `multiprocessing.Pool`. A Pool whose worker is SIGKILLed waits
+      for a result that will never come and hangs until the job times out, which is how 12 hours of
+      queue time went nowhere. The executor notices the dead child and raises `BrokenProcessPool`,
+      which this turns into a `WorkerDied` naming the archive, so the job fails in minutes with a
+      message instead of silently sitting there.
+    * Progress per TRAJECTORY. An archive is hours; without a line between its start and its end a
+      stuck job and a working one look identical in the log.
     """
-    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool  # not re-exported before 3.11
 
     rows: List[Tuple[str, np.ndarray]] = []
     started = time.perf_counter()
-    context = mp.get_context("spawn")
-    # Big enough to amortize the per task handoff, small enough that every worker gets a share of a
-    # short archive; a fixed chunk of 8 would leave three of four processes idle on 16 frames.
-    chunksize = max(1, min(8, len(jobs) // max(workers * 4, 1)))
-    with context.Pool(workers, initializer=_worker_init, initargs=(header, expect_size)) as pool:
-        for i, row in enumerate(pool.imap(_worker_detect, jobs, chunksize=chunksize)):
-            rows.append(row)
-            if progress_every and (i + 1) % progress_every == 0:
+    total = sum(len(record.frame_entries) for record in records)
+    context = __import__("multiprocessing").get_context("spawn")
+    try:
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=context,
+            initializer=_worker_init,
+            initargs=(header, expect_size),
+        ) as pool:
+            for position, record in enumerate(records, start=1):
+                jobs = [(record.archive_path, record.name, entry) for entry in record.frame_entries]
+                # Chunked so the per task handoff is amortized but every worker still gets a share
+                # of a short trajectory; a fixed chunk would leave most of them idle on 16 frames.
+                chunksize = max(1, min(8, len(jobs) // max(workers * 4, 1)))
+                rows.extend(pool.map(_worker_detect, jobs, chunksize=chunksize))
                 elapsed = time.perf_counter() - started
-                print(f"    {i + 1}/{len(jobs)} frames, {elapsed / (i + 1):.3f} s per frame "
-                      f"wall clock, {elapsed / 60.0:.1f} min so far", flush=True)
+                print(
+                    f"    trajectory {position}/{len(records)} {record.name}: {len(jobs)} frames, "
+                    f"{len(rows)}/{total} done, {elapsed / max(len(rows), 1):.2f} s per frame wall "
+                    f"clock, {elapsed / 60.0:.1f} min so far",
+                    flush=True,
+                )
+    except BrokenProcessPool as error:
+        raise WorkerDied(
+            f"a detector process died while building {label or 'the cache'} "
+            f"({error}); this is almost certainly the out of memory killer, so lower --workers "
+            f"(it is {workers} here) and resubmit"
+        ) from error
     return rows
 
 
@@ -196,8 +242,10 @@ def main() -> None:
     parser.add_argument("--detector", default="auto", help="auto, lsd or hough")
     parser.add_argument("--no-chain", action="store_true", help="store raw detector segments, not chains")
     parser.add_argument("--overwrite", action="store_true", help="rebuild cache files that already exist")
-    parser.add_argument("--workers", type=int, default=0,
-                        help="detector processes, 0 for half the cores, 1 to stay single process")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                        help=f"detector processes, default {DEFAULT_WORKERS}, 1 to stay single "
+                             "process; raising it on a partition whose allocation you cannot "
+                             "control is how the first run was OOM killed")
     parser.add_argument("--limit-frames", type=int, default=0, help="stop each group after n frames, for a smoke test")
     parser.add_argument("--progress-every", type=int, default=200, help="print a line every n frames")
     args = parser.parse_args()
@@ -207,8 +255,8 @@ def main() -> None:
     )
     os.makedirs(cache_dir, exist_ok=True)
 
-    workers = int(args.workers) if args.workers > 0 else max(1, (os.cpu_count() or 2) // 2)
-    records = _discover_trajectories(args.data_path, camera_name=args.camera)
+    workers = max(1, int(args.workers))
+    records = discover(args.data_path, args.camera)
     if args.envs:
         wanted = tuple(args.envs)
         records = [
@@ -247,12 +295,9 @@ def main() -> None:
         )
         expect_size = None if args.source_size else FISH_SIZE
         group_started = time.perf_counter()
-        if workers > 1:
-            jobs = jobs_of(group_records)
-            if args.limit_frames:
-                jobs = jobs[: args.limit_frames]
-            rows = detect_in_parallel(jobs, header, workers=workers, expect_size=expect_size,
-                                      progress_every=args.progress_every)
+        if workers > 1 and not args.limit_frames:
+            rows = detect_in_parallel(group_records, header, workers=workers,
+                                      expect_size=expect_size, label=os.path.basename(path))
         else:
             stream = frames_of(group_records, expect_size=expect_size)
             if args.limit_frames:

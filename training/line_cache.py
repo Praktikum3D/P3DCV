@@ -37,6 +37,14 @@ with `torch.load(..., mmap=True)` and a worker pays only for the frames it actua
 rows of a frame are sorted longest first, which is what lets a reader with a smaller `max_count`
 truncate instead of re-detecting and still get bit for bit what the in step path would have found.
 
+Importing this module does not import torch
+-------------------------------------------
+Detection is numpy, OpenCV and PIL. Torch appears only in `write_cache` and `LineCache`, which run
+in the parent process, so both import it locally and the module itself stays torch free. That is
+not tidiness: `scripts/precompute_lines.py` spawns detector processes that re-import whatever the
+script imports, and sixteen processes each loading torch is what got the first precompute job OOM
+killed on the data partition, where the allocation cannot be raised.
+
 Validity
 --------
 The header carries the knobs, and a reader compares them against its own. A different `num_samples`
@@ -55,7 +63,6 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
-import torch
 
 from training.line_detection import (
     DEFAULT_MAX_COUNT,
@@ -213,6 +220,8 @@ def write_cache(path: str, header: CacheHeader, rows: Sequence[Tuple[str, np.nda
     to prevent and the hardest kind to notice. A leftover `.tmp` is harmless: nothing looks for that
     name, and the next attempt overwrites it.
     """
+    import torch  # the parent process alone converts and saves, see the module docstring
+
     keys = [str(key) for key, _ in rows]
     arrays = [np.asarray(p, dtype=np.float32).reshape(-1, header.num_samples, 2) for _, p in rows]
     counts = [len(a) for a in arrays]
@@ -251,6 +260,8 @@ class LineCache:
 
     @classmethod
     def load(cls, path: str) -> "LineCache":
+        import torch
+
         try:  # mmap keeps a worker's resident memory at the frames it actually reads
             payload = torch.load(path, map_location="cpu", mmap=True)
         except (TypeError, RuntimeError, ValueError):
@@ -278,7 +289,7 @@ class LineCache:
         start, stop = int(self.offsets[position]), int(self.offsets[position + 1])
         if max_count is not None and stop - start > int(max_count):
             stop = start + int(max_count)
-        return np.asarray(self.pixels[start:stop].to(torch.float32).numpy(), dtype=np.float32)
+        return np.asarray(self.pixels[start:stop].float().numpy(), dtype=np.float32)
 
 
 def build_cache_for_frames(

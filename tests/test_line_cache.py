@@ -294,12 +294,14 @@ def test_the_final_path_only_ever_holds_a_complete_file():
             seen["where"] = str(where)
             raise KeyboardInterrupt("killed mid write")
 
-        lc.torch.save = exploding_save
+        # Patched on torch itself, not on the module: `write_cache` imports torch locally now, so
+        # that it stays out of the detector processes, and picks it up from sys.modules per call.
+        torch.save = exploding_save
         try:
             with pytest.raises(KeyboardInterrupt):
                 write_cache(path, header, rows)
         finally:
-            lc.torch.save = real_save
+            torch.save = real_save
 
         assert seen["where"] == lc.temp_path_for(path), "the write did not go through a temp file"
         assert not os.path.exists(path), "an interrupted write left a file at the final path"
@@ -391,8 +393,6 @@ def test_the_parallel_precompute_equals_the_serial_one():
     records = _discover_trajectories(SAMPLE_ROOT, camera_name=CAMERA)
     header = CacheHeader(source_size=256, num_samples=8,
                          max_count=RAW_MAX_COUNT_FACTOR * 32, camera_name=CAMERA)
-    jobs = precompute_lines.jobs_of(records)
-    assert len(jobs) > 1
 
     serial = build_cache_for_frames(
         ((frame_key(r.archive_path, r.name, e), open_frame(r, i))
@@ -400,11 +400,100 @@ def test_the_parallel_precompute_equals_the_serial_one():
         header, log=lambda *a: None,
     )
     parallel = precompute_lines.detect_in_parallel(
-        jobs, header, workers=2, expect_size=None, progress_every=0
+        records, header, workers=2, expect_size=None
     )
     assert [key for key, _ in parallel] == [key for key, _ in serial]
     for (_, a), (_, b) in zip(serial, parallel):
         assert np.array_equal(a, b)
+
+
+def test_the_detector_processes_never_import_torch():
+    """The memory budget of the precompute job, pinned in a fresh interpreter.
+
+    Spawned workers re-import the script and everything it imports at module level. Torch is a few
+    hundred megabytes per process; sixteen of them exceeded the data partition's default allocation,
+    which this cluster does not let a job raise, and the run was killed with 41 OOM events after 12
+    hours. A subprocess is the only honest way to test this: in the pytest process torch is long
+    since imported by other tests.
+    """
+    import subprocess
+    import textwrap
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    probe = textwrap.dedent(
+        """
+        import sys
+        sys.path.insert(0, %r)
+        sys.path.insert(0, %r)
+        import precompute_lines  # the module a spawned worker re-imports
+        import training.line_cache, training.line_detection
+        assert "torch" not in sys.modules, sorted(m for m in sys.modules if m.startswith("torch"))
+        # and the detection itself still runs without it
+        import numpy as np
+        frame = np.zeros((64, 64, 3), dtype=np.uint8)
+        frame[20:40, 10:54] = 255
+        rows = training.line_cache.detect_source_lines(frame, source_size=64, num_samples=4)
+        assert rows.shape[1:] == (4, 2)
+        assert "torch" not in sys.modules, "detection pulled torch in"
+        print("clean")
+        """
+    ) % (root, os.path.join(root, "scripts"))
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert "clean" in done.stdout
+
+
+def test_the_hardcoded_source_size_matches_the_dataset():
+    """`precompute_lines` hardcodes FISH_SIZE to stay torch free; the two must not drift."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+    precompute_lines = pytest.importorskip("precompute_lines")
+    assert precompute_lines.FISH_SIZE == tad.FISH_SIZE
+
+
+def kill_myself(job):
+    """A detector task that dies the way the out of memory killer kills one. Module level, because
+    a spawned worker has to be able to import it by name."""
+    import signal
+
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+class OneFrameRecord:
+    """The minimum `detect_in_parallel` reads off a trajectory."""
+
+    archive_path = None
+    name = "suicide"
+    frame_entries = ("one",)
+
+
+def test_a_killed_detector_process_fails_loudly_instead_of_hanging():
+    """The failure that burned twelve hours: a worker is SIGKILLed and the parent waits forever.
+
+    `multiprocessing.Pool` has no way to notice, so it blocks on a result that will never arrive
+    until the job hits its wall clock limit. The executor raises `BrokenProcessPool`, and what is
+    pinned here is that a real killed process really does end this call, quickly, with a message
+    that names the archive and the knob to turn.
+    """
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+    precompute_lines = pytest.importorskip("precompute_lines")
+
+    import time as clock
+
+    header = CacheHeader(source_size=64, num_samples=4)
+    original = precompute_lines._worker_detect
+    precompute_lines._worker_detect = kill_myself  # pickled by name, so the child gets this one
+    started = clock.perf_counter()
+    try:
+        with pytest.raises(precompute_lines.WorkerDied) as caught:
+            precompute_lines.detect_in_parallel(
+                [OneFrameRecord()], header, workers=1, expect_size=None,
+                label="HongKong_Data_hard.pt",
+            )
+    finally:
+        precompute_lines._worker_detect = original
+    assert clock.perf_counter() - started < 60.0, "it hung rather than failing"
+    assert "HongKong_Data_hard.pt" in str(caught.value)
+    assert "--workers" in str(caught.value)
 
 
 def test_keys_and_file_names_do_not_depend_on_the_data_root():
