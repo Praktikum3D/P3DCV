@@ -16,7 +16,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Set
 
 import pytest
 
@@ -219,7 +219,42 @@ def test_absolute_manifest_entry_through_a_symlink_triggers(tmp_path: Path) -> N
     assert any("HongKong" in token for token in _non_path_tokens(str(excinfo.value)))
 
 
+def test_symlink_named_after_a_held_out_environment_triggers(tmp_path: Path) -> None:
+    """The guard fails closed in both directions, so the spelling counts even when the target is clean."""
+    real = tmp_path / "real"
+    _make_trajectory(real, "AmericanDiner")
+
+    links = tmp_path / "tartanair"
+    links.mkdir()
+    (links / "Office").symlink_to(real / "AmericanDiner", target_is_directory=True)
+    manifest = links / "train_envs.txt"
+    manifest.write_text(f"{links / 'Office'}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError) as excinfo:
+        _dataset(manifest, is_eval=False)
+
+    assert any("Office" in token for token in _non_path_tokens(str(excinfo.value)))
+
+
 # --- the default of the training launcher ------------------------------------------------------
+
+
+def _long_sleep_pids() -> Set[str]:
+    """Pids of running `sleep 600` processes, the background pruner of the training script."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return set()
+    pids: Set[str] = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if len(argv) >= 2 and Path(argv[0].decode("utf-8", "replace")).name == "sleep" and argv[1] == b"600":
+            pids.add(entry.name)
+    return pids
 
 
 def _resolved_train_path(tmp_path: Path, data_path: Optional[str] = None) -> str:
@@ -227,6 +262,11 @@ def _resolved_train_path(tmp_path: Path, data_path: Optional[str] = None) -> str
 
     This resolves the value the way the script does instead of matching its source text, so a later
     unconditional assignment to DATA_PATH cannot slip past the check.
+
+    The script starts a background loop around `sleep 600`. It is cut short three ways so that no
+    arrangement of it leaves a process behind unnoticed: a shell function, a `sleep` on PATH that
+    exits non zero for `command sleep`, and a check for new `sleep 600` processes afterwards that
+    catches even an absolute `/bin/sleep`.
     """
     stub_repo = tmp_path / "stub_repo"
     (stub_repo / "slurm").mkdir(parents=True)
@@ -243,7 +283,7 @@ def _resolved_train_path(tmp_path: Path, data_path: Optional[str] = None) -> str
                 'export PRETRAINED_DIR="$PROJECT_DIR/checkpoints/pretrained"',
                 "# Capture the final command instead of entering a container.",
                 f'in_container() {{ printf "%s\\n" "$@" > "{captured}"; }}',
-                "# Make the background pruner loop end at once so no sleep outlives the test.",
+                "# End the background pruner loop at once, see the docstring of the caller.",
                 "sleep() { return 1; }",
                 "",
             ]
@@ -251,13 +291,21 @@ def _resolved_train_path(tmp_path: Path, data_path: Optional[str] = None) -> str
         encoding="utf-8",
     )
 
+    shim_dir = tmp_path / "shim_bin"
+    shim_dir.mkdir()
+    shim_sleep = shim_dir / "sleep"
+    shim_sleep.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    shim_sleep.chmod(0o755)
+
     env = dict(os.environ)
     env.update({"REPO_DIR": str(stub_repo), "USER": "tester", "WANDB_PROJECT": "", "RUN_NAME": "pin-check"})
+    env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
     if data_path is not None:
         env["DATA_PATH"] = data_path
     else:
         env.pop("DATA_PATH", None)
 
+    sleepers_before = _long_sleep_pids()
     log = tmp_path / "script.log"
     with log.open("w", encoding="utf-8") as handle:
         result = subprocess.run(
@@ -267,6 +315,8 @@ def _resolved_train_path(tmp_path: Path, data_path: Optional[str] = None) -> str
             stderr=handle,
             timeout=120,
         )
+    leaked = _long_sleep_pids() - sleepers_before
+    assert not leaked, f"the script left background sleep processes behind: {sorted(leaked)}"
     assert result.returncode == 0, log.read_text(encoding="utf-8")
 
     command = captured.read_text(encoding="utf-8")
@@ -278,6 +328,13 @@ def _resolved_train_path(tmp_path: Path, data_path: Optional[str] = None) -> str
 def test_train_script_defaults_to_the_training_manifest(tmp_path: Path) -> None:
     """The default must be the manifest, never the directory that also holds the test split."""
     resolved = _resolved_train_path(tmp_path)
+
+    assert resolved == str(tmp_path / "project" / "data" / "tartanair" / "train_envs.txt")
+
+
+def test_train_script_falls_back_when_data_path_is_set_but_empty(tmp_path: Path) -> None:
+    """An exported but empty DATA_PATH must still land on the manifest, not on an empty path."""
+    resolved = _resolved_train_path(tmp_path, data_path="")
 
     assert resolved == str(tmp_path / "project" / "data" / "tartanair" / "train_envs.txt")
 

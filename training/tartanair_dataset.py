@@ -176,16 +176,21 @@ def _assert_no_held_out_environments(records: Sequence[_TrajectoryRecord], data_
     """Abort when a training trajectory lies in one of the held out environments.
 
     Whole path components are compared, never substrings, so a training environment such as
-    `RetroOffice` is not mistaken for the held out `Office`. Paths are resolved first, because an
-    absolute manifest entry keeps its own spelling and may be a symlink into a held out
-    environment.
+    `RetroOffice` is not mistaken for the held out `Office`.
+
+    Both spellings of a trajectory count, the one it was discovered under and the resolved one. An
+    absolute manifest entry keeps its own spelling, so only the resolved path catches a symlink
+    that points into a held out environment, while only the discovered path catches a backing
+    store that drops the environment name on the way, such as a flattened or content addressed
+    one. A guard has to fail closed in both directions.
     """
     blocked = {env: None for env in HELD_OUT_ENVIRONMENTS}
     for record in records:
-        location = str(Path(_record_location(record)).resolve())
-        for part in Path(location).parts:
-            if part in blocked and blocked[part] is None:
-                blocked[part] = location
+        discovered = Path(_record_location(record))
+        for candidate in (discovered, discovered.resolve()):
+            for part in candidate.parts:
+                if part in blocked and blocked[part] is None:
+                    blocked[part] = str(candidate)
 
     found = [(env, path) for env, path in blocked.items() if path is not None]
     if not found:
