@@ -21,7 +21,9 @@ source "${REPO_DIR:-/mnt/home/$USER/code/P3DCV}/slurm/common.sh"
 RUN_NAME="${RUN_NAME:-tartanair-finetune}"
 RUN_DIR="${RUN_DIR:-$RUNS_DIR/$RUN_NAME}"
 INIT_CKPT="${INIT_CKPT:-$PRETRAINED_DIR/erayzer_multi.pt}"
-DATA_PATH="${DATA_PATH:-$DATA_DIR/tartanair}"
+# The tartanair directory also holds the held out test environments, so the default must be the
+# manifest that lists the training environments, never the directory itself.
+DATA_PATH="${DATA_PATH:-$DATA_DIR/tartanair/train_envs.txt}"
 CAMERA="${CAMERA:-lcam_fish}"
 KEEP_CKPTS="${KEEP_CKPTS:-2}"
 
