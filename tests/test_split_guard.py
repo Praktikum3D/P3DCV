@@ -3,16 +3,20 @@
 Run from the repository root:
     pytest tests/test_split_guard.py
 
-No GPU and no real TartanAir data are needed; the trees below only have to be rich enough for
-`_discover_trajectories` to report a trajectory.
+No GPU and no real TartanAir data are needed. Both storage layouts of `docs/datasets/tartanair.md`
+are covered, the unpacked tree and the one `image_<camera>.zip` per environment and difficulty that
+the cluster actually trains on.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
+import zipfile
 from pathlib import Path
+from typing import List, Optional
 
 import pytest
 
@@ -33,8 +37,28 @@ def _make_trajectory(root: Path, environment: str, difficulty: str = "Data_hard"
     return root / environment
 
 
+def _make_archive(root: Path, environment: str, difficulty: str = "Data_hard", traj: str = "P000") -> Path:
+    """Create `root/<environment>/<difficulty>/image_<camera>.zip`, the layout used on the cluster."""
+    archive = root / environment / difficulty / f"image_{CAMERA}.zip"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if archive.exists() else "w"
+    with zipfile.ZipFile(archive, mode) as zf:
+        for i in range(2):
+            zf.writestr(f"{traj}/image_{CAMERA}/{i:06d}_{CAMERA}_image.png", b"")
+        zf.writestr(f"{traj}/pose_lcam_front.txt", "0 0 0 0 0 0 1\n0 0 0 0 0 0 1\n")
+    return archive
+
+
 def _dataset(path: Path, *, is_eval: bool) -> TartanAirDataset:
     return TartanAirDataset(str(path), camera_name=CAMERA, is_eval=is_eval)
+
+
+def _non_path_tokens(message: str) -> List[str]:
+    """Words of the message that are not filesystem paths, so example paths cannot satisfy a check."""
+    return [token for token in re.split(r"\s+", message) if "/" not in token]
+
+
+# --- the unpacked tree -------------------------------------------------------------------------
 
 
 def test_training_split_rejects_tree_containing_held_out_environment(tmp_path: Path) -> None:
@@ -45,9 +69,12 @@ def test_training_split_rejects_tree_containing_held_out_environment(tmp_path: P
         _dataset(tmp_path, is_eval=False)
 
     message = str(excinfo.value)
-    assert "HongKong" in message
-    assert "HongKong" in message.split("for example", 1)[1]  # the offending path is named too
-    assert "train_envs.txt" in message  # the way out is named too
+    # The environment must be named as a name, not merely be part of the example path.
+    assert any("HongKong" in token for token in _non_path_tokens(message)), message
+    # The offending path is named too.
+    assert any("HongKong" in token for token in re.split(r"\s+", message) if "/" in token), message
+    # And the way out.
+    assert "train_envs.txt" in message
 
 
 def test_eval_split_may_read_the_same_tree(tmp_path: Path) -> None:
@@ -66,6 +93,44 @@ def test_training_split_accepts_a_clean_tree(tmp_path: Path) -> None:
     dataset = _dataset(tmp_path, is_eval=False)
 
     assert len(dataset.trajectories) == 2
+
+
+# --- the zipped layout the cluster trains on ---------------------------------------------------
+
+
+def test_training_split_rejects_held_out_archive(tmp_path: Path) -> None:
+    _make_archive(tmp_path, "AmericanDiner")
+    _make_archive(tmp_path, "HongKong")
+
+    with pytest.raises(ValueError) as excinfo:
+        _dataset(tmp_path, is_eval=False)
+
+    message = str(excinfo.value)
+    assert any("HongKong" in token for token in _non_path_tokens(message)), message
+    assert f"image_{CAMERA}.zip" in message, message
+
+
+def test_eval_split_may_read_held_out_archives(tmp_path: Path) -> None:
+    _make_archive(tmp_path, "AmericanDiner")
+    _make_archive(tmp_path, "HongKong")
+
+    dataset = _dataset(tmp_path, is_eval=True)
+
+    assert len(dataset.trajectories) == 2
+    assert all(record.archive_path is not None for record in dataset.trajectories)
+
+
+def test_training_split_accepts_clean_archives(tmp_path: Path) -> None:
+    _make_archive(tmp_path, "AmericanDiner")
+    _make_archive(tmp_path, "RetroOffice")
+
+    dataset = _dataset(tmp_path, is_eval=False)
+
+    assert len(dataset.trajectories) == 2
+    assert all(record.archive_path is not None for record in dataset.trajectories)
+
+
+# --- whole components, not substrings ----------------------------------------------------------
 
 
 @pytest.mark.parametrize("environment", ["RetroOffice", "OfficeBuilding", "HongKongStreet", "RestaurantRow"])
@@ -88,6 +153,14 @@ def test_parent_directory_with_a_held_out_name_inside_it_is_not_held_out(tmp_pat
     assert len(dataset.trajectories) == 1
 
 
+# --- the list of held out environments ---------------------------------------------------------
+
+
+def test_held_out_environments_are_pinned() -> None:
+    """Pin the literal list, otherwise dropping an entry would only drop a parametrized case."""
+    assert HELD_OUT_ENVIRONMENTS == ("HongKong", "Office", "JapaneseAlley", "Restaurant")
+
+
 @pytest.mark.parametrize("environment", list(HELD_OUT_ENVIRONMENTS))
 def test_each_held_out_environment_triggers_on_its_own(tmp_path: Path, environment: str) -> None:
     root = tmp_path / environment.lower()
@@ -97,7 +170,10 @@ def test_each_held_out_environment_triggers_on_its_own(tmp_path: Path, environme
     with pytest.raises(ValueError) as excinfo:
         _dataset(root, is_eval=False)
 
-    assert environment in str(excinfo.value)
+    assert any(environment in token for token in _non_path_tokens(str(excinfo.value)))
+
+
+# --- the manifest route ------------------------------------------------------------------------
 
 
 def test_manifest_listing_a_held_out_environment_triggers(tmp_path: Path) -> None:
@@ -110,7 +186,7 @@ def test_manifest_listing_a_held_out_environment_triggers(tmp_path: Path) -> Non
     with pytest.raises(ValueError) as excinfo:
         _dataset(manifest, is_eval=False)
 
-    assert "Office" in str(excinfo.value)
+    assert any("Office" in token for token in _non_path_tokens(str(excinfo.value)))
 
 
 def test_manifest_without_held_out_environments_is_accepted(tmp_path: Path) -> None:
@@ -124,9 +200,89 @@ def test_manifest_without_held_out_environments_is_accepted(tmp_path: Path) -> N
     assert len(dataset.trajectories) == 2
 
 
-def test_train_script_defaults_to_the_training_manifest() -> None:
-    """Pin the default so it cannot quietly fall back to the directory holding every environment."""
-    script = (REPO_ROOT / "slurm" / "train_tartanair.sh").read_text(encoding="utf-8")
-    defaults = re.findall(r'^DATA_PATH="\$\{DATA_PATH:-(.*)\}"$', script, flags=re.MULTILINE)
+def test_absolute_manifest_entry_through_a_symlink_triggers(tmp_path: Path) -> None:
+    """Absolute manifest entries keep their own spelling, so the guard has to resolve them."""
+    real = tmp_path / "real"
+    _make_trajectory(real, "AmericanDiner")
+    _make_trajectory(real, "HongKong")
 
-    assert defaults == ["$DATA_DIR/tartanair/train_envs.txt"]
+    links = tmp_path / "links"
+    links.mkdir()
+    (links / "clean").symlink_to(real / "AmericanDiner" / "Data_hard", target_is_directory=True)
+    (links / "sneaky").symlink_to(real / "HongKong" / "Data_hard", target_is_directory=True)
+    manifest = links / "train_envs.txt"
+    manifest.write_text(f"{links / 'clean'}\n{links / 'sneaky'}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError) as excinfo:
+        _dataset(manifest, is_eval=False)
+
+    assert any("HongKong" in token for token in _non_path_tokens(str(excinfo.value)))
+
+
+# --- the default of the training launcher ------------------------------------------------------
+
+
+def _resolved_train_path(tmp_path: Path, data_path: Optional[str] = None) -> str:
+    """Run `slurm/train_tartanair.sh` with a stubbed environment and read back what it passes on.
+
+    This resolves the value the way the script does instead of matching its source text, so a later
+    unconditional assignment to DATA_PATH cannot slip past the check.
+    """
+    stub_repo = tmp_path / "stub_repo"
+    (stub_repo / "slurm").mkdir(parents=True)
+    project_dir = tmp_path / "project"
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    captured = tmp_path / "captured_command.txt"
+    (stub_repo / "slurm" / "common.sh").write_text(
+        "\n".join(
+            [
+                f'export PROJECT_DIR="{project_dir}"',
+                'export DATA_DIR="$PROJECT_DIR/data"',
+                f'export RUNS_DIR="{runs_dir}"',
+                'export PRETRAINED_DIR="$PROJECT_DIR/checkpoints/pretrained"',
+                "# Capture the final command instead of entering a container.",
+                f'in_container() {{ printf "%s\\n" "$@" > "{captured}"; }}',
+                "# Make the background pruner loop end at once so no sleep outlives the test.",
+                "sleep() { return 1; }",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env.update({"REPO_DIR": str(stub_repo), "USER": "tester", "WANDB_PROJECT": "", "RUN_NAME": "pin-check"})
+    if data_path is not None:
+        env["DATA_PATH"] = data_path
+    else:
+        env.pop("DATA_PATH", None)
+
+    log = tmp_path / "script.log"
+    with log.open("w", encoding="utf-8") as handle:
+        result = subprocess.run(
+            ["bash", str(REPO_ROOT / "slurm" / "train_tartanair.sh")],
+            env=env,
+            stdout=handle,
+            stderr=handle,
+            timeout=120,
+        )
+    assert result.returncode == 0, log.read_text(encoding="utf-8")
+
+    command = captured.read_text(encoding="utf-8")
+    match = re.search(r"-s dataset\.train_path (\S+)", command)
+    assert match is not None, command
+    return match.group(1)
+
+
+def test_train_script_defaults_to_the_training_manifest(tmp_path: Path) -> None:
+    """The default must be the manifest, never the directory that also holds the test split."""
+    resolved = _resolved_train_path(tmp_path)
+
+    assert resolved == str(tmp_path / "project" / "data" / "tartanair" / "train_envs.txt")
+
+
+def test_train_script_keeps_a_data_path_from_the_environment(tmp_path: Path) -> None:
+    resolved = _resolved_train_path(tmp_path, data_path="/somewhere/else/my_envs.txt")
+
+    assert resolved == "/somewhere/else/my_envs.txt"
