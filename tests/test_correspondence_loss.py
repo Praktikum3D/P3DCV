@@ -741,13 +741,21 @@ def test_a_pair_without_matches_does_not_drag_the_others_down():
     )
 
 
-def test_a_pair_of_views_sitting_on_one_point_is_zero_rather_than_a_nan():
+@pytest.mark.parametrize("offset", [0.0, 1e-7])
+def test_a_pair_of_views_sitting_on_one_point_is_zero_rather_than_a_nan(offset):
     """A vanishing baseline carries no epipolar constraint and t is undefined; the term has to say
-    zero and keep a finite gradient instead of normalising float noise."""
+    zero and keep a finite gradient instead of normalising float noise.
+
+    Both offsets matter. At exactly zero the normalisation clamp alone already gives a zero, so that
+    case proves nothing about `DEGENERATE_BASELINE`. At 1e-7 the clamp does not bite, the direction
+    comes out of a difference of two float32 numbers whose spacing at this magnitude is 2.4e-8, and
+    only the explicit guard keeps a meaningless residual out of the loss.
+    """
     result = scene("pinhole", v=2)
     result.image = torch.zeros(1, 1, 1, H, W)
     result.c2w_input = result.c2w_input.clone()
     result.c2w_input[0, 1, :3, 3] = result.c2w_input[0, 0, :3, 3]
+    result.c2w_input[0, 1, 0, 3] += offset
     result.c2w_input[0, 1, :3, :3] = result.c2w_input[0, 0, :3, :3]
     result.fxfycxcy_input = (result.fxfycxcy_input * torch.tensor([1.3, 1.3, 1.0, 1.0])
                              ).requires_grad_(True)
