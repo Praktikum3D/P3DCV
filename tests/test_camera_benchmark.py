@@ -53,6 +53,7 @@ from training.camera_augmentation import (  # noqa: E402
     fit_ucm_alpha,
     focal_for_fov,
     remap_views,
+    true_alpha,
     ucm_rho_norm,
     ucm_theta_max,
 )
@@ -707,7 +708,7 @@ def write_tartanair_tree(root, camera, frames, size):
 
 
 def run_benchmark(tmp_path, monkeypatch, camera_model="ucm", camera_set="remap", extra=(),
-                  alpha_spread=0.0):
+                  alpha_spread=0.0, model_factory=None):
     views = 4
     size = 32
     source = "lcam_fish" if camera_set == "remap" else "lcam_front"
@@ -716,8 +717,13 @@ def run_benchmark(tmp_path, monkeypatch, camera_model="ucm", camera_set="remap",
     holder = {}
 
     def fake_build_model(config, device, rank):
-        holder["model"] = FakeModel(
-            str(config.model.get("camera_model", "pinhole")), views, alpha_spread=alpha_spread
+        # `model_factory` is how a test puts a different stub in, with the camera model the config
+        # really carries and the view count the run really uses; without one this is the stub every
+        # test in this file was written against, built exactly as it was.
+        model_camera = str(config.model.get("camera_model", "pinhole"))
+        holder["model"] = (
+            FakeModel(model_camera, views, alpha_spread=alpha_spread) if model_factory is None
+            else model_factory(model_camera, views)
         )
         return holder["model"]
 
@@ -863,9 +869,10 @@ def test_a_plain_summary_differs_from_the_old_one_only_by_the_renderer_lines(tmp
     captured = {}
     inner = bench.summary_text
 
-    def recording(rows, header, baseline, samples=None):
-        captured.update(rows=rows, header=dict(header), baseline=baseline, samples=samples)
-        return inner(rows, header, baseline, samples)
+    def recording(rows, header, baseline, samples=None, mixed=None):
+        captured.update(rows=rows, header=dict(header), baseline=baseline, samples=samples,
+                        mixed=mixed)
+        return inner(rows, header, baseline, samples, mixed)
 
     monkeypatch.setattr(bench, "summary_text", recording)
     out_dir, _ = run_benchmark(tmp_path, monkeypatch)
@@ -985,6 +992,370 @@ def test_a_camera_per_view_parts_the_two_readings_in_the_table(tmp_path, monkeyp
     summary = open(os.path.join(str(spread_dir), "summary.txt"), encoding="utf-8").read()
     assert "the two readings of the predicted field of view" in summary
     assert "mean field of view error per view over 15 cameras" in summary
+
+
+# --- one test camera per view -------------------------------------------------------------------
+
+DEFAULT_SEED = 20261128
+"""The seed `--seed` defaults to, which is what `run_benchmark` runs at and what the mixture pins to."""
+
+
+def exact_cameras():
+    """The test cameras a UCM checkpoint can describe EXACTLY, which is what a floor test needs.
+
+    An equidistant fisheye is not one of them and that is a property of the camera models and not
+    of this benchmark: `true_alpha` of a fisheye camera is a least squares UCM fit, so even a model
+    that predicts that fit perfectly reads a field of view a little away from the true one. A test
+    that demanded zero there would be demanding that one camera model equal another. The pinhole
+    and UCM cameras have an exact UCM description (alpha 0 and alpha itself), so on those a perfect
+    estimator must read zero, and anything above zero is the measurement and not the estimator.
+    """
+    return [camera for camera in bench.test_cameras() if camera.model in ("pinhole", "ucm")]
+
+
+class PerfectModel(FakeModel):
+    """An oracle: it predicts exactly the camera every view was really resampled into.
+
+    This is the stub the metric floor is measured with. The benchmark does not hand the model its
+    intrinsics, so the oracle reads them off the remap itself, through a recorder wrapped around
+    `bench.remap_sample` (`perfect_truth`): whatever cameras the run chose, for whichever views, the
+    prediction IS the truth. The error the table then prints can only come from the measurement.
+
+    `target_views` makes the rendered views a subset of the views in a chosen order, which is what
+    `ERayZer._split_indices` really does. It matters here more than anywhere else: the camera of the
+    j-th RENDERED view sits at row `target_idx[j]` of the intrinsics, so a scoring that took j for
+    both numberings would compare one view's prediction against another view's camera and read a
+    large error off a perfect estimator.
+    """
+
+    def __init__(self, camera_model, views, truth, target_views=None):
+        super().__init__(camera_model, views)
+        self.truth = truth
+        self.target_views = target_views
+
+    def __call__(self, batch, fxfycxcy_override=None):
+        result = super().__call__(batch, fxfycxcy_override)
+        size = int(batch["image"].shape[-1])
+        cameras = self.truth["cameras"]
+        intr_px = self.truth["intr_px"]
+        width = {"ucm": 5, "eucm": 6}.get(self.camera_model, 4)
+        rows = []
+        for view, camera in enumerate(cameras):
+            row = [float(value) / size for value in intr_px[view].tolist()]
+            row += [float(true_alpha(camera)), 1.0][: max(0, width - 4)]
+            rows.append(row[:width])
+        result.fxfycxcy = torch.tensor(rows, dtype=torch.float32, device=result.render.device)
+        if self.target_views is not None:
+            idx = torch.tensor(list(self.target_views), device=result.render.device)
+            result.target_idx = idx[None]
+            result.target_image = result.target_image[:, idx]
+            result.render = result.render[:, idx]
+            result.c2w_target = result.c2w_target[:, idx]
+        chosen = result.target_idx[0].tolist()
+        result.fxfycxcy_target = torch.tensor(
+            [[[value * size for value in rows[view][:4]] + rows[view][4:] for view in chosen]],
+            dtype=torch.float32, device=result.render.device,
+        )
+        return result
+
+
+def perfect_truth(monkeypatch):
+    """Record what every pass was really drawn with, so the oracle above can predict it."""
+    truth = {}
+    inner = bench.remap_sample
+
+    def recording(frames, cameras, size, supersample):
+        images, valid, intr_px = inner(frames, cameras, size, supersample)
+        truth["cameras"] = list(cameras)
+        truth["intr_px"] = intr_px.detach().clone()
+        return images, valid, intr_px
+
+    monkeypatch.setattr(bench, "remap_sample", recording)
+    return truth
+
+
+def run_perfect(tmp_path, monkeypatch, extra=(), target_views=None):
+    truth = perfect_truth(monkeypatch)
+    names = ",".join(bench.camera_name(camera) for camera in exact_cameras())
+    return run_benchmark(
+        tmp_path, monkeypatch, camera_model="ucm",
+        extra=("--cameras", names, "--samples", "6", *extra),
+        model_factory=lambda camera_model, views: PerfectModel(
+            camera_model, views, truth, target_views
+        ),
+    )
+
+
+def test_a_perfect_estimator_measures_zero_error_on_mixed_cameras(tmp_path, monkeypatch):
+    """The promise of the mixed mode, and the one test this work is worth having for.
+
+    A model that predicts exactly the camera every view was drawn with has to read as exactly that
+    in the table. This project has already found a metric floor of 3.8 to 5.0 degrees once, on a
+    criterion whose limit is 5.0, and it was found this way: a perfect estimator read as several
+    degrees off because the metric averaged PARAMETERS over views whose cameras differed and
+    compared the result against a mean of the true fields of view. Neither mean belongs to a
+    camera, and the gap between them is a property of the curve (`predicted_camera_per_view`), not
+    of the model.
+
+    So the error here is zero to the digits the file is written with, on every row of a run whose
+    views really were drawn with different cameras. The sibling test
+    `test_averaging_the_parameters_over_mixed_views_is_the_floor_this_pins` shows what the number
+    would be under the reduction this one forbids.
+    """
+    out_dir, _ = run_perfect(tmp_path, monkeypatch, extra=("--mixed-cameras",))
+    rows = read_rows(out_dir)
+    assert rows, "the oracle has to be scored on something"
+    for row in rows:
+        assert float(row["fov_err"]) == pytest.approx(0.0, abs=1e-3), row["camera"]
+        assert float(row["fov_err_per_view"]) == pytest.approx(0.0, abs=1e-3), row["camera"]
+        assert float(row["alpha_err"]) == pytest.approx(0.0, abs=1e-6), row["camera"]
+        assert float(row["fov_pred_mean"]) == pytest.approx(float(row["fov_true"]), abs=1e-3)
+        assert int(row["fov_pass"]) == 1, row["camera"]
+        # The printed digits, not only the parsed float: a floor of a few thousandths would still
+        # be a floor, and the file is what a reader of the sieve table sees.
+        assert row["fov_err"] == "0.0000", row["camera"]
+        assert row["fov_err_per_view"] == "0.0000", row["camera"]
+
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    assert "mean field of view error over" in summary and "0.00 deg" in summary
+    assert "FAIL" not in summary
+
+
+def test_a_perfect_estimator_measures_zero_error_with_one_camera_per_sample(tmp_path, monkeypatch):
+    """The same oracle through the plain path, so the floor is pinned on both modes.
+
+    Without this the test above could pass on a mixed run and leave a floor sitting in the scoring
+    every other run of this benchmark goes through.
+    """
+    out_dir, _ = run_perfect(tmp_path, monkeypatch)
+    rows = read_rows(out_dir)
+    assert len(rows) == len(exact_cameras())
+    for row in rows:
+        assert row["fov_err"] == "0.0000", row["camera"]
+        assert row["fov_err_per_view"] == "0.0000", row["camera"]
+        assert float(row["alpha_err"]) == pytest.approx(0.0, abs=1e-6), row["camera"]
+
+
+def test_a_perfect_estimator_reads_zero_through_a_non_contiguous_view_split(tmp_path, monkeypatch):
+    """And with the rendered views a reordered subset, which is what the real model hands back.
+
+    The camera of the j-th rendered view is row `target_idx[j]` of the intrinsics, not row j. Taking
+    j for both numberings is the one mistake in this mode that a stub with every view as a target
+    view cannot catch, and it would show up as a large error on a perfect estimator, which is the
+    worst possible way to find it.
+    """
+    out_dir, _ = run_perfect(
+        tmp_path, monkeypatch, extra=("--mixed-cameras",), target_views=(3, 1)
+    )
+    rows = read_rows(out_dir)
+    assert rows
+    for row in rows:
+        assert row["fov_err"] == "0.0000", row["camera"]
+        assert row["alpha_err"][:8] == "0.000000", row["camera"]
+    # Two rendered views out of four, so half the estimates of the run above and no more.
+    assert sum(int(row["n_samples"]) for row in rows) == 2 * 6
+
+
+def test_a_deliberately_wrong_estimator_does_not_read_zero(tmp_path, monkeypatch):
+    """The negative control: the zero above is a measurement and not a constant.
+
+    `FakeModel` predicts one fixed camera whatever it is shown, which on a mixed run is wrong for
+    almost every view, and the table has to say so.
+    """
+    out_dir, _ = run_benchmark(
+        tmp_path, monkeypatch,
+        extra=("--cameras", ",".join(bench.camera_name(c) for c in exact_cameras()),
+               "--samples", "6", "--mixed-cameras"),
+    )
+    rows = read_rows(out_dir)
+    assert rows
+    assert max(float(row["fov_err"]) for row in rows) > 5.0
+
+
+def test_averaging_the_parameters_over_mixed_views_is_the_floor_this_pins():
+    """What the forbidden reduction would report for the oracle, in degrees, on one mixed sample.
+
+    The views are four different cameras and the prediction is each view's own camera, exactly.
+    Reading it per view gives the truth back. Averaging the PARAMETERS over the views first and
+    converting once gives a field of view that belongs to no view, and comparing it against the
+    mean of the true fields of view is the shape of the measurement that produced a floor of
+    several degrees in this project. The gap is asserted to be large, because a test that only
+    demanded "zero per view" would pass just as happily on a benchmark that never mixed anything.
+    """
+    size = 256
+    cameras = [
+        AugCamera("pinhole", 60.0), AugCamera("ucm", 130.0, 0.4),
+        AugCamera("ucm", 190.0, 0.62), AugCamera("ucm", 160.0, 0.8),
+    ]
+    rows = torch.tensor(
+        [
+            [focal_for_fov(c.model, c.fov_deg, size, c.alpha) / size] * 2
+            + [0.5, 0.5, float(bench.true_alpha(c))]
+            for c in cameras
+        ],
+        dtype=torch.float32,
+    )
+    true_mean = float(np.mean([c.fov_deg for c in cameras]))
+
+    per_view = bench.predicted_camera_per_view(rows, "ucm")["fov_pred_per_view"]
+    assert per_view == pytest.approx(true_mean, abs=1e-3), "every view read on its own is exact"
+
+    averaged, _ = bench.predicted_camera(rows, "ucm")
+    assert abs(averaged - true_mean) > 3.0, (
+        "the reduction this mode must not use reads a perfect estimator as degrees off"
+    )
+
+
+def test_the_mixed_assignment_is_drawn_from_the_seed_and_nothing_else():
+    """Reproducible, balanced, and the same run only longer when more samples are asked for."""
+    first = bench.mixed_assignment(12, 5, 4, 7)
+    assert first == bench.mixed_assignment(12, 5, 4, 7), "two runs of one seed are one assignment"
+    assert first != bench.mixed_assignment(12, 5, 4, 8), "and the seed really decides it"
+    assert bench.mixed_assignment(12, 9, 4, 7)[:5] == first, "a longer run contains the shorter one"
+    assert all(len(chosen) == 4 for chosen in first)
+
+    counts = {index: 0 for index in range(12)}
+    for chosen in bench.mixed_assignment(12, 10, 4, 7):
+        for index in chosen:
+            counts[index] += 1
+    assert max(counts.values()) - min(counts.values()) <= 1, (
+        "every camera is drawn equally often, so no row rests on one estimate while another rests "
+        "on ten"
+    )
+    assert all(len(set(chosen)) == len(chosen) for chosen in bench.mixed_assignment(12, 3, 4, 7)), (
+        "the views inside a sample are different cameras, which is what the mode exists for"
+    )
+
+
+def test_the_mixture_is_a_stream_of_its_own_and_does_not_move_the_frames(tmp_path, monkeypatch):
+    """Switching the option on must not change which frames are scored, or nothing is comparable."""
+    plain_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--samples", "3"))
+    mixed_dir, _ = run_benchmark(
+        tmp_path, monkeypatch, extra=("--samples", "3", "--mixed-cameras")
+    )
+
+    def frame_lines(out_dir):
+        text = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+        return [line.split(" cameras ")[0] for line in text.splitlines() if " frames [" in line]
+
+    assert frame_lines(plain_dir) == frame_lines(mixed_dir)
+    assert len(frame_lines(plain_dir)) == 3
+
+
+def test_the_assignment_that_ran_is_written_into_the_report(tmp_path, monkeypatch):
+    """A row of a mixed table cannot be read later without knowing which views went into it."""
+    out_dir, _ = run_benchmark(
+        tmp_path, monkeypatch, extra=("--samples", "6", "--mixed-cameras")
+    )
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    names = [bench.camera_name(camera) for camera in bench.test_cameras()]
+    expected = bench.mixed_assignment(len(names), 6, 4, DEFAULT_SEED)
+
+    assert "frames and the test camera of every view" in summary
+    for chosen in expected:
+        assert f"cameras {[names[index] for index in chosen]}" in summary
+    assert f"salt {bench.MIXED_SEED_SALT}" in summary
+    assert "mixed cameras." in summary
+    assert "n counts SINGLE VIEW estimates" in summary
+    assert "views drawn" in summary
+    assert "spread of the TRUE field of view" in summary
+    # The two error columns agree there because a record is one view, and the file has to say so:
+    # the sentence above them says they agree when the views share a camera, which is not the case.
+    assert "a record is ONE view" in summary
+
+
+def test_a_mixed_run_scores_one_record_per_rendered_view(tmp_path, monkeypatch):
+    """n_samples counts estimates there, and they add up to every rendered view of every sample."""
+    out_dir, model = run_benchmark(
+        tmp_path, monkeypatch, extra=("--samples", "6", "--mixed-cameras")
+    )
+    rows = read_rows(out_dir)
+    assert len(model.seen) == 6, "one forward pass per sample, not one per test camera"
+    assert sum(int(row["n_samples"]) for row in rows) == 6 * 4
+    names = [bench.camera_name(camera) for camera in bench.test_cameras()]
+    expected = {name: 0 for name in names}
+    for chosen in bench.mixed_assignment(len(names), 6, 4, DEFAULT_SEED):
+        for index in chosen:
+            expected[names[index]] += 1
+    for row in rows:
+        assert int(row["n_samples"]) == expected[str(row["camera"])], row["camera"]
+
+
+def test_a_camera_no_view_was_drawn_with_is_left_out_and_named(tmp_path, monkeypatch):
+    """A row of NaN reading FAIL would blame the checkpoint for a camera it was never shown."""
+    out_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--mixed-cameras",))
+    rows = read_rows(out_dir)
+    assert len(rows) == 4, "one sample of four views covers four of the fifteen cameras"
+    assert all(int(row["n_samples"]) == 1 for row in rows)
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    assert "cameras no rendered view was drawn with" in summary
+    assert "11 of 15" in summary
+    assert "nan" not in summary.lower().split("cameras no rendered view")[0].replace("\n", " ")
+
+
+def test_remapping_view_by_view_is_the_remap_of_the_whole_sample():
+    """The plain path through the new code is the old call, down to the tensors it returns."""
+    frames = [
+        np.full((FISH_SIZE, FISH_SIZE, 3), value, dtype=np.uint8) for value in (10, 120, 250)
+    ]
+    camera = AugCamera("ucm", 160.0, 0.62)
+    images, valid, intr, _ = remap_views(frames, camera, 64, supersample=1)
+    got_images, got_valid, got_intr = bench.remap_sample(frames, [camera] * 3, 64, 1)
+    assert torch.equal(got_images, images)
+    assert torch.equal(got_valid, valid)
+    assert torch.equal(got_intr, intr[None].expand(3, -1))
+
+
+def test_the_mask_follows_the_camera_of_each_view_once_they_differ():
+    """The scored pixel set is a property of the view as soon as the views differ.
+
+    Measured on the "valid" mask, where the difference is visible: the circle of "circle" is the
+    disc spanning the image width about the principal point, which every test camera shares by
+    construction (cx and cy are half the width for all of them), so the mode where a per view mask
+    could silently collapse into one is this one.
+    """
+    frame = np.full((FISH_SIZE, FISH_SIZE, 3), 128, dtype=np.uint8)
+    narrow, wide = AugCamera("pinhole", 60.0), AugCamera("ucm", 190.0, 0.8)
+    _, valid, intr = bench.remap_sample([frame, frame], [narrow, wide], 64, 1)
+    assert not torch.equal(valid[0], valid[1]), "a 60 degree pinhole and a 190 degree UCM differ"
+    mask = bench.scoring_mask(valid, intr, 64, 64, "valid")
+    assert mask.shape[0] == 2 and not torch.equal(mask[0], mask[1])
+    assert bench.scoring_mask(valid, intr, 64, 64, "circle").shape[0] == 2
+
+    # And with one camera for both views every row is the same mask, which is the reason the gather
+    # onto the rendered views changes no number in a plain run.
+    _, same_valid, same_intr = bench.remap_sample([frame, frame], [narrow, narrow], 64, 1)
+    same = bench.scoring_mask(same_valid, same_intr, 64, 64, "valid")
+    assert torch.equal(same[0], same[1])
+
+
+def test_the_mask_is_gathered_onto_the_rendered_views_and_not_sliced():
+    """The rendered views are a subset in their own order, so a prefix slice is the wrong mask."""
+    mask = torch.arange(4, dtype=torch.float32).reshape(4, 1, 1, 1)
+    got = bench.target_views_mask(mask, torch.tensor([[3, 1]]))
+    assert got.flatten().tolist() == [3.0, 1.0]
+    # One row for the whole sample is left alone, which is what a front set run hands in.
+    assert bench.target_views_mask(mask[:1], torch.tensor([[3, 1]])).shape[0] == 1
+    assert bench.target_views_mask(None, torch.tensor([[0]])) is None
+
+
+def test_the_mixed_mode_refuses_what_it_cannot_mean(tmp_path):
+    with pytest.raises(ValueError, match="needs --camera-set remap"):
+        bench.main(["--config", CONFIG, "--checkpoint", CONFIG, "--data", str(tmp_path),
+                    "--out-dir", str(tmp_path), "--camera-set", "front", "--mixed-cameras"])
+    with pytest.raises(ValueError, match="moves ONE focal length"):
+        bench.main(["--config", CONFIG, "--checkpoint", CONFIG, "--data", str(tmp_path),
+                    "--out-dir", str(tmp_path), "--mixed-cameras", "--refine"])
+    with pytest.raises(ValueError, match="every view would get the same one"):
+        bench.main(["--config", CONFIG, "--checkpoint", CONFIG, "--data", str(tmp_path),
+                    "--out-dir", str(tmp_path), "--mixed-cameras", "--cameras", "pinhole_090"])
+
+
+def test_the_mixed_option_is_passed_on_by_the_slurm_script():
+    """The option is only usable on the cluster if the job script forwards it."""
+    script = open(os.path.join(REPO_ROOT, "slurm", "camera_benchmark.sh"), encoding="utf-8").read()
+    assert 'MIXED_CAMERAS:-' in script and "--mixed-cameras" in script
+    assert "MIXED_CAMERAS=1" in script, "and it has to be named in the header so it can be found"
 
 
 # --- the optional refinement --------------------------------------------------------------------
@@ -1332,7 +1703,11 @@ def test_the_refinement_lines_are_the_source_pixels_mapped_into_the_test_camera(
     dataset, sample, frames, camera, images, valid, chains, size = line_source_fixture(
         tmp_path, monkeypatch
     )
-    got = bench.source_lines(dataset, sample, frames, camera, images, valid, torch.tensor([0, 1]))
+    # One camera per view, repeated here because this fixture draws every view with one camera;
+    # the signature takes a list because the mixed camera mode really does hand it several.
+    got = bench.source_lines(
+        dataset, sample, frames, [camera] * len(frames), images, valid, torch.tensor([0, 1])
+    )
     assert got.shape == (2, dataset.line_max_count, HORIZONTAL_CHAIN.shape[1], 2)
     for view, index in enumerate(sample.frames):
         expected, imaged = map_fisheye_pixels(chains[index], camera, size)
@@ -1354,9 +1729,11 @@ def test_the_lines_are_gathered_onto_the_input_views_and_not_sliced(tmp_path, mo
     dataset, sample, frames, camera, images, valid, chains, size = line_source_fixture(
         tmp_path, monkeypatch
     )
-    straight = bench.source_lines(dataset, sample, frames, camera, images, valid, torch.tensor([0, 1]))
+    straight = bench.source_lines(
+        dataset, sample, frames, [camera] * len(frames), images, valid, torch.tensor([0, 1])
+    )
     reversed_order = bench.source_lines(
-        dataset, sample, frames, camera, images, valid, torch.tensor([1, 0])
+        dataset, sample, frames, [camera] * len(frames), images, valid, torch.tensor([1, 0])
     )
     assert not torch.allclose(straight[0, 0], straight[1, 0]), "the two frames must differ at all"
     assert torch.equal(reversed_order[0], straight[1])
@@ -1368,7 +1745,7 @@ def test_the_lines_are_gathered_onto_the_input_views_and_not_sliced(tmp_path, mo
 
     # A single input view, which is the shape a prefix slice reproduces and the content it does not.
     only_second = bench.source_lines(
-        dataset, sample, frames, camera, images, valid, torch.tensor([1])
+        dataset, sample, frames, [camera] * len(frames), images, valid, torch.tensor([1])
     )
     assert only_second.shape[0] == 1
     assert torch.equal(only_second[0], straight[1])
@@ -1385,12 +1762,16 @@ def test_the_sharp_detection_cannot_be_undone_without_being_noticed(tmp_path, mo
 
     dataset.line_native_size = 512
     with pytest.raises(RuntimeError, match="resize it to 512"):
-        bench.source_lines(dataset, sample, frames, camera, images, valid, torch.tensor([0, 1]))
+        bench.source_lines(
+            dataset, sample, frames, [camera] * len(frames), images, valid, torch.tensor([0, 1])
+        )
 
     dataset.line_native_size = 0
     dataset.line_cache_dir = "/some/cache"
     with pytest.raises(RuntimeError, match="line cache is configured"):
-        bench.source_lines(dataset, sample, frames, camera, images, valid, torch.tensor([0, 1]))
+        bench.source_lines(
+            dataset, sample, frames, [camera] * len(frames), images, valid, torch.tensor([0, 1])
+        )
 
 
 def test_the_source_detection_runs_once_per_frame_and_not_once_per_camera():

@@ -18,6 +18,15 @@
 #   * remap (default): the 195 degree image_lcam_fish.zip of $ENV_NAME resampled to every test camera,
 #   * front: the real image_lcam_front.zip of $ENV_NAME as it is, a 90 degree pinhole.
 #
+# MIXED_CAMERAS=1 gives every VIEW of a sample its own test camera instead of building the whole
+# sample from one, and scores one record per rendered view against the camera that view was drawn
+# with. That is the only setting in which the table can say what a per view camera head is FOR; a
+# plain run can only say what it costs on a scene whose views share a lens. The assignment is pinned
+# by SEED and written into summary.txt. A row then rests on roughly SAMPLES times the view count
+# divided by the number of test cameras estimates, so raise SAMPLES by about that factor to keep the
+# rows as well supported as in a plain run. Without it nothing about the mode runs and the output is
+# the usual one, byte for byte.
+#
 # REFINE=1 switches on the per scene camera refinement before the scoring, which adds the columns
 # fov_pred_refined and fov_err_refined to cameras.csv. REFINE_STEPS, REFINE_IMAGE_WEIGHT and
 # REFINE_LOG_F_LIMIT override its settings; without REFINE nothing about it runs and the output is
@@ -32,6 +41,7 @@
 #   sbatch --export=ALL,RUN_NAME=erayzer-multi,CKPT=/mnt/projects/p3dcv/anycam/checkpoints/pretrained/erayzer_multi.pt,\
 #          CAMERA_MODEL=pinhole,ENV_NAME=HongKong slurm/camera_benchmark.sh
 #   sbatch --export=ALL,RUN_NAME=we-combo-aug-line,ENV_NAME=Restaurant,REFINE=1 slurm/camera_benchmark.sh
+#   sbatch --export=ALL,RUN_NAME=b90-perview,ENV_NAME=HongKong,MIXED_CAMERAS=1,SAMPLES=20 slurm/camera_benchmark.sh
 set -euo pipefail
 source "${REPO_DIR:-/mnt/home/$USER/code/P3DCV}/slurm/common.sh"
 
@@ -87,6 +97,10 @@ BENCH_ARGS=(
 if [[ -n "${FRONT_FOV:-}" ]]; then BENCH_ARGS+=(--front-fov "$FRONT_FOV"); fi
 if [[ -n "${BASELINE_CSV:-}" ]]; then BENCH_ARGS+=(--baseline-csv "$BASELINE_CSV"); fi
 if [[ -n "${CAMERAS:-}" ]]; then BENCH_ARGS+=(--cameras "$CAMERAS"); fi
+# One test camera per view, off unless MIXED_CAMERAS is set to something other than 0.
+if [[ -n "${MIXED_CAMERAS:-}" && "$MIXED_CAMERAS" != "0" ]]; then
+    BENCH_ARGS+=(--mixed-cameras)
+fi
 # The refinement, off unless REFINE is set to something other than 0.
 if [[ -n "${REFINE:-}" && "$REFINE" != "0" ]]; then
     BENCH_ARGS+=(--refine)

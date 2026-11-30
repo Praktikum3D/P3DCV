@@ -27,6 +27,19 @@ Output in `--out-dir`:
   and a header that names what drew the images (`RENDERER_FIELDS`),
 * `panel_<family>.png`, ground truth next to the rendering for every camera of one model family.
 
+`--mixed-cameras` changes what a SAMPLE is, and nothing else. Without it, and that is the default,
+every view of a sample is resampled into one test camera, which is the only shape this benchmark has
+ever had and the reason it cannot see what a per view camera head is for: a model that predicts one
+camera per scene and one that predicts a camera per view are asked the same question by a scene
+whose views share a lens, so the table can show what the per view head costs there and never what it
+buys. With the option, every view of a sample gets its OWN test camera out of the fixed list, pinned
+by `--seed` (`mixed_assignment`) and written into `summary.txt` view by view, and every rendered view
+is then scored as one estimate against the camera IT was drawn with. A row of `cameras.csv` is still
+one test camera; `n_samples` counts single view estimates of it instead of scenes. Nothing is
+averaged over views, which is the point: the five degree criterion is a criterion per estimate, and
+`fov_err` averaged over views of different cameras would compare one mean against several truths.
+The option is off by default and with it off the output is byte for byte what it was.
+
 `--refine` adds an optional stage between the forward pass and the scoring: the camera of every
 single sample is handed to the per scene refinement of `training/camera_refine.py` before it is
 measured, and the refined field of view is reported next to the predicted one (`REFINE_FIELDS`).
@@ -354,7 +367,7 @@ class SourceLineCache:
         return self.store[key]
 
 
-def source_lines(dataset, sample: Sample, frames, camera: AugCamera, images, valid, input_idx):
+def source_lines(dataset, sample: Sample, frames, cameras: Sequence[AugCamera], images, valid, input_idx):
     """The lines of the input views, found on the source frames and mapped into the test camera.
 
     This is the loader's own default path, `TartanAirDataset._detect_lines_on_source`, called rather
@@ -389,11 +402,12 @@ def source_lines(dataset, sample: Sample, frames, camera: AugCamera, images, val
     record = dataset.trajectories[sample.trajectory]
     views = int(images.shape[0])
     data_mask = None if valid is None else valid.expand(views, -1, -1, -1).cpu()
-    # One camera per view, repeated: the benchmark builds every view of a sample with the one test
-    # camera by construction, so the list is that camera `views` times. The loader is the one that
-    # can hand it genuinely different cameras per view, see `camera_aug_per_view_fraction`.
+    # One camera per view, which is the list the loader's own detector takes: it maps the source
+    # pixels into the image of the camera THAT view was drawn with, and a single camera would be a
+    # silent lie the moment the views stop sharing one. The caller passes the cameras of the pass,
+    # so the repeated list of the one camera case is built where the pass is built and not here.
     found = dataset._detect_lines_on_source(
-        images, data_mask, frames, [camera] * len(frames), record, sample.frames
+        images, data_mask, frames, list(cameras), record, sample.frames
     )
     # The gather, and it has to be a gather: with `training.random_split` the input views are a
     # random, non contiguous subset, so a prefix slice would line up the lines of one view with the
@@ -498,7 +512,12 @@ MASK_MODES = ("circle", "valid", "full")
 def scoring_mask(
     valid: Optional[torch.Tensor], fxfycxcy_px: torch.Tensor, h: int, w: int, mode: str
 ) -> Optional[torch.Tensor]:
-    """The pixels every checkpoint is scored on for one test camera, [1, 1, h, w] or None.
+    """The pixels every checkpoint is scored on, [n, 1, h, w] or None, one row per test camera.
+
+    `n` is one when the whole sample was drawn with one camera and one per VIEW once the views were
+    drawn with cameras of their own (`--mixed-cameras`), because the validity region and the image
+    circle are then properties of the view and no longer of the sample. `target_views_mask` is what
+    puts the rows on the views that are actually rendered.
 
     It depends on the TEST camera only, never on what a model predicted, which is what makes PSNR
     and SSIM of two models comparable at all. `valid` is the remap's own validity mask, 1 where the
@@ -517,8 +536,29 @@ def scoring_mask(
         return None
     if mode == "valid":
         return valid
-    disc = evaluate.image_circle_disc(fxfycxcy_px.reshape(1, -1), h, w)
+    # One row per camera handed in, which is one row for the sample and one row per view in the
+    # mixed camera mode; a [4] vector is the single camera case written the way it always was.
+    disc = evaluate.image_circle_disc(fxfycxcy_px.reshape(-1, int(fxfycxcy_px.shape[-1])), h, w)
     return disc if valid is None else valid * disc
+
+
+def target_views_mask(
+    mask: Optional[torch.Tensor], target_idx: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """The scoring mask of the views that are really rendered, gathered out of the per view mask.
+
+    `scoring_mask` builds one row per test camera of the sample. The render and the target images
+    cover the TARGET views only, a subset of the views that the model draws itself (`target_idx`),
+    so the rows have to be gathered onto exactly those views before anything is scored. It has to
+    be a gather and not a prefix slice for the reason `source_lines` gives for the lines: the target
+    views are not the first ones.
+
+    With one camera for the whole sample every row is the same mask and the gather changes no
+    number, which is why it runs in both modes rather than only in the mixed one.
+    """
+    if mask is None or int(mask.shape[0]) == 1:
+        return mask
+    return mask[target_idx[0].detach().to(mask.device)]
 
 
 # --- deterministic frame selection ----------------------------------------------------------------
@@ -564,6 +604,110 @@ def select_samples(
         frames = tuple(int(start + offset) for offset in np.linspace(0, reach, num_views, dtype=int))
         samples.append(Sample(trajectory, frames))
     return samples
+
+
+# --- one test camera per view -------------------------------------------------------------------
+
+MIXED_SEED_SALT = 20261130
+"""Second word of the seed the mixed camera assignment is drawn from, and it is a constant.
+
+The assignment has to be pinned as hard as the frames are, or two runs of one checkpoint would not
+produce the same table, and it has to be pinned SEPARATELY from them, or switching the option on
+would move the frames and a mixed run could no longer be compared against the plain run of the same
+seed. `np.random.default_rng([seed, MIXED_SEED_SALT])` is a different stream of the same seed, so
+both hold: `--seed` still decides everything, and `select_samples` draws from `default_rng(seed)`
+exactly as it did before this option existed.
+"""
+
+
+def mixed_assignment(
+    num_cameras: int, num_samples: int, num_views: int, seed: int
+) -> List[Tuple[int, ...]]:
+    """Which test camera every view of every sample is drawn with, as indices into the camera list.
+
+    Drawn from the seed and from nothing else (`MIXED_SEED_SALT`), so two runs of one checkpoint,
+    and a run of two checkpoints, see the identical mixture. The returned assignment is written into
+    `summary.txt` per sample and per view, because a row of the table cannot be read afterwards
+    without knowing which views went into it.
+
+    The stream is a concatenation of whole permutations of the camera list, chopped into blocks of
+    `num_views`. Two properties follow and both are the reason for it rather than drawing each view
+    independently:
+
+    * every camera is used equally often, up to one, so no row of the table ends up resting on one
+      estimate while another rests on ten,
+    * the views inside a sample are different cameras, except where a block straddles the end of a
+      permutation, which is what gives a per view camera head something to separate at all.
+
+    Lengthening the run only appends: the assignment of sample `n` does not depend on `num_samples`,
+    so a run with more samples contains the smaller run.
+    """
+    if int(num_cameras) < 1:
+        raise ValueError("the mixed camera mode needs at least one test camera to draw from")
+    if int(num_views) < 1:
+        raise ValueError("a sample has at least one view")
+    rng = np.random.default_rng([int(seed), MIXED_SEED_SALT])
+    pool: List[int] = []
+    needed = int(num_samples) * int(num_views)
+    while len(pool) < needed:
+        pool.extend(int(index) for index in rng.permutation(int(num_cameras)))
+    return [
+        tuple(pool[step * int(num_views): (step + 1) * int(num_views)])
+        for step in range(int(num_samples))
+    ]
+
+
+def remap_sample(
+    frames: Sequence[np.ndarray], cameras: Sequence[AugCamera], size: int, supersample: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Every view of one sample through ITS OWN test camera, one camera per frame.
+
+    Returns the images [v, 3, size, size], the validity mask [v, 1, size, size] and the intrinsics
+    [v, 4] in pixels, one row per view throughout, whether or not the cameras differ.
+
+    This is `TartanAirDataset._augmented_views` on its per view branch, the same expression for the
+    same reason: `remap_views` is called per frame rather than generalised, so the tables it builds
+    and the resampling it does are the tested ones. `_remap_tables` is memoised, so a sample whose
+    views share a camera builds one table and pays nothing for going through here.
+    """
+    if len(cameras) != len(frames):
+        raise ValueError(
+            f"one camera per view: {len(frames)} frames against {len(cameras)} cameras"
+        )
+    remapped = [
+        remap_views([frame], camera, int(size), int(supersample))
+        for frame, camera in zip(frames, cameras)
+    ]
+    images = torch.cat([item[0] for item in remapped], dim=0)
+    valid = torch.cat([item[1] for item in remapped], dim=0)
+    intr_px = torch.stack([item[2] for item in remapped], dim=0)
+    return images, valid, intr_px
+
+
+def sample_passes(
+    cameras: Sequence[AugCamera],
+    names: Sequence[str],
+    mixture: Optional[Sequence[Tuple[int, ...]]],
+    sample_number: int,
+    num_views: int,
+) -> List[Tuple[List[AugCamera], List[str]]]:
+    """The forward passes of one sample: the camera of every view and the row every view belongs to.
+
+    Without a mixture this is the benchmark as it always was: one pass per test camera, every view
+    of the pass drawn with that camera, and the pass is one scene of one camera whose single record
+    goes into that camera's row.
+
+    With a mixture there is ONE pass for the sample and every view is drawn with its own test
+    camera, so the pass is a scene of many cameras and every rendered view scores a record of its
+    own into the row of the camera IT was drawn with. That is the whole point of the mode: a
+    benchmark whose scenes each have one camera can show what a per view camera head costs in the
+    one camera case and can never show what it is for.
+    """
+    if mixture is None:
+        return [([camera] * int(num_views), [name] * int(num_views))
+                for camera, name in zip(cameras, names)]
+    chosen = mixture[int(sample_number)]
+    return [([cameras[index] for index in chosen], [names[index] for index in chosen])]
 
 
 # --- the run ---------------------------------------------------------------------------------------
@@ -614,6 +758,24 @@ against the old schema keeps working.
   over the SAMPLES of a test camera. A one camera per scene model has `fov_view_spread` exactly zero
   whatever its `fov_pred_std` is, and that is the number to look at before reading anything into the
   gap between the two error columns.
+
+Under `--mixed-cameras` the same columns are filled by the same expressions, read over one view at a
+time instead of over a scene, and that is what keeps them right there. A record is one rendered
+view, so `fov_err` and `fov_err_per_view` are the same number again, both of them the error of a
+single estimate against the camera that view really had; `n_samples` counts estimates; the two
+spreads stay the spread of the SCENE the estimate came from, since a single view has none, and the
+summary prints the spread of the TRUE fields of view next to them as the scale to read them
+against. What must never happen there is the obvious reduction, a mean of the predicted parameters
+over the views of a mixed sample against a mean of the true fields of view: both means belong to no
+camera, and a perfect estimator reads as degrees off. `tests` pins that a perfect estimator reads
+zero, see `test_a_perfect_estimator_measures_zero_error_on_mixed_cameras`.
+
+`psnr`, `ssim`, `mse` and `mask_fraction` are the one rendered view there, scored on that view's own
+mask, so they belong to the camera of the row like the rest. The three `RPA@` columns are the
+exception and cannot be made per view at all: a pose metric is a property of the SCENE, so every
+estimate of a sample carries the pose metric of that whole sample and a row averages it over the
+scenes its estimates came from. It is the same number it always was, attributed differently, and it
+is the one column of a mixed row that is not about that row's camera alone.
 """
 
 REFINE_FIELDS = [
@@ -874,8 +1036,15 @@ def summary_text(
     header: Dict[str, object],
     baseline_csv: Optional[str],
     samples: Optional[Sequence[str]] = None,
+    mixed: Optional[Dict[str, object]] = None,
 ) -> str:
-    """The table a human reads, with the pass or fail of the five degree criterion in it."""
+    """The table a human reads, with the pass or fail of the five degree criterion in it.
+
+    `mixed` is None for every run that builds each sample from one camera, and then this function
+    writes exactly the file it has always written. It carries the bookkeeping of `--mixed-cameras`
+    otherwise, see the block it feeds: how often each camera was drawn, how many estimates each row
+    really rests on, and what a row means once the views of a sample no longer share a camera.
+    """
     baseline = _baseline_index(baseline_csv)
     lines = ["camera benchmark"]
     for key, value in header.items():
@@ -956,6 +1125,60 @@ def summary_text(
             "spread WITHIN a sample, not fov_pred_std and alpha_pred_std, which are the scatter over "
             "the samples. At zero the two readings above are the same measurement"
         )
+        if mixed is not None:
+            # Otherwise the two columns agreeing while the spread is large reads as a contradiction
+            # of the sentence above it. With mixed cameras they agree for a different reason.
+            lines.append(
+                "with mixed cameras a record is ONE view, so the two columns are the same number "
+                "for a second reason as well, both of them read off a single view. The spread next "
+                "to them is still the spread of the SCENE that view came from, which is why it is "
+                "not zero"
+            )
+
+    if mixed is not None:
+        # What a row of the table above means once the views of a sample were drawn with different
+        # cameras. Without this block the table is unreadable afterwards: `n` counts something else
+        # than it does in a plain run, and the mixture itself is the only thing that says which
+        # views a row rests on.
+        lines.append("")
+        lines.append(
+            "mixed cameras. Every view of a sample was drawn with its own test camera, so a row is "
+            "one camera and n counts SINGLE VIEW estimates of it, not scenes. Every error in the "
+            "table is the error of one estimate against the camera that view really had, which is "
+            "what the five degree criterion asks for; nothing is averaged over views"
+        )
+        lines.append(
+            "the rows no longer see the same scenes, so two rows of one run are less comparable "
+            "than in a plain run. Two runs of one checkpoint and two checkpoints still see the "
+            "identical mixture, which is what the table is read for"
+        )
+        counts = dict(mixed.get("counts", {}))  # type: ignore[arg-type]
+        lines.append(f"{'camera':<18}{'views drawn':>13}{'estimates':>11}")
+        for row in rows:
+            name = str(row["camera"])
+            lines.append(f"{name:<18}{counts.get(name, 0):>13}{int(row['n_samples']):>11}")
+        # Drawn minus scored is the input and target split of the model, not a loss: a view that
+        # was an input view was still drawn with its camera, the model still had to read it, and
+        # only the rendered views can carry a psnr.
+        lines.append(
+            f"views drawn is every view of the mixture, estimates are the views the model rendered "
+            f"and scored, {sum(int(row['n_samples']) for row in rows)} of "
+            f"{sum(counts.values())} in all"
+        )
+        true_spread = mixed.get("true_spread", None)
+        lines.append(
+            "spread of the TRUE field of view over the views of a sample, mean "
+            + ("none" if true_spread is None else f"{float(true_spread):.2f}")
+            + " deg. This is the scale fov_view_spread above has to be read against, since that is "
+            "the spread the model PREDICTED over the same views"
+        )
+        uncovered = list(mixed.get("uncovered", []))  # type: ignore[arg-type]
+        if uncovered:
+            lines.append(
+                f"cameras no rendered view was drawn with, left out of the table rather than "
+                f"reported as failed, {len(uncovered)} of {len(rows) + len(uncovered)} "
+                f"({', '.join(uncovered)}). Raise --samples"
+            )
 
     refined = [row for row in rows if "fov_err_refined" in row]
     if refined:
@@ -1122,9 +1345,15 @@ def summary_text(
                 f"{float(other['fov_err']) - float(row['fov_err']):>11.3f}"
             )
     if samples:
-        # Written out so a second checkpoint can be shown to have been given the same input.
+        # Written out so a second checkpoint can be shown to have been given the same input. With
+        # mixed cameras the entries carry the camera of every view as well, because that assignment
+        # is the other half of the input and a row of the table cannot be read without it.
         lines.append("")
-        lines.append("frames, identical for every camera and every checkpoint at this seed")
+        lines.append(
+            "frames, identical for every camera and every checkpoint at this seed"
+            if mixed is None
+            else "frames and the test camera of every view, identical for every checkpoint at this seed"
+        )
         lines.extend(f"  {entry}" for entry in samples)
     return "\n".join(lines) + "\n"
 
@@ -1278,12 +1507,21 @@ def run_model(model, images, c2w, index, data_mask, device, amp_dtype, amp_enabl
         return model(batch, fxfycxcy_override=fxfycxcy_override)
 
 
-def image_scores(pred: torch.Tensor, target: torch.Tensor, mask) -> Dict[str, float]:
+def image_scores(
+    pred: torch.Tensor, target: torch.Tensor, mask, views: Optional[Sequence[int]] = None
+) -> Dict[str, float]:
     """mse, psnr, ssim and the scored fraction of one render [b, v, c, h, w] against its target.
 
     Both scorings of a refined run go through here, which is the point of it being a function: the
     refined render has to be measured by the identical expression on the identical pixels, or the
     difference between the two psnr columns would be partly the measurement rather than the camera.
+
+    `views` selects which of the RENDERED views the mean runs over, and None, the default, is all of
+    them, which is the number every run of this benchmark has reported. The mixed camera mode passes
+    one view at a time, because there the views of a sample were drawn with different cameras and a
+    psnr averaged over them would belong to no camera in the table. Everything else about the
+    expression is the same either way, down to `evaluate.image_metrics` being called once on the
+    whole render: a selection is a selection and not a second measurement.
     """
     if pred.shape != target.shape:
         raise RuntimeError(f"render {tuple(pred.shape)} and target {tuple(target.shape)} differ in shape")
@@ -1295,32 +1533,80 @@ def image_scores(pred: torch.Tensor, target: torch.Tensor, mask) -> Dict[str, fl
         )
     masks = None if mask is None else mask.to(pred.device, pred.dtype).expand(b * v, -1, h, w)
     metrics = evaluate.image_metrics(pred, target, masks)
-    mse = float(metrics["mse"].mean().item())
+
+    def reduced(key: str) -> float:
+        value = metrics[key]
+        return float((value if views is None else value[:, list(views)]).mean().item())
+
+    mse = reduced("mse")
     return {
         "mse": mse,
         "psnr": -10.0 * math.log10(max(mse, 1e-8)),
-        "ssim": float(metrics["ssim"].mean().item()),
-        "mask_fraction": float(metrics["mask_fraction"].mean().item()),
+        "ssim": reduced("ssim"),
+        "mask_fraction": reduced("mask_fraction"),
     }
 
 
-def score_sample(result, mask, camera_model, gt_c2w) -> Dict[str, float]:
-    """PSNR, SSIM, RPA and the predicted camera of one forward pass."""
+def score_sample(
+    result,
+    mask,
+    camera_model,
+    gt_c2w,
+    image_views: Optional[Sequence[int]] = None,
+    camera_views: Optional[Sequence[int]] = None,
+) -> Dict[str, float]:
+    """PSNR, SSIM, RPA and the predicted camera of one forward pass, over the views selected.
+
+    With both selectors None, which is every run that does not mix cameras, this is the record of
+    the whole sample and every expression in it is the one that produced every number in the log:
+    the image scores average over all rendered views and the camera is read off all views at once.
+
+    The two selectors are two different numberings and must not be swapped. `image_views` indexes
+    the TARGET views, the ones the render and the target images hold; `camera_views` indexes ALL
+    views, the numbering `fxfycxcy` is in. The model draws its target views as a subset of the
+    views (`target_idx`), so the camera of the j-th rendered view sits at row `target_idx[j]` of
+    the intrinsics, and taking j for both would read off the wrong view's camera.
+
+    One record per view is what `--mixed-cameras` scores, because there the views no longer share a
+    camera: a record over all of them would compare one averaged prediction against several
+    different true cameras, which is the reduction trap `predicted_camera_per_view` describes and
+    the reason the five degree criterion is a criterion per single estimate.
+
+    The two spreads always come from the WHOLE sample, whatever is selected. A single view has no
+    spread, and the number worth reading next to a per view estimate is how far the views of the
+    scene it came from disagreed, which is exactly what `train.view_spread` returns. The pose
+    metrics are the whole sample too, and for a stronger reason: a pose metric compares a set of
+    poses and one view has none, so a per view record carries the metric of its scene, see
+    CSV_FIELDS.
+    """
     pred = result.render.float().clamp(0, 1)
     target = result.get("target_image", None)
     if target is None:
         raise RuntimeError("the model returned no target_image, so there is nothing to score against")
-    scores = image_scores(pred, target.float(), mask)
-    fov_pred, alpha_pred = predicted_camera(result.fxfycxcy, camera_model)
+    scores = image_scores(pred, target.float(), mask, image_views)
+    intrinsics = result.fxfycxcy
+    selected = (
+        intrinsics if camera_views is None
+        else intrinsics.reshape(-1, int(intrinsics.shape[-1]))[list(camera_views)]
+    )
+    fov_pred, alpha_pred = predicted_camera(selected, camera_model)
     views = gt_c2w.shape[0]
     rpa = evaluate_camera_pose_metrics(gt_c2w.detach(), result.c2w[0, :views].detach().float())
+    # The second reading of the same intrinsics, see `predicted_camera_per_view`. Read here and
+    # not in `summarise_camera`, because the views of a sample exist only at this point. The field
+    # of view is read off the selected views and the spreads off all of them, see above; with
+    # nothing selected the two are the same call and the three numbers are what they always were.
+    whole = predicted_camera_per_view(intrinsics, camera_model)
     return {
         **scores,
         "fov_pred": fov_pred,
         "alpha_pred": alpha_pred,
-        # The second reading of the same intrinsics, see `predicted_camera_per_view`. Read here and
-        # not in `summarise_camera`, because the views of a sample exist only at this point.
-        **predicted_camera_per_view(result.fxfycxcy, camera_model),
+        "fov_pred_per_view": (
+            whole["fov_pred_per_view"] if camera_views is None
+            else predicted_camera_per_view(selected, camera_model)["fov_pred_per_view"]
+        ),
+        "fov_view_spread": whole["fov_view_spread"],
+        "alpha_view_spread": whole["alpha_view_spread"],
         **{key: float(value) for key, value in rpa.items()},
     }
 
@@ -1489,6 +1775,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--source-camera", default="lcam_fish", help="the camera the remap reads from")
     parser.add_argument("--cameras", default="", help="comma separated row names, empty means all")
     parser.add_argument("--no-data-mask", action="store_true", help="hide the test camera validity from the model")
+    parser.add_argument("--mixed-cameras", action="store_true",
+                        help="give every VIEW of a sample its own test camera instead of building "
+                             "the whole sample from one, and score one record per rendered view "
+                             "against the camera that view was drawn with; the assignment is "
+                             "pinned by --seed and written into summary.txt; off by default, and "
+                             "with it off this script writes exactly the bytes it wrote without "
+                             "the option")
     parser.add_argument("--baseline-csv", default="", help="a cameras.csv to report the difference against")
     parser.add_argument("--refine", action="store_true",
                         help="refine the camera of every sample before scoring it, report the "
@@ -1525,6 +1818,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
 
     remap = args.camera_set == "remap"
+    if args.mixed_cameras and not remap:
+        raise ValueError(
+            "--mixed-cameras gives every view its own test camera, and the test cameras are made "
+            "by resampling the fisheye source frames, so it needs --camera-set remap. The front "
+            "set is the one real camera the frames were taken with and cannot be mixed"
+        )
+    if args.mixed_cameras and args.refine:
+        raise ValueError(
+            "--refine moves ONE focal length for the whole scene (see refine_camera), which is "
+            "what a scene with one camera has. With --mixed-cameras the views really do have "
+            "different focal lengths, so a single factor would describe none of them and the "
+            "refined columns would be a number without a meaning. Run the two separately"
+        )
     source_camera = args.source_camera if remap else args.front_camera
     if remap and "fish" not in source_camera:
         raise ValueError(
@@ -1541,6 +1847,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         keep = [i for i, name in enumerate(names) if name in wanted]
         cameras = [cameras[i] for i in keep]
         names = [names[i] for i in keep]
+    if args.mixed_cameras and len(cameras) < 2:
+        raise ValueError(
+            f"--mixed-cameras draws a camera per view out of the test camera list, and this run "
+            f"has {len(cameras)} of them, so every view would get the same one. Widen --cameras"
+        )
 
     dataset = build_frame_source(config, args.data, source_camera, args.span)
     num_views = int(config.training.num_views)
@@ -1555,8 +1866,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     out_dir = os.path.abspath(os.path.expanduser(args.out_dir))
     os.makedirs(out_dir, exist_ok=True)
 
+    # Which test camera every view of every sample is drawn with, or None for one camera per sample,
+    # which is what every run of this benchmark has done and what it still does by default. Drawn
+    # here, once, from the seed alone, so it is in hand before the first forward pass and can be
+    # written into the report whatever happens later, see `mixed_assignment`.
+    mixture = (
+        mixed_assignment(len(cameras), len(samples), num_views, args.seed)
+        if args.mixed_cameras else None
+    )
+
     records: Dict[str, List[Dict[str, float]]] = {name: [] for name in names}
     panels: Dict[str, List[Tuple[str, torch.Tensor, torch.Tensor]]] = {}
+    panel_names: set = set()
     refine_seconds: List[float] = []
     rescore_seconds: List[float] = []
     rebuild_seconds: List[float] = []
@@ -1593,17 +1914,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             frames, gt_c2w, index = sample_batch(dataset, sample, device)
         else:
             images_front, intr_px_front, gt_c2w, index = front_batch(dataset, sample, device)
-        for camera, name in zip(cameras, names):
+        for view_cameras, view_rows in sample_passes(
+            cameras, names, mixture, sample_number, num_views
+        ):
             if remap:
-                images, valid, intr_px, _ = remap_views(frames, camera, size, args.supersample)
+                images, valid, intr_px = remap_sample(frames, view_cameras, size, args.supersample)
                 images = images.to(device)
-                valid = valid[:1]
             else:
                 images, valid, intr_px = images_front, None, intr_px_front
             # From the images, not from the config: ERayZer renders at the resolution it is fed, and
             # the resize of the real pinhole frames is what finally decides that resolution.
             height = width = int(images.shape[-1])
-            mask = scoring_mask(valid, intr_px, height, width, args.mask)
+            # One mask row per view, gathered onto the views the model really renders once they are
+            # known. With one camera for the sample every row is the same mask and the gather
+            # changes no number, see `target_views_mask`.
+            view_masks = scoring_mask(valid, intr_px, height, width, args.mask)
             result = run_model(
                 model,
                 images,
@@ -1614,68 +1939,105 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 amp_dtype,
                 amp_enabled,
             )
-            records[name].append(score_sample(result, mask, camera_model, gt_c2w))
-            if sample_number == 0:
-                panels.setdefault(camera.model, []).append(
-                    (name, result.target_image[0, 0].float(), result.render[0, 0].float())
+            mask = target_views_mask(view_masks, result.target_idx)
+            # What this pass contributes, and it is the one place the two modes part. One camera for
+            # the whole sample is ONE record over all its rendered views, the record every run of
+            # this benchmark has written. Mixed cameras are one record PER rendered view, each read
+            # off the camera that view was drawn with and filed under that camera's row, because
+            # the views of the pass no longer share a truth that a mean could be compared against.
+            if mixture is None:
+                scored = [(view_rows[0], view_cameras[0], 0, None, None)]
+            else:
+                scored = [
+                    (view_rows[int(view)], view_cameras[int(view)], image_view,
+                     (image_view,), (int(view),))
+                    for image_view, view in enumerate(result.target_idx[0].tolist())
+                ]
+            for name, camera, image_view, image_views, camera_views in scored:
+                records[name].append(
+                    score_sample(result, mask, camera_model, gt_c2w, image_views, camera_views)
                 )
-            extra = ""
-            if args.refine:
-                started = time.perf_counter()
-                fov_refined, outcome = refine_prediction(
-                    result,
-                    camera_model,
-                    config,
-                    steps=args.refine_steps,
-                    image_weight=args.refine_image_weight,
-                    log_f_limit=args.refine_log_f_limit,
-                    line_pixels=(
-                        source_lines(dataset, sample, frames, camera, images, valid,
-                                     result.input_idx[0])
-                        if remap else None
-                    ),
-                    name=f"{name} #{sample_number}",
-                )
-                records[name][-1]["fov_refined"] = fov_refined
-                # Counted, not only printed: a sample with no lines was not refined at all, and a
-                # table of unchanged cameras would otherwise read as "refinement does not help".
-                # The trust region is the same kind of trap from the other side, a camera stopped
-                # at the boundary rather than one that converged there, so it is carried too.
-                records[name][-1]["refine_lines"] = outcome.num_lines
-                records[name][-1]["refine_hit_limit"] = int(outcome.hit_focal_limit)
-                refine_seconds.append(time.perf_counter() - started)
-                # And the second half: the same target views, the same mask, the refined camera.
-                started = time.perf_counter()
-                records[name][-1].update(
-                    rescore_refined(result, renderer, outcome, mask, camera_model, beyond_90)
-                )
-                rescore_seconds.append(time.perf_counter() - started)
-                # And the third: the same images through the model again, with the refined camera
-                # built into the scene instead of applied to a finished one.
-                started = time.perf_counter()
-                records[name][-1].update(
-                    rebuild_with_refined(
-                        model, result, outcome, mask, images, gt_c2w, index,
-                        None if (args.no_data_mask or valid is None) else valid,
-                        device, amp_dtype, amp_enabled,
+                # The first time a row is scored, rather than the first sample: a mixed run covers
+                # only some of the cameras in its first sample and still gets a panel row for each
+                # of them. With one camera per sample that first time IS sample zero, camera by
+                # camera and in order, so the panels of a plain run are the ones it always drew.
+                if name not in panel_names:
+                    panel_names.add(name)
+                    panels.setdefault(camera.model, []).append(
+                        (name, result.target_image[0, image_view].float(),
+                         result.render[0, image_view].float())
                     )
+                extra = ""
+                if args.refine:
+                    started = time.perf_counter()
+                    fov_refined, outcome = refine_prediction(
+                        result,
+                        camera_model,
+                        config,
+                        steps=args.refine_steps,
+                        image_weight=args.refine_image_weight,
+                        log_f_limit=args.refine_log_f_limit,
+                        line_pixels=(
+                            source_lines(dataset, sample, frames, view_cameras, images, valid,
+                                         result.input_idx[0])
+                            if remap else None
+                        ),
+                        name=f"{name} #{sample_number}",
+                    )
+                    records[name][-1]["fov_refined"] = fov_refined
+                    # Counted, not only printed: a sample with no lines was not refined at all, and
+                    # a table of unchanged cameras would otherwise read as "refinement does not
+                    # help". The trust region is the same kind of trap from the other side, a
+                    # camera stopped at the boundary rather than one that converged there, so it is
+                    # carried too.
+                    records[name][-1]["refine_lines"] = outcome.num_lines
+                    records[name][-1]["refine_hit_limit"] = int(outcome.hit_focal_limit)
+                    refine_seconds.append(time.perf_counter() - started)
+                    # And the second half: the same target views, the same mask, the refined camera.
+                    started = time.perf_counter()
+                    records[name][-1].update(
+                        rescore_refined(result, renderer, outcome, mask, camera_model, beyond_90)
+                    )
+                    rescore_seconds.append(time.perf_counter() - started)
+                    # And the third: the same images through the model again, with the refined
+                    # camera built into the scene instead of applied to a finished one.
+                    started = time.perf_counter()
+                    records[name][-1].update(
+                        rebuild_with_refined(
+                            model, result, outcome, mask, images, gt_c2w, index,
+                            None if (args.no_data_mask or valid is None) else valid,
+                            device, amp_dtype, amp_enabled,
+                        )
+                    )
+                    rebuild_seconds.append(time.perf_counter() - started)
+                    extra = (
+                        f" refined {fov_refined:7.2f} ({outcome.num_lines} lines, "
+                        f"{refine_seconds[-1]:.1f} s"
+                        + (", at the focal length limit)" if outcome.hit_focal_limit else ")")
+                        + f" psnr {records[name][-1]['psnr_refined']:6.2f}"
+                        + f" rebuilt {records[name][-1]['psnr_rebuilt']:6.2f}"
+                    )
+                print(
+                    f"[{sample_number + 1}/{len(samples)}] {name:<18} "
+                    f"fov {records[name][-1]['fov_pred']:7.2f} true {camera.fov_deg:7.2f} "
+                    f"psnr {records[name][-1]['psnr']:6.2f}{extra}",
+                    flush=True,
                 )
-                rebuild_seconds.append(time.perf_counter() - started)
-                extra = (
-                    f" refined {fov_refined:7.2f} ({outcome.num_lines} lines, "
-                    f"{refine_seconds[-1]:.1f} s"
-                    + (", at the focal length limit)" if outcome.hit_focal_limit else ")")
-                    + f" psnr {records[name][-1]['psnr_refined']:6.2f}"
-                    + f" rebuilt {records[name][-1]['psnr_rebuilt']:6.2f}"
-                )
-            print(
-                f"[{sample_number + 1}/{len(samples)}] {name:<18} "
-                f"fov {records[name][-1]['fov_pred']:7.2f} true {camera.fov_deg:7.2f} "
-                f"psnr {records[name][-1]['psnr']:6.2f}{extra}",
-                flush=True,
-            )
 
     rows = [summarise_camera(camera, name, records[name]) for camera, name in zip(cameras, names)]
+    uncovered: List[str] = []
+    if mixture is not None:
+        # A camera that never landed on a rendered view has no estimate at all, and a row of NaN
+        # reading FAIL would say the checkpoint missed a camera it was never asked about. The names
+        # are reported in the mixed block of the summary instead. A plain run cannot reach this,
+        # where every camera is scored on every sample.
+        uncovered = [str(row["camera"]) for row in rows if int(row["n_samples"]) == 0]
+        rows = [row for row in rows if int(row["n_samples"]) > 0]
+        if not rows:
+            raise RuntimeError(
+                "no test camera landed on a rendered view, so there is nothing to score. Raise "
+                "--samples or widen --cameras"
+            )
     write_csv(os.path.join(out_dir, "cameras.csv"), rows, csv_fields(rows))
     header = {
         "checkpoint": args.checkpoint,
@@ -1700,6 +2062,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "RENDERER_FIELDS names the lines a plain summary.txt gained, and the test that pins the "
         "difference to exactly those lines reads it, so the two have to stay in step"
     )
+    if mixture is not None:
+        # Added behind the assertion above and only when the mode ran, for the reason the refine
+        # lines are: a plain summary.txt has to stay the file it was.
+        header["mixed_cameras"] = (
+            f"every view of a sample drawn with its own test camera, assignment pinned by seed "
+            f"{args.seed} and salt {MIXED_SEED_SALT}, one record per rendered view"
+        )
     if args.refine:
         # The detection resolution is read back from what the detections actually came in at,
         # rather than from the setting that was asked for, because it is the number that decides
@@ -1728,15 +2097,29 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "the scene built again with the refined camera and scored on the same mask, "
             f"{float(np.mean(rebuild_seconds)) if rebuild_seconds else float('nan'):.2f} s per sample"
         )
-    text = summary_text(
-        rows,
-        header,
-        args.baseline_csv or None,
-        [
-            f"{dataset.trajectories[sample.trajectory].name} frames {list(sample.frames)}"
-            for sample in samples
-        ],
-    )
+    sample_lines = [
+        f"{dataset.trajectories[sample.trajectory].name} frames {list(sample.frames)}"
+        + ("" if mixture is None else f" cameras {[names[i] for i in mixture[number]]}")
+        for number, sample in enumerate(samples)
+    ]
+    mixed_report = None
+    if mixture is not None:
+        drawn = [names[index] for chosen in mixture for index in chosen]
+        # The spread of the TRUE field of view over the views of a sample, by the very function the
+        # predicted spread is measured with (`train.view_spread`), so the two numbers in the report
+        # are the same quantity and can be read against each other.
+        spreads = _finite([
+            view_spread(
+                torch.tensor([float(cameras[index].fov_deg) for index in chosen]), 1
+            )
+            for chosen in mixture
+        ])
+        mixed_report = {
+            "counts": {name: drawn.count(name) for name in names},
+            "uncovered": uncovered,
+            "true_spread": float(np.mean(spreads)) if spreads else None,
+        }
+    text = summary_text(rows, header, args.baseline_csv or None, sample_lines, mixed_report)
     with open(os.path.join(out_dir, "summary.txt"), "w", encoding="utf-8") as handle:
         handle.write(text)
     for family, pairs in panels.items():
