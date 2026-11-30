@@ -496,6 +496,9 @@ def aug_stats(
     per view. A scalar field stands for all views of its sample, so both readings are defined either
     way; the per view reading of a one camera sample simply scores every view against the one camera
     the whole sample got.
+
+    The per sample reading counts only the samples whose views really do share one camera, for the
+    reason written out where `shared` is built. The per view reading counts every sample.
     """
     if "aug_fov_true" not in batch:
         return {}
@@ -507,13 +510,16 @@ def aug_stats(
     b = int(truth.shape[0])
     # [b*v_all, 4, 5 or 6] back to [b, v_all, .].
     fxfycxcy = result.fxfycxcy.detach().float().reshape(b, -1, result.fxfycxcy.shape[-1])
+    # `forward` pads a sample of fewer than ten views by repeating the last one, and a padded view
+    # carries no camera of its own, so every reading stops at the views the loader really drew for.
+    # The images say how many that are, whatever shape the true fields have.
+    views = int(fxfycxcy.shape[1])
     if per_view:
-        # The views padded up to ten repeat the last image, so they carry no camera of their own and
-        # the comparison keeps the views the loader actually drew for.
-        views = min(int(truth.shape[1]), int(fxfycxcy.shape[1]))
-        fxfycxcy = fxfycxcy[:, :views]
-    else:
-        views = fxfycxcy.shape[1]
+        views = min(views, int(truth.shape[1]))
+    images = batch.get("image")
+    if images is not None and images.dim() >= 2:
+        views = min(views, int(images.shape[1]))
+    fxfycxcy = fxfycxcy[:, :views]
 
     def spread_over_views(name: str) -> torch.Tensor:
         """[b, v] of a drawn value, a scalar field repeated over the views of its sample."""
@@ -565,22 +571,35 @@ def aug_stats(
     has_alpha_true = "aug_alpha_true" in batch
     codes_per_view = spread_over_views("aug_model") if "aug_model" in batch else None
 
-    # One reading per sample, the views averaged first, which is what this always reported.
-    sample_codes = None
-    if codes_per_view is not None:
-        sample_codes = codes_per_view[:, 0].clone()
-        # A sample whose views were drawn from different models belongs to no single bucket, so it
-        # is dropped from the split rather than counted under the model of its first view.
-        sample_codes[(codes_per_view != codes_per_view[:, :1]).any(dim=1)] = -1
-    stats = errors(
-        fxfycxcy[..., 0].mean(dim=1),
-        None if alpha_column is None else alpha_column.mean(dim=1),
-        None if beta_column is None else beta_column.mean(dim=1),
-        one_per_sample("aug_fov_true"),
-        one_per_sample("aug_alpha_true") if has_alpha_true else None,
-        sample_codes,
-        "",
-    )
+    # One reading per sample, the views averaged first, which is what this always reported. It is
+    # only defined for a sample whose views share one camera. Averaging the focal length of several
+    # cameras and comparing the field of view of that average against the average field of view
+    # measures the curvature of the projection, not the model: the mapping from focal length to
+    # field of view is not linear, so a perfect prediction scores several degrees instead of zero,
+    # and that is a bias, not noise, so it does not average away over the steps of a run. alpha
+    # happens to survive the same reduction because it enters it linearly, which is why only the
+    # field of view key showed it. A sample whose views were drawn from different cameras is
+    # therefore left out of this reading entirely, including its per model split; the per view
+    # reading below keeps it. A batch without a single one camera sample reports no per sample key
+    # at all, which is fewer points in the log rather than wrong ones.
+    shared = torch.ones(b, dtype=torch.bool)
+    for name in ("aug_fov_true", "aug_alpha_true", "aug_model"):
+        if name in batch:
+            field = spread_over_views(name)
+            shared &= (field == field[:, :1]).all(dim=1)
+    stats = {}
+    if bool(shared.any()):
+        keep = shared.to(fxfycxcy.device)
+        one_camera = fxfycxcy[keep]
+        stats = errors(
+            one_camera[..., 0].mean(dim=1),
+            None if alpha_column is None else one_camera[..., 4].mean(dim=1),
+            None if beta_column is None else one_camera[..., 5].mean(dim=1),
+            one_per_sample("aug_fov_true")[shared],
+            one_per_sample("aug_alpha_true")[shared] if has_alpha_true else None,
+            None if codes_per_view is None else codes_per_view[shared][:, 0],
+            "",
+        )
     # And one reading per view, every view against the camera it was drawn for.
     stats.update(errors(
         fxfycxcy[..., 0].reshape(-1),

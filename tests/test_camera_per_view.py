@@ -38,6 +38,7 @@ cv2 = pytest.importorskip("cv2")
 import train
 import test_camera_aug as aug_tests
 import test_eucm_base as eucm_tests
+from erayzer_core.model.utils_gaussian import camera_theta
 from training.camera_augmentation import (
     DEFAULT_PER_VIEW_FRACTION,
     MODEL_CODES,
@@ -633,13 +634,102 @@ def test_aug_stats_score_every_view_against_its_own_camera():
     stats = train.aug_stats(edict(fxfycxcy=exact), batch, "ucm")
     assert stats["aug/fov_err_deg_per_view"] == pytest.approx(0.0, abs=1e-3)
 
-    # the two views swapped: the mean focal length is unchanged, every single view is wrong
+    # the two views swapped: every single view is wrong
     swapped = exact.flip(0).contiguous()
     wrong = train.aug_stats(edict(fxfycxcy=swapped), batch, "ucm")
     assert wrong["aug/fov_err_deg_per_view"] > 20.0
-    # the per sample reading averages the views first and cannot see the swap, which is exactly why
-    # the two readings need two names
-    assert wrong["aug/fov_err_deg"] < 0.5 * wrong["aug/fov_err_deg_per_view"]
+
+    # this sample has two cameras, so it carries no per sample reading at all, in either direction
+    for reading in (stats, wrong):
+        assert not [key for key in reading if "per_view" not in key], reading
+
+
+def test_aug_stats_leave_a_sample_of_several_cameras_out_of_the_per_sample_reading():
+    """The bias this avoids, with a prediction that is exactly right for every view.
+
+    Averaging the focal lengths of two different cameras and asking what field of view that average
+    has is not the average field of view, because the mapping is curved. The sample below is a
+    120 degree and a 180 degree camera, both predicted perfectly; counting it per sample would read
+    over four degrees of error out of a model that made none, four times the abort threshold of the
+    plan, and as a bias it would not average away over the steps of a run.
+    """
+    fov_true = [[120.0, 180.0]]
+    exact = torch.tensor([[fx_for(f, 0.4), 0.0, 0.0, 0.0, 0.4] for f in fov_true[0]])
+    batch = per_view_batch(fov_true, [[0.4, 0.4]], [[MODEL_CODES["ucm"]] * 2])
+    assert "aug/fov_err_deg" not in train.aug_stats(edict(fxfycxcy=exact), batch, "ucm")
+
+    # what it would have read, computed here so the size of the avoided error is on the record
+    mean_fx = exact[:, 0].mean()
+    would_be = abs(math.degrees(2.0 * float(
+        camera_theta(0.5 / mean_fx, "ucm", torch.tensor(0.4), None)
+    )) - sum(fov_true[0]) / 2.0)
+    assert would_be > 4.0, would_be
+
+    # the same two cameras in two samples of one camera each are counted, and score zero
+    one_each = torch.tensor([[fx_for(f, 0.4), 0.0, 0.0, 0.0, 0.4] for f in fov_true[0] for _ in range(2)])
+    split = per_view_batch([[120.0, 120.0], [180.0, 180.0]], [[0.4, 0.4]] * 2,
+                           [[MODEL_CODES["ucm"]] * 2] * 2)
+    stats = train.aug_stats(edict(fxfycxcy=one_each), split, "ucm")
+    assert stats["aug/fov_err_deg"] == pytest.approx(0.0, abs=1e-3)
+    assert stats["aug/fov_err_deg_ucm"] == pytest.approx(0.0, abs=1e-3)
+
+
+def test_aug_stats_drop_a_mixed_sample_even_when_one_model_was_drawn():
+    """Two UCM cameras of different field of view are two cameras, not one.
+
+    A run with `camera_aug_mix` of a single model draws the same code for every view, so a rule that
+    only looked at the model would never drop anything and the per model keys would carry the full
+    bias. The rule compares the cameras.
+    """
+    fov_true = [[130.0, 190.0]]
+    exact = torch.tensor([[fx_for(f, 0.45), 0.0, 0.0, 0.0, 0.45] for f in fov_true[0]])
+    batch = per_view_batch(fov_true, [[0.45, 0.45]], [[MODEL_CODES["ucm"]] * 2])
+    stats = train.aug_stats(edict(fxfycxcy=exact), batch, "ucm")
+    assert "aug/fov_err_deg_ucm" not in stats, "a mixed sample must not reach the per model split"
+    assert stats["aug/fov_err_deg_per_view_ucm"] == pytest.approx(0.0, abs=1e-3)
+
+
+def perfect_predictions(batch):
+    """`result.fxfycxcy` of a model that got every view of every sample exactly right."""
+    fov = batch["aug_fov_true"].float()
+    alpha = batch["aug_alpha_true"].float()
+    if fov.dim() == 1:  # one camera per sample, repeated over its views
+        views = batch["image"].shape[1]
+        fov = fov[:, None].expand(-1, views)
+        alpha = alpha[:, None].expand(-1, views)
+    fx = torch.tensor([[fx_for(float(f), float(a)) for f, a in zip(row_f, row_a)]
+                       for row_f, row_a in zip(fov, alpha)])
+    k = torch.stack([fx, fx, torch.full_like(fx, 0.5), torch.full_like(fx, 0.5), alpha], dim=-1)
+    return k.reshape(-1, 5)
+
+
+@pytest.mark.parametrize("fraction", [0.0, 1.0 / 3.0, 1.0])
+def test_a_perfect_estimator_scores_zero_at_every_fraction(tiny_root, fraction):
+    """The floor of the metric itself, measured the way a sieve would read it.
+
+    Real samples out of the loader, a prediction that is exactly the camera each view was drawn
+    with, and both readings have to be zero whatever share of the samples got a camera per view.
+    A key with a floor that depends on the fraction would make the two arms of a sieve incomparable,
+    and the plan aborts on one degree.
+    """
+    from torch.utils.data import DataLoader
+
+    data = loader(tiny_root, camera_aug_per_view_fraction=fraction, data_repeat=32)
+    random.seed(31)
+    batches = list(DataLoader(data, batch_size=8))[:4]
+    assert batches, "the fixture has to produce samples"
+
+    for batch in batches:
+        stats = train.aug_stats(
+            edict(fxfycxcy=perfect_predictions(batch)), batch, "ucm"
+        )
+        for key, value in stats.items():
+            limit = 1e-3 if "fov" in key else 1e-5
+            assert abs(value) < limit, f"fraction {fraction}, {key} reads {value}"
+    # the per view key is always there, the per sample one only when a one camera sample was drawn
+    assert "aug/fov_err_deg_per_view" in stats
+    if fraction == 0.0:
+        assert "aug/fov_err_deg" in stats
 
 
 def test_aug_stats_keep_the_meaning_of_a_key_when_the_truth_changes_shape():
@@ -695,13 +785,39 @@ def test_aug_stats_split_per_view_truth_by_the_drawn_model():
     assert "aug/fov_err_deg_pinhole" in train.aug_stats(edict(fxfycxcy=k), agreeing, "ucm")
 
 
-def test_aug_stats_ignore_the_views_padded_up_to_ten():
-    """Fewer true views than predicted ones: the padding repeats a view and carries no camera."""
-    k = torch.tensor([[0.5, 0.5, 0.5, 0.5, 0.0]]).repeat(4, 1)
-    batch = per_view_batch([[90.0, 90.0]], [[0.0, 0.0]], [[MODEL_CODES["pinhole"]] * 2])
+@pytest.mark.parametrize("shape", ["scalar", "per_view"])
+def test_aug_stats_ignore_the_views_padded_up_to_ten(shape):
+    """Fewer true views than predicted ones: the padding repeats a view and carries no camera.
+
+    The two real views are a 90 degree pinhole and the padding is not, so a reading that averaged
+    the padded views in would be visibly wrong. Which views are real is read off the images, so it
+    works for a scalar true field as well, where the field itself cannot say how many there are.
+    """
+    real = torch.tensor([[0.5, 0.5, 0.5, 0.5, 0.0]]).repeat(2, 1)
+    padded = torch.tensor([[0.2, 0.2, 0.5, 0.5, 0.0]]).repeat(2, 1)
+    k = torch.cat([real, padded], dim=0)
+    if shape == "per_view":
+        batch = per_view_batch([[90.0, 90.0]], [[0.0, 0.0]], [[MODEL_CODES["pinhole"]] * 2])
+    else:
+        batch = {
+            "aug_fov_true": torch.tensor([90.0]),
+            "aug_alpha_true": torch.tensor([0.0]),
+            "aug_model": torch.tensor([MODEL_CODES["pinhole"]]),
+        }
+    batch["image"] = torch.zeros(1, 2, 3, 4, 4)  # two real views, the other two are padding
     stats = train.aug_stats(edict(fxfycxcy=k), batch, "ucm")
     assert stats["aug/fov_err_deg"] == pytest.approx(0.0, abs=1e-3)
     assert stats["aug/fov_err_deg_per_view"] == pytest.approx(0.0, abs=1e-3)
+
+    # A per view true field says how many views there are by its own shape. A scalar one does not,
+    # so without the images there is nothing left to read the count off and the padding is averaged
+    # in, which is what the line that consults the images prevents.
+    del batch["image"]
+    blind = train.aug_stats(edict(fxfycxcy=k), batch, "ucm")
+    if shape == "per_view":
+        assert blind["aug/fov_err_deg"] == pytest.approx(0.0, abs=1e-3)
+    else:
+        assert blind["aug/fov_err_deg"] > 10.0
 
 
 # ---------------------------------------------------------------------------------------------------
