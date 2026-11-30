@@ -586,6 +586,84 @@ def test_the_front_fov_can_be_overridden(tmp_path, monkeypatch):
     assert float(read_rows(out_dir)[0]["fov_true"]) == pytest.approx(85.5)
 
 
+def test_every_summary_names_what_drew_the_images(tmp_path, monkeypatch):
+    """The renderer and its tile mode are in the header of a plain run too, and they are read.
+
+    They decide whether anything is drawn more than 90 degrees off axis, so they decide what psnr
+    means on the wide cameras, and that is as true without `--refine` as with it. Checked on both
+    settings rather than on the text alone: a line that always said the same thing would be a
+    decoration, not a statement about the run.
+    """
+    plain_dir, _ = run_benchmark(tmp_path, monkeypatch)
+    plain = open(os.path.join(str(plain_dir), "summary.txt"), encoding="utf-8").read()
+    assert "  renderer gsplat, geer_tile_mode pbf\n" in plain
+    assert "  beyond_90_deg no, cut at 90 degrees off axis\n" in plain
+
+    wide_dir, _ = run_benchmark(
+        tmp_path, monkeypatch,
+        extra=("-s", "model.renderer", "geer", "-s", "model.geer_tile_mode", "projection"),
+    )
+    wide = open(os.path.join(str(wide_dir), "summary.txt"), encoding="utf-8").read()
+    assert "  renderer geer, geer_tile_mode projection\n" in wide
+    assert "  beyond_90_deg yes, the camera model's own range\n" in wide
+
+
+def test_a_plain_summary_differs_from_the_old_one_only_by_the_renderer_lines(tmp_path, monkeypatch):
+    """The one deliberate break in the byte identity of a plain run, pinned to its two lines.
+
+    `cameras.csv` is the data set every evaluation of this project reads, and it gains nothing
+    without `--refine`. `summary.txt` is read by people and gains exactly the two lines of
+    `RENDERER_FIELDS`. The old file is reconstructed rather than remembered: the header the run
+    really built, minus those two keys, is the header this script used to build, so removing the
+    two lines from the file has to give that text back character for character.
+
+    What that pins is the whole of the break and no more. The two lines exist once each, they sit
+    together at the end of the header block, nothing was reordered or pulled along with them, and
+    the data file gained nothing at all. What it cannot pin, because no self contained test can, is
+    a later rewording of the body of the summary, which would move both sides of the comparison
+    alike; the identity of a plain run against the version before this change was proven once with
+    a sha256 of both files and is recorded in the commit that made the break.
+    """
+    captured = {}
+    inner = bench.summary_text
+
+    def recording(rows, header, baseline, samples=None):
+        captured.update(rows=rows, header=dict(header), baseline=baseline, samples=samples)
+        return inner(rows, header, baseline, samples)
+
+    monkeypatch.setattr(bench, "summary_text", recording)
+    out_dir, _ = run_benchmark(tmp_path, monkeypatch)
+
+    # Nothing moved: the lines that were there before are in their old order, the two new ones sit
+    # behind them, and `main` asserts that pairing against RENDERER_FIELDS itself.
+    assert list(captured["header"]) == [
+        "checkpoint", "config", "data", "camera_model", "camera_set", "samples", "seed", "mask",
+        "image_size", "source", "renderer", "beyond_90_deg",
+    ]
+
+    text = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    lines = text.splitlines(True)
+    added = [f"  {key} {captured['header'][key]}\n" for key in bench.RENDERER_FIELDS]
+    assert len(added) == 2
+    first = lines.index(added[0])
+    assert lines[first + 1] == added[1], "the two lines are adjacent"
+    assert lines[first + 2] == "\n", "and they close the header block"
+
+    for line in added:
+        assert lines.count(line) == 1, f"added once, not scattered through the file: {line!r}"
+        lines.remove(line)
+    old_header = {
+        key: value for key, value in captured["header"].items() if key not in bench.RENDERER_FIELDS
+    }
+    assert "".join(lines) == inner(
+        captured["rows"], old_header, captured["baseline"], captured["samples"]
+    ), "the rest of a plain summary.txt is the text it always was"
+
+    # And the file the evaluations read is untouched, which is the half of the identity that stays.
+    with open(os.path.join(str(out_dir), "cameras.csv"), encoding="utf-8", newline="") as handle:
+        assert csv.DictReader(handle).fieldnames == bench.CSV_FIELDS
+
+
 def test_a_subset_of_cameras_can_be_selected(tmp_path, monkeypatch):
     out_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--cameras", "pinhole_090,ucm_190_a062"))
     assert [row["camera"] for row in read_rows(out_dir)] == ["pinhole_090", "ucm_190_a062"]

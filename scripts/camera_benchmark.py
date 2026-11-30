@@ -21,6 +21,7 @@ Output in `--out-dir`:
 
 * `cameras.csv`, one row per test camera, schema `CSV_FIELDS` below,
 * `summary.txt`, the same numbers as a table plus the pass or fail of the five degree criterion,
+  and a header that names what drew the images (`RENDERER_FIELDS`),
 * `panel_<family>.png`, ground truth next to the rendering for every camera of one model family.
 
 `--refine` adds an optional stage between the forward pass and the scoring: the camera of every
@@ -28,9 +29,11 @@ single sample is handed to the per scene refinement of `training/camera_refine.p
 measured, and the refined field of view is reported next to the predicted one (`REFINE_FIELDS`).
 Its plumb lines come from the sharp source frames and are mapped into the test camera analytically
 (`source_lines`), because lines read off the 256 pixel views would measure the blur of the
-reconstruction rather than the camera. With the option off nothing about this stage runs and the
-output is unchanged, byte for byte, which matters because every number in the log of this project
-was produced by it.
+reconstruction rather than the camera. With the option off nothing about this stage runs and
+`cameras.csv` is unchanged, byte for byte, which matters because every number in the log of this
+project was produced by it and because every evaluation of this project reads that file and only
+that file. `summary.txt` is the one artifact that did change for a plain run, by the two lines of
+`RENDERER_FIELDS` and by nothing else.
 
 A refined run then renders the target views a SECOND time, with the refined camera and the frozen
 scene, and scores them against the very same target images on the very same pixels
@@ -106,6 +109,22 @@ UCM_ALPHAS: Tuple[float, ...] = (0.4, 0.62, 0.8)
 
 0.62 is roughly the alpha an equidistant 195 degree camera fits to, so that column is the shape the
 training data has; 0.4 and 0.8 sit on either side of it.
+"""
+
+RENDERER_FIELDS = ("renderer", "beyond_90_deg")
+"""Header lines of EVERY `summary.txt`, naming what drew the images.
+
+The renderer and its tile mode decide whether anything is drawn more than 90 degrees off axis at
+all, and therefore what psnr means on a camera wider than 180 degrees. That is as true of the
+ordinary psnr column as of the refined one, so these two lines are not part of the `--refine`
+block: a reader of any run of this benchmark needs them, and looking them up in the config of a
+checkpoint afterwards is exactly the work the header exists to save.
+
+They are the one deliberate break in the byte identity of a plain run, and it is a break in
+`summary.txt` only. `cameras.csv` carries no new column without `--refine` and must not: every
+evaluation of this project hangs off that file. `summary.txt` is read by people, two header lines
+change no analysis, and their absence made one impossible. `tests` pins the break to exactly these
+two lines, see `test_a_plain_summary_differs_from_the_old_one_only_by_the_renderer_lines`.
 """
 
 FOV_LIMIT_DEG = 5.0
@@ -1375,17 +1394,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "mask": args.mask,
         "image_size": size,
         "source": f"{source_camera} at {FISH_FOV_DEG} deg" if remap else source_camera,
-    }
-    if args.refine:
-        # What drew the images, which is the pair of switches that decides whether anything is
-        # drawn beyond 90 degrees off axis and therefore what psnr measures on a 195 degree camera.
-        # Only in a refined run, because the header of a plain run has to stay the bytes it was;
-        # moving these two lines out of this branch is a deliberate change of every summary.txt
-        # this project has written, not a side effect of adding a column.
-        header["renderer"] = f"{renderer_name}, geer_tile_mode {tile_mode}"
-        header["beyond_90_deg"] = (
+        # What drew the images, in every run and not only in a refined one, see RENDERER_FIELDS.
+        # Appended after the lines that were here before them, so the difference to the summary
+        # this script used to write is two inserted lines and nothing moved.
+        "renderer": f"{renderer_name}, geer_tile_mode {tile_mode}",
+        "beyond_90_deg": (
             "yes, the camera model's own range" if beyond_90 else "no, cut at 90 degrees off axis"
-        )
+        ),
+    }
+    assert tuple(list(header)[-len(RENDERER_FIELDS):]) == RENDERER_FIELDS, (
+        "RENDERER_FIELDS names the lines a plain summary.txt gained, and the test that pins the "
+        "difference to exactly those lines reads it, so the two have to stay in step"
+    )
+    if args.refine:
         # The detection resolution is read back from what the detections actually came in at,
         # rather than from the setting that was asked for, because it is the number that decides
         # whether the plumb lines carry any signal at all.
