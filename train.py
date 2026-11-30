@@ -8,7 +8,7 @@ import os
 import random
 import time
 from contextlib import nullcontext
-from typing import Any, Dict, Iterable, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -418,8 +418,31 @@ def init_wandb(config: edict, rank: int):
     )
 
 
+def view_spread(values: torch.Tensor, num_scenes: int) -> Optional[float]:
+    """How far the views of one scene disagree, averaged over the scenes.
+
+    `values` is one number per view, [num_scenes * v] in the order the model returns them. The
+    spread is the standard deviation over the views of a scene, so it is zero exactly when every
+    view of a scene got the same camera. None when the shape does not split into whole scenes or a
+    scene has fewer than two views, because there is nothing to compare then.
+    """
+    total = values.numel()
+    if num_scenes < 1 or total % num_scenes != 0 or total // num_scenes < 2:
+        return None
+    spread = values.reshape(num_scenes, -1).std(dim=1).mean().item()
+    return spread if math.isfinite(spread) else None
+
+
 def camera_stats(result: edict, camera_model: str) -> Dict[str, float]:
-    """Mean predicted focal length (normalized by image width) and the FOV across the image width."""
+    """Mean predicted focal length (normalized by image width) and the FOV across the image width.
+
+    Every mean comes with the spread over the views of a scene, the `_spread` keys, because the mean
+    alone
+    cannot say whether the per view camera head separates the views at all: a head that predicts one
+    camera for the whole scene and a head that predicts a different one per view can produce the
+    same average. The spread needs to know how many scenes there are, which `result.c2w` carries as
+    its batch dimension; without it only the means are logged.
+    """
     fx = result.fxfycxcy[:, 0].detach().float()
     alpha = result.fxfycxcy[:, 4].detach().float() if camera_model in UCM_MODELS else None
     beta = result.fxfycxcy[:, 5].detach().float() if camera_model == "eucm" else None
@@ -429,6 +452,22 @@ def camera_stats(result: edict, camera_model: str) -> Dict[str, float]:
         stats["camera/alpha"] = alpha.mean().item()
     if beta is not None:
         stats["camera/beta"] = beta.mean().item()
+
+    c2w = result.get("c2w", None)
+    if c2w is None:
+        return stats
+    num_scenes = int(c2w.shape[0])
+    for key, values in (
+        ("camera/fx_norm", fx),
+        ("camera/fov_deg", torch.rad2deg(fov)),
+        ("camera/alpha", alpha),
+        ("camera/beta", beta),
+    ):
+        if values is None or key not in stats:
+            continue
+        spread = view_spread(values, num_scenes)
+        if spread is not None:
+            stats[f"{key}_spread"] = spread
     return stats
 
 
@@ -441,23 +480,45 @@ def aug_stats(
     what it logged before. The true values are never fed to the model, they only score it here.
     The errors are reported overall and per drawn model, because a pinhole and a 195 degree fisheye
     are very different jobs and a single mean would hide which one fails.
+
+    The true fields come in two shapes, see `TartanAirDataset._aug_truth`: one value per sample as
+    long as every view of a sample shares a camera, one value per view once the loader draws a camera
+    per view. Per sample the prediction is averaged over the views as before and scored once per
+    sample; per view every view is scored against its own camera, which is the only comparison that
+    can show a per view head doing its job.
     """
     if "aug_fov_true" not in batch:
         return {}
 
     # Everything is compared on the CPU: the batch fields arrive on the training device, the stats
     # end up as Python floats anyway, and a few scalars per batch cost nothing.
-    fov_true = batch["aug_fov_true"].detach().float().flatten().cpu()           # [b]
-    b = fov_true.shape[0]
-    # [b*v_all, 4, 5 or 6] back to [b, v_all, .]. The views padded up to ten repeat the last image, so
-    # their predictions belong to the same drawn camera and averaging over all of them is right.
+    truth = batch["aug_fov_true"].detach()
+    per_view = truth.dim() > 1                                                  # [b, v] instead of [b]
+    b = int(truth.shape[0])
+    # [b*v_all, 4, 5 or 6] back to [b, v_all, .].
     fxfycxcy = result.fxfycxcy.detach().float().reshape(b, -1, result.fxfycxcy.shape[-1])
-    fx = fxfycxcy[..., 0].mean(dim=1)                                           # [b], mean over views
+    if per_view:
+        # The views padded up to ten repeat the last image, so they carry no camera of their own and
+        # the comparison keeps the views the loader actually drew for.
+        views = min(int(truth.shape[1]), int(fxfycxcy.shape[1]))
+        fxfycxcy = fxfycxcy[:, :views]
+    else:
+        views = None
+
+    def true_field(name: str) -> torch.Tensor:
+        """One drawn value per scored prediction, flattened the same way the predictions are."""
+        value = batch[name].detach()
+        return (value[:, :views] if per_view else value).reshape(-1).cpu()
+
+    # Per sample the views are averaged, as this always did; per view every view stands alone.
+    reduce = (lambda t: t.reshape(-1)) if per_view else (lambda t: t.mean(dim=1))
+    fov_true = true_field("aug_fov_true").float()
+    fx = reduce(fxfycxcy[..., 0])
     # Without its extra intrinsics there is no (E)UCM camera to speak of, so the FOV falls back to the
     # pinhole one instead of asking camera_theta for an alpha and a beta that are not in the vector.
     usable = fxfycxcy.shape[-1] >= {"ucm": 5, "eucm": 6}.get(camera_model, 4)
-    alpha = fxfycxcy[..., 4].mean(dim=1) if usable and camera_model in UCM_MODELS else None
-    beta = fxfycxcy[..., 5].mean(dim=1) if usable and camera_model == "eucm" else None
+    alpha = reduce(fxfycxcy[..., 4]) if usable and camera_model in UCM_MODELS else None
+    beta = reduce(fxfycxcy[..., 5]) if usable and camera_model == "eucm" else None
     model_for_fov = camera_model if usable else "pinhole"
     fov_pred = torch.rad2deg(2.0 * camera_theta(0.5 / fx.clamp_min(1e-6), model_for_fov, alpha, beta))
     fov_err = (fov_pred.cpu() - fov_true).abs()
@@ -465,14 +526,14 @@ def aug_stats(
     stats = {"aug/fov_err_deg": fov_err.mean().item()}
     alpha_err = None
     if alpha is not None and "aug_alpha_true" in batch:
-        alpha_true = batch["aug_alpha_true"].detach().float().flatten().cpu()
+        alpha_true = true_field("aug_alpha_true").float()
         alpha_err = (alpha.cpu() - alpha_true).abs()
         finite = torch.isfinite(alpha_err)
         if bool(finite.any()):
             stats["aug/alpha_err"] = alpha_err[finite].mean().item()
 
     if "aug_model" in batch:
-        codes = batch["aug_model"].detach().flatten().cpu()
+        codes = true_field("aug_model")
         for name, code in MODEL_CODES.items():
             picked = codes == code
             if not bool(picked.any()):

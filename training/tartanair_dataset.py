@@ -15,6 +15,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from training.camera_augmentation import (
+    DEFAULT_PER_VIEW_FRACTION,
     DEFAULT_SUPERSAMPLE,
     FISH_SIZE,
     normalize_mix,
@@ -192,17 +193,28 @@ class TartanAirDataset(Dataset):
         camera_augmentation: bool = False,
         camera_aug_mix: Optional[Dict[str, float]] = None,
         camera_aug_supersample: int = DEFAULT_SUPERSAMPLE,
+        camera_aug_per_view_fraction: float = DEFAULT_PER_VIEW_FRACTION,
     ) -> None:
         self.dataset_path = os.path.abspath(os.path.expanduser(dataset_path))
         self.camera_name = camera_name
 
-        # Camera augmentation: draw one camera per sample and resample every view of that sample to
-        # it. Only lcam_fish can feed it, because only its 195 degree equidistant projection covers
-        # every camera we want to draw. Checked before the trajectories are discovered, so a wrong
-        # camera_name fails with this message rather than with an empty dataset.
+        # Camera augmentation: draw a camera and resample the views of a sample to it. Only lcam_fish
+        # can feed it, because only its 195 degree equidistant projection covers every camera we want
+        # to draw. Checked before the trajectories are discovered, so a wrong camera_name fails with
+        # this message rather than with an empty dataset.
+        #
+        # camera_aug_per_view_fraction is the share of samples whose views each get their own camera
+        # instead of sharing one; zero reproduces the loader from before per view cameras existed,
+        # extras and random stream included, see _augmented_views.
         self.camera_augmentation = bool(camera_augmentation)
         self.camera_aug_supersample = max(1, int(camera_aug_supersample))
         self.camera_aug_mix = normalize_mix(camera_aug_mix) if self.camera_augmentation else None
+        self.camera_aug_per_view_fraction = float(camera_aug_per_view_fraction)
+        if not 0.0 <= self.camera_aug_per_view_fraction <= 1.0:
+            raise ValueError(
+                "dataset.camera_aug_per_view_fraction is a share between 0 and 1, got "
+                f"{camera_aug_per_view_fraction!r}"
+            )
         if self.camera_augmentation and "fish" not in str(self.camera_name or ""):
             raise ValueError(
                 "dataset.camera_augmentation needs a fisheye source, set dataset.camera_name to "
@@ -335,34 +347,75 @@ class TartanAirDataset(Dataset):
         tensor = torch.from_numpy(array).permute(2, 0, 1).contiguous()
         return tensor, intr
 
+    def _aug_truth(self, values: Sequence[Any], dtype: torch.dtype) -> torch.Tensor:
+        """The true camera of a sample, as one value for the sample or one per view.
+
+        Both shapes exist because `torch.utils.data.default_collate` stacks the samples of a batch
+        and refuses a batch whose samples disagree in shape. A mixed batch therefore cannot decide
+        per sample: the shape is a property of the run. While `camera_aug_per_view_fraction` is zero
+        every sample has one camera and the field stays the scalar it has always been, which is what
+        keeps that setting bit for bit the loader from before this feature; as soon as the fraction
+        is positive every sample reports one value per view, repeating the shared camera for the
+        samples that did not get one per view. `train.aug_stats` reads both.
+        """
+        if self.camera_aug_per_view_fraction > 0.0:
+            return torch.tensor(list(values), dtype=dtype)
+        return torch.tensor(values[0], dtype=dtype)
+
     def _augmented_views(
         self, record: _TrajectoryRecord, indices: Sequence[int]
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
-        """Draw one camera and resample all views of this sample to it.
+        """Draw cameras and resample the views of this sample to them.
 
-        One camera for the whole sample, never one per view: the views of a sample are meant to show
-        the same scene through the same lens, and the model predicts a single alpha per scene.
+        With probability `camera_aug_per_view_fraction` every view of the sample gets its own camera,
+        otherwise all views share one, which is the only thing this did before. The mixture is the
+        point: a scene whose views share a lens is the case that must not get worse, and a scene
+        whose views differ is the only case that gives a per view camera head anything to separate.
 
         The draw hangs off the `random` module, which the data loader seeds per worker and per epoch,
-        so a fixed global seed reproduces the cameras exactly.
+        so a fixed global seed reproduces the cameras exactly. The coin for the per view case is only
+        tossed when the fraction is positive, so a fraction of zero leaves the random stream, and
+        with it every drawn camera, exactly where it was before.
 
         Returns the images, the per view intrinsics and the extra batch fields `data_mask`,
-        `aug_fov_true`, `aug_alpha_true` and `aug_model`.
+        `aug_fov_true`, `aug_alpha_true` and `aug_model`, the last three shaped as `_aug_truth` says.
         """
         rng = np.random.default_rng(random.getrandbits(63))
-        camera = sample_camera(rng, self.camera_aug_mix)
-        frames = [self._load_native_image(record, frame_idx) for frame_idx in indices]
-        images, data_mask, intr_px, alpha_true = remap_views(
-            frames, camera, self.image_size, self.camera_aug_supersample
+        per_view = (
+            self.camera_aug_per_view_fraction > 0.0
+            and float(rng.random()) < self.camera_aug_per_view_fraction
         )
+        frames = [self._load_native_image(record, frame_idx) for frame_idx in indices]
 
-        intr = intr_px / self.image_size if self.normalize_intrinsics else intr_px
-        intrinsics = intr[None].expand(len(indices), -1).contiguous()
+        if per_view:
+            # One camera per view, so one remap per view. `remap_views` is reused per frame rather
+            # than generalised, which keeps the shared path byte for byte the tested one.
+            cameras = [sample_camera(rng, self.camera_aug_mix) for _ in indices]
+            remapped = [
+                remap_views([frame], camera, self.image_size, self.camera_aug_supersample)
+                for frame, camera in zip(frames, cameras)
+            ]
+            images = torch.cat([item[0] for item in remapped], dim=0)
+            data_mask = torch.cat([item[1] for item in remapped], dim=0)
+            intr_px = torch.stack([item[2] for item in remapped], dim=0)            # [v, 4]
+            intr = intr_px / self.image_size if self.normalize_intrinsics else intr_px
+            intrinsics = intr.contiguous()
+            alphas = [item[3] for item in remapped]
+        else:
+            camera = sample_camera(rng, self.camera_aug_mix)
+            cameras = [camera] * len(indices)
+            images, data_mask, intr_px, alpha_true = remap_views(
+                frames, camera, self.image_size, self.camera_aug_supersample
+            )
+            intr = intr_px / self.image_size if self.normalize_intrinsics else intr_px
+            intrinsics = intr[None].expand(len(indices), -1).contiguous()
+            alphas = [alpha_true] * len(indices)
+
         extra = {
             "data_mask": data_mask,
-            "aug_fov_true": torch.tensor(float(camera.fov_deg), dtype=torch.float32),
-            "aug_alpha_true": torch.tensor(float(alpha_true), dtype=torch.float32),
-            "aug_model": torch.tensor(camera.code, dtype=torch.long),
+            "aug_fov_true": self._aug_truth([float(c.fov_deg) for c in cameras], torch.float32),
+            "aug_alpha_true": self._aug_truth([float(a) for a in alphas], torch.float32),
+            "aug_model": self._aug_truth([c.code for c in cameras], torch.long),
         }
         return images, intrinsics, extra
 
