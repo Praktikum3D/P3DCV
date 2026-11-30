@@ -147,6 +147,121 @@ def test_the_parameter_set_does_not_depend_on_the_switch(camera_per_view, monkey
     assert {"alpha_head.weight", "alpha_head_view.weight", "beta_head_view.bias"} <= keys
 
 
+def test_the_default_is_a_camera_per_view(monkeypatch):
+    """The value a config that does not mention the switch gets, built on the CPU so it always runs.
+
+    Nothing else pins it. Every other test in this file sets the switch explicitly, so flipping the
+    default in `ERayZer.__init__` to False leaves the whole suite green while every training run
+    that does not pass `-s model.camera_per_view` silently becomes the other arm of the comparison.
+    The test above is the reason this one can be cheap: the parameter set does not depend on the
+    switch, so constructing the model is enough and no forward pass is needed.
+    """
+    config = eucm_tests.model_config("ucm")
+    assert "camera_per_view" not in config.model, "the config has to be silent about it"
+    model = eucm_tests.build_model(config, monkeypatch, device="cpu")
+    assert model.camera_per_view is True
+
+
+# ---------------------------------------------------------------------------------------------------
+# 1b. the switch says what the weights MEAN, so loading has to check it
+#
+# `test_the_parameter_set_does_not_depend_on_the_switch` is what makes a checkpoint portable between
+# the two arms, and it is also what makes the mistake invisible: `load_state_dict(strict=False)`
+# reports neither a missing nor an unexpected key when a per view checkpoint is loaded into a model
+# built with the switch off, so the run finishes and writes a table of numbers for a different
+# model. Measured once on a real per view run, the predicted alpha read 0.3359 instead of 0.6200
+# with `missing=[]` and `unexpected=[]`. `train.save_checkpoint` has always stored the training
+# config under "config"; `evaluate.check_checkpoint_config` is what finally reads it.
+
+
+def checkpoint_file(tmpdir, config=None, name="ckpt.pt"):
+    """A checkpoint of the shape `train.save_checkpoint` writes, with no weights in it."""
+    path = os.path.join(tmpdir, name)
+    payload = {"model": {}}
+    if config is not None:
+        payload["config"] = config
+    torch.save(payload, path)
+    return path
+
+
+def loading_config(checkpoint_path, **model):
+    """A config `evaluate.build_model` can build, whose model class is a torch Identity.
+
+    The guard runs before a single weight is copied and has nothing to do with the architecture, so
+    the smallest model that survives `model_cls(config).to(device)` is the honest one to use here:
+    anything larger would be testing xformers rather than the check.
+    """
+    return edict({
+        "model": dict({"class_name": "torch.nn.Identity"}, **model),
+        "evaluation": {"checkpoint_path": checkpoint_path},
+    })
+
+
+def build_with(config):
+    import evaluate
+
+    return evaluate.build_model(config, torch.device("cpu"), rank=0)
+
+
+def test_a_checkpoint_trained_per_view_is_refused_by_a_model_built_per_scene():
+    """The silent failure, turned into a stop.
+
+    Both directions, because the mistake is symmetric: the comparison arm of a sieve is built with
+    the switch off and would load a per view checkpoint just as happily as the other way round.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        trained_per_view = checkpoint_file(tmpdir, {"model": {"camera_per_view": True}}, "a.pt")
+        trained_per_scene = checkpoint_file(tmpdir, {"model": {"camera_per_view": False}}, "b.pt")
+
+        with pytest.raises(ValueError, match="trained with model.camera_per_view true"):
+            build_with(loading_config(trained_per_view, camera_per_view=False))
+        with pytest.raises(ValueError, match="trained with model.camera_per_view false"):
+            build_with(loading_config(trained_per_scene, camera_per_view=True))
+
+        # And the message has to say what to do about it, or it is only a different kind of dead end.
+        with pytest.raises(ValueError, match=r"-s model.camera_per_view true"):
+            build_with(loading_config(trained_per_view, camera_per_view=False))
+
+
+def test_a_matching_pair_loads_and_so_does_a_checkpoint_that_predates_the_switch():
+    """The guard must not refuse anything that is actually fine, in all three shapes it comes in.
+
+    An old checkpoint says nothing about a switch it never had, and the released `erayzer_multi.pt`
+    carries no config at all. Neither is a disagreement, and turning either into an error would stop
+    every evaluation this project runs on them.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        matching = checkpoint_file(tmpdir, {"model": {"camera_per_view": True}}, "a.pt")
+        assert build_with(loading_config(matching, camera_per_view=True)) is not None
+
+        older = checkpoint_file(tmpdir, {"model": {"camera_model": "ucm"}}, "b.pt")
+        assert build_with(loading_config(older, camera_per_view=False)) is not None
+
+        configless = checkpoint_file(tmpdir, None, "c.pt")
+        assert build_with(loading_config(configless, camera_per_view=False)) is not None
+
+
+def test_the_guard_compares_the_effective_setting_and_not_the_presence_of_a_key():
+    """A config that leaves the switch out means the model's default, on the loading side too.
+
+    The common case by far: a checkpoint trained with the default and a config file that never
+    mentions the switch. Comparing keys instead of values would either refuse that pair or wave
+    through the one below it.
+    """
+    import evaluate
+
+    assert evaluate.GUARDED_MODEL_KEYS["camera_per_view"] is True, (
+        "the guard's default has to be the one ERayZer.__init__ applies"
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        per_view = checkpoint_file(tmpdir, {"model": {"camera_per_view": True}}, "a.pt")
+        per_scene = checkpoint_file(tmpdir, {"model": {"camera_per_view": False}}, "b.pt")
+
+        assert build_with(loading_config(per_view)) is not None, "silence means the default, True"
+        with pytest.raises(ValueError, match="trained with model.camera_per_view false"):
+            build_with(loading_config(per_scene))
+
+
 # ---------------------------------------------------------------------------------------------------
 # 2. the gradient reaches the deviation head, and it can separate two views
 

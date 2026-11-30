@@ -19,7 +19,10 @@ Three properties make the numbers comparable across checkpoints, and all three a
 
 Output in `--out-dir`:
 
-* `cameras.csv`, one row per test camera, schema `CSV_FIELDS` below,
+* `cameras.csv`, one row per test camera, schema `CSV_FIELDS` below. The predicted field of view is
+  reported under two reductions, `fov_err` with the parameters averaged over the views first and
+  `fov_err_per_view` with every view converted first, because the model now predicts alpha per view
+  and the two are then different numbers (`predicted_camera_per_view`),
 * `summary.txt`, the same numbers as a table plus the pass or fail of the five degree criterion,
   and a header that names what drew the images (`RENDERER_FIELDS`),
 * `panel_<family>.png`, ground truth next to the rendering for every camera of one model family.
@@ -103,6 +106,11 @@ from training.camera_refine import (  # noqa: E402
     refine_camera,
 )
 from training.datasets import build_dataset as build_config_dataset  # noqa: E402
+# The spread over the views of one scene, the very function `train.camera_stats` logs the
+# `camera/*_spread` keys with. Imported rather than reimplemented so that a number in this table and
+# a number in wandb mean the same thing, down to the unbiased standard deviation and to returning
+# nothing when a scene has fewer than two views.
+from train import view_spread  # noqa: E402
 
 # --- the test cameras ---------------------------------------------------------------------------
 
@@ -196,12 +204,12 @@ def fov_from_fx(
     return torch.rad2deg(2.0 * camera_theta(rho, camera_model, alpha, beta))
 
 
-def predicted_camera(fxfycxcy: torch.Tensor, camera_model: str) -> Tuple[float, Optional[float]]:
-    """Field of view in degrees and alpha of one sample, from its predicted intrinsics [v, d].
+def intrinsic_views(fxfycxcy: torch.Tensor, camera_model: str) -> torch.Tensor:
+    """The predicted intrinsics of one sample as [v, d] float32, with the columns checked.
 
-    The views of a sample all look through the same lens, so the focal lengths are averaged over the
-    views first and converted once, as `train.aug_stats` does. alpha is a single prediction per scene
-    already, the mean over the views only drops the repetition.
+    One check for both readings of the predicted camera (`predicted_camera` and
+    `predicted_camera_per_view`), so a checkpoint that does not carry alpha is refused by both with
+    the same sentence instead of by one of them with a column index error.
     """
     values = fxfycxcy.detach().float()
     width = values.shape[-1]
@@ -211,12 +219,65 @@ def predicted_camera(fxfycxcy: torch.Tensor, camera_model: str) -> Tuple[float, 
             f"the checkpoint predicts {width} intrinsics, the {camera_model} camera model needs "
             f"{needed}. Pass the config of the run with --config so its camera model matches."
         )
-    fx = values[..., 0].mean()
-    alpha = values[..., 4].mean() if camera_model in UCM_MODELS else None
-    beta = values[..., 5].mean() if camera_model == "eucm" else None
+    return values.reshape(-1, width)
+
+
+def predicted_camera(fxfycxcy: torch.Tensor, camera_model: str) -> Tuple[float, Optional[float]]:
+    """Field of view in degrees and alpha of one sample, from its predicted intrinsics [v, d].
+
+    The PARAMETERS are averaged over the views first and the mean is converted once, as
+    `train.aug_stats` does for its `aug/fov_err_deg` column. This is the reading every number in the
+    log of this project was produced with and it does not change, which is what keeps those numbers
+    comparable; `predicted_camera_per_view` is the other reading and lives next to it.
+
+    The two agree exactly while the views really do share one camera. Once they do not, they are
+    different numbers, because the field of view is not a linear function of alpha: see
+    `predicted_camera_per_view` for what the difference is and why both are written out.
+    """
+    values = intrinsic_views(fxfycxcy, camera_model)
+    fx = values[:, 0].mean()
+    alpha = values[:, 4].mean() if camera_model in UCM_MODELS else None
+    beta = values[:, 5].mean() if camera_model == "eucm" else None
     fov = fov_from_fx(fx[None], camera_model, None if alpha is None else alpha[None],
                       None if beta is None else beta[None])
     return float(fov.item()), (None if alpha is None else float(alpha.item()))
+
+
+def predicted_camera_per_view(fxfycxcy: torch.Tensor, camera_model: str) -> Dict[str, Optional[float]]:
+    """The same sample read the other way round: a field of view per view, averaged afterwards.
+
+    `predicted_camera` averages the parameters and converts the mean once. That is exactly right
+    while every view of a scene looks through one lens, and it was, until the model began predicting
+    alpha (and beta) per view. `fov(mean of the parameters)` is not `mean of the fields of view`,
+    because `camera_theta` is a strongly curved function of alpha: at a focal length around 174
+    degrees, two views whose alpha sits 0.05 either side of 0.62 read as 174.2 degrees one way and
+    177.3 the other, and 0.10 either side reads as 174.2 against 198.7. A per view model can
+    therefore be measured as several degrees off simply by the reduction, which is a property of the
+    measurement and not of the checkpoint.
+
+    So both readings are written, always, under names that say which is which, and the one that was
+    always there keeps its name and its number. Returned per sample:
+
+    * `fov_pred_per_view`, the mean over the views of the field of view of each view,
+    * `fov_view_spread`, how far the views of THIS sample disagree about the field of view,
+    * `alpha_view_spread`, the same for alpha, None when the camera model has no alpha.
+
+    The two spreads are over the views INSIDE one sample. They are not the `*_pred_std` columns,
+    which are the scatter of the per sample numbers over the samples of a test camera; a model with
+    one camera per scene can have a large `fov_pred_std` and a zero `fov_view_spread`, and that is
+    the distinction the names carry. `view_spread` is `train.view_spread`, the function behind the
+    `camera/*_spread` keys in wandb, so a spread here and a spread there are the same quantity.
+    """
+    values = intrinsic_views(fxfycxcy, camera_model)
+    alpha = values[:, 4] if camera_model in UCM_MODELS else None
+    beta = values[:, 5] if camera_model == "eucm" else None
+    fov = fov_from_fx(values[:, 0], camera_model, alpha, beta)
+    return {
+        "fov_pred_per_view": float(fov.mean().item()),
+        # One sample at a time, so the scene count is one and the spread is over its views.
+        "fov_view_spread": view_spread(fov, 1),
+        "alpha_view_spread": None if alpha is None else view_spread(alpha, 1),
+    }
 
 
 # --- the optional refinement of the predicted camera ----------------------------------------------
@@ -529,8 +590,31 @@ CSV_FIELDS = [
     "n_samples",
     "n_finite_fov",
     "n_finite_psnr",
+    # --- the per view reading, appended 2026-11-30 and never mixed into the columns above --------
+    "fov_pred_mean_per_view",
+    "fov_err_per_view",
+    "fov_view_spread",
+    "alpha_view_spread",
 ]
-"""Columns of `cameras.csv`, in this order. Appending is allowed, reordering breaks every reader."""
+"""Columns of `cameras.csv`, in this order. Appending is allowed, reordering breaks every reader.
+
+The last four are the per view reading of the predicted camera and the spread it rests on, and they
+are appended for exactly that reason: `fov_pred_mean`, `fov_err` and everything before them are
+unchanged, so every number this project has logged stays reproducible and every reader written
+against the old schema keeps working.
+
+* `fov_err` averages the predicted PARAMETERS over the views of a sample and converts the mean once
+  (`predicted_camera`). `fov_err_per_view` converts EVERY VIEW and averages the fields of view
+  (`predicted_camera_per_view`). The two agree exactly on a scene whose views share one camera and
+  part once alpha differs between them, because the field of view is a curved function of alpha.
+  A model that predicts a camera per view can therefore look several degrees off in `fov_err` by
+  the reduction alone, and the two columns side by side are what tells that apart from a real bias.
+* `fov_view_spread` and `alpha_view_spread` are the standard deviation over the VIEWS OF ONE SAMPLE,
+  averaged over the samples. They are not `fov_pred_std` and `alpha_pred_std`, which are the scatter
+  over the SAMPLES of a test camera. A one camera per scene model has `fov_view_spread` exactly zero
+  whatever its `fov_pred_std` is, and that is the number to look at before reading anything into the
+  gap between the two error columns.
+"""
 
 REFINE_FIELDS = [
     "fov_pred_refined",
@@ -592,6 +676,12 @@ FLOAT_FORMAT = {
     "alpha_pred_mean": "{:.6f}",
     "alpha_pred_std": "{:.6f}",
     "alpha_err": "{:.6f}",
+    # The formats of their per parameter counterparts, so the two readings of one row can be
+    # subtracted by eye without a reader having to notice a change of precision.
+    "fov_pred_mean_per_view": "{:.4f}",
+    "fov_err_per_view": "{:.4f}",
+    "fov_view_spread": "{:.4f}",
+    "alpha_view_spread": "{:.6f}",
     "psnr": "{:.4f}",
     "ssim": "{:.6f}",
     "mse": "{:.8f}",
@@ -686,6 +776,17 @@ def summarise_camera(camera: AugCamera, name: str, records: List[Dict[str, float
         "n_finite_fov": len(_finite(fov_pred)),
         "n_finite_psnr": len(_finite(psnr)),
     }
+    # The other reading of the very same predictions, see `predicted_camera_per_view` and
+    # CSV_FIELDS. Built from its own record keys and written into its own columns, so nothing above
+    # this line can move: on a scene whose views share one camera the two readings are the same
+    # number, and where they are not, the pair is the measurement of the difference.
+    fov_per_view = [r.get("fov_pred_per_view") for r in records]
+    row["fov_pred_mean_per_view"] = _mean(fov_per_view)
+    row["fov_err_per_view"] = _mean([abs(value - fov_true) for value in _finite(fov_per_view)])
+    # Spread over the views INSIDE a sample, averaged over the samples, and not to be confused with
+    # `fov_pred_std` and `alpha_pred_std` three lines up, which are the scatter over the samples.
+    row["fov_view_spread"] = _mean([r.get("fov_view_spread") for r in records])
+    row["alpha_view_spread"] = _mean([r.get("alpha_view_spread") for r in records])
     # Only a refined run carries these, and only then do they reach the file, see REFINE_FIELDS.
     fov_refined = [r.get("fov_refined") for r in records]
     if any(value is not None for value in fov_refined):
@@ -815,6 +916,46 @@ def summary_text(
     )
     lines.append(f"mean psnr {_mean([float(row['psnr']) for row in rows]):.3f}")
     lines.append(f"mean ssim {_mean([float(row['ssim']) for row in rows]):.4f}")
+
+    # The two readings of the predicted field of view next to each other, because the gap between
+    # them is a property of the reduction and a reader comparing two checkpoints has to be able to
+    # see whether there is one at all, see `predicted_camera_per_view` and CSV_FIELDS. The spreads
+    # are on the same lines on purpose: without a spread over the views the two columns are the
+    # same number by construction, and a difference without one would be an arithmetic error.
+    per_view = [row for row in rows if "fov_err_per_view" in row]
+    if per_view:
+        lines.append("")
+        lines.append(
+            "the two readings of the predicted field of view. fov_err averages the parameters over "
+            "the views and converts once, fov_err_per_view converts every view and averages after. "
+            "They are one number while the views share a camera, see predicted_camera_per_view"
+        )
+        lines.append(
+            f"{'camera':<18}{'fov_err':>9}{'fov_err_per_view':>18}{'d':>9}"
+            f"{'fov_view_spread':>17}{'alpha_view_spread':>19}"
+        )
+        for row in per_view:
+            lines.append(
+                f"{row['camera']:<18}{float(row['fov_err']):>9.2f}"
+                f"{float(row['fov_err_per_view']):>18.2f}"
+                f"{float(row['fov_err_per_view']) - float(row['fov_err']):>9.2f}"
+                f"{float(row['fov_view_spread']):>17.2f}"
+                f"{float(row['alpha_view_spread']):>19.4f}"
+            )
+        lines.append(
+            f"mean field of view error per view over {len(per_view)} cameras "
+            f"{_mean([float(row['fov_err_per_view']) for row in per_view]):.2f} deg, "
+            f"parameters averaged first {_mean([float(row['fov_err']) for row in per_view]):.2f} deg"
+        )
+        # The spread is the reason the two columns can differ at all, so the sentence that says a
+        # zero spread means the two columns are one measurement belongs in the file, not only here.
+        lines.append(
+            f"spread over the views of a sample, mean "
+            f"{_mean([float(row['fov_view_spread']) for row in per_view]):.2f} deg and "
+            f"{_mean([float(row['alpha_view_spread']) for row in per_view]):.4f} alpha. This is the "
+            "spread WITHIN a sample, not fov_pred_std and alpha_pred_std, which are the scatter over "
+            "the samples. At zero the two readings above are the same measurement"
+        )
 
     refined = [row for row in rows if "fov_err_refined" in row]
     if refined:
@@ -1021,6 +1162,11 @@ def load_model(config, checkpoint: str, device: torch.device):
     thirty frame fly through for every batch as soon as that section exists. The benchmark calls the
     model a few hundred times and never looks at a video, so the section is removed again right after
     the weights are loaded.
+
+    `build_model` also compares the config the checkpoint was trained with against the one it is
+    being built from (`evaluate.check_checkpoint_config`) and refuses the pair when a switch like
+    `model.camera_per_view` disagrees. That matters most here: the weights are identical either way,
+    so a mismatch produces a complete table of wrong numbers and no warning anywhere.
     """
     if not os.path.isfile(checkpoint):
         raise FileNotFoundError(f"no checkpoint at {checkpoint}")
@@ -1172,6 +1318,9 @@ def score_sample(result, mask, camera_model, gt_c2w) -> Dict[str, float]:
         **scores,
         "fov_pred": fov_pred,
         "alpha_pred": alpha_pred,
+        # The second reading of the same intrinsics, see `predicted_camera_per_view`. Read here and
+        # not in `summarise_camera`, because the views of a sample exist only at this point.
+        **predicted_camera_per_view(result.fxfycxcy, camera_model),
         **{key: float(value) for key, value in rpa.items()},
     }
 

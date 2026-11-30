@@ -278,13 +278,48 @@ def test_a_trajectory_that_is_too_short_is_dropped():
 # --- the CSV ---------------------------------------------------------------------------------------
 
 
+OLD_CSV_FIELDS = [
+    "camera", "camera_model", "fov_true", "fov_pred_mean", "fov_pred_std", "fov_err", "fov_pass",
+    "alpha_true", "alpha_pred_mean", "alpha_pred_std", "alpha_err",
+    "psnr", "ssim", "mse", "mask_fraction", "RPA@5", "RPA@15", "RPA@30", "n_samples",
+    "n_finite_fov", "n_finite_psnr",
+]
+"""The schema every `cameras.csv` in the log of this project was written with.
+
+Written out here rather than sliced off `CSV_FIELDS`, because the point of the list is to be the
+record that does not move when `CSV_FIELDS` does: a column appended to the schema has to appear
+BEHIND these twenty one, in this order, or every number the log quotes stops being reproducible.
+"""
+
+OLD_FLOAT_FORMAT = {
+    "fov_true": "{:.4f}", "fov_pred_mean": "{:.4f}", "fov_pred_std": "{:.4f}", "fov_err": "{:.4f}",
+    "alpha_true": "{:.6f}", "alpha_pred_mean": "{:.6f}", "alpha_pred_std": "{:.6f}",
+    "alpha_err": "{:.6f}", "psnr": "{:.4f}", "ssim": "{:.6f}", "mse": "{:.8f}",
+    "mask_fraction": "{:.6f}", "RPA@5": "{:.6f}", "RPA@15": "{:.6f}", "RPA@30": "{:.6f}",
+}
+"""The precision those twenty one columns have always been written with.
+
+The names staying put is half of a reproducible file; the digits are the other half. A column
+reformatted from four decimals to five reads the same to a person and breaks every diff of a run
+against the numbers already in the log, and nothing else in this suite would notice.
+"""
+
+PER_VIEW_FIELDS = [
+    "fov_pred_mean_per_view", "fov_err_per_view", "fov_view_spread", "alpha_view_spread",
+]
+"""The columns the per view reading of the predicted camera added, see `predicted_camera_per_view`."""
+
+
 def test_the_csv_schema_is_the_documented_one(tmp_path):
-    assert bench.CSV_FIELDS == [
-        "camera", "camera_model", "fov_true", "fov_pred_mean", "fov_pred_std", "fov_err", "fov_pass",
-        "alpha_true", "alpha_pred_mean", "alpha_pred_std", "alpha_err",
-        "psnr", "ssim", "mse", "mask_fraction", "RPA@5", "RPA@15", "RPA@30", "n_samples",
-        "n_finite_fov", "n_finite_psnr",
-    ]
+    assert bench.CSV_FIELDS[: len(OLD_CSV_FIELDS)] == OLD_CSV_FIELDS, (
+        "the columns the log of this project quotes have to stay where they were, in this order"
+    )
+    assert bench.CSV_FIELDS[len(OLD_CSV_FIELDS):] == PER_VIEW_FIELDS, (
+        "the per view reading is appended behind them and nowhere else"
+    )
+    assert {key: bench.FLOAT_FORMAT[key] for key in OLD_FLOAT_FORMAT} == OLD_FLOAT_FORMAT, (
+        "a column of the old schema changed precision, so its numbers stop matching the log"
+    )
     camera = AugCamera("ucm", 160.0, 0.62)
     records = [
         {"mse": 0.01, "psnr": 20.0, "ssim": 0.8, "mask_fraction": 0.7, "fov_pred": 158.0,
@@ -369,6 +404,169 @@ def test_a_camera_that_fails_on_every_sample_still_fails():
     assert "FAIL" in text and "WARNING" in text
 
 
+# --- the two readings of the predicted field of view ----------------------------------------------
+#
+# The model predicts alpha (and beta) per view now. `fov_err` averages the PARAMETERS over the views
+# of a sample and converts the mean once, which is what every number in the log of this project was
+# produced with and what stays; `fov_err_per_view` converts every view and averages the fields of
+# view. The two are one number while the views share a camera and part once they do not, because
+# `camera_theta` is a strongly curved function of alpha. Both are written so that a shift in the
+# table of a per view checkpoint can be told apart from a shift made by the reduction.
+
+
+def view_intrinsics(alphas, fx=0.32, camera_model="ucm"):
+    """Predicted intrinsics [v, d] of one sample, one alpha per view."""
+    width = {"ucm": 5, "eucm": 6}[camera_model] if camera_model in ("ucm", "eucm") else 4
+    rows = [([fx, fx, 0.5, 0.5, float(alpha), 1.0])[:width] for alpha in alphas]
+    return torch.tensor(rows, dtype=torch.float32)
+
+
+def test_the_spread_is_the_one_training_logs_and_not_a_second_definition():
+    """`train.view_spread` itself, so a spread here and a `camera/*_spread` in wandb are one number.
+
+    Reimplementing it would be three lines and would be free to drift: a biased standard deviation
+    here against an unbiased one there, or a single view reported as zero disagreement instead of as
+    no measurement at all. Pinned as identity because that is the claim.
+    """
+    import train
+
+    assert bench.view_spread is train.view_spread
+
+
+def test_the_two_readings_are_one_number_while_the_views_share_a_camera():
+    """The condition the whole old schema rests on, stated as a test rather than assumed."""
+    shared = view_intrinsics([0.62] * 4)
+    fov, alpha = bench.predicted_camera(shared, "ucm")
+    per_view = bench.predicted_camera_per_view(shared, "ucm")
+
+    assert per_view["fov_pred_per_view"] == pytest.approx(fov, abs=1e-6)
+    assert per_view["fov_view_spread"] == pytest.approx(0.0, abs=1e-9)
+    assert per_view["alpha_view_spread"] == pytest.approx(0.0, abs=1e-9)
+    assert alpha == pytest.approx(0.62, abs=1e-6)
+
+
+def test_the_two_readings_part_once_alpha_differs_between_the_views():
+    """The measurement this pair exists for, on a model whose per view alpha is pulled apart.
+
+    The gap is a property of the reduction alone: the views are symmetric about 0.62 in both cases,
+    so the parameter mean does not move a bit and `fov_err` reports the very same camera, while the
+    mean of the per view fields of view walks away from it and does so faster the wider the spread.
+    A single number would hide exactly that, which is how a per view checkpoint can be read as
+    several degrees biased when nothing about it is.
+    """
+    shared = bench.predicted_camera(view_intrinsics([0.62, 0.62]), "ucm")[0]
+    gaps = []
+    for half_width in (0.05, 0.10):
+        pulled = view_intrinsics([0.62 - half_width, 0.62 + half_width])
+        averaged, alpha = bench.predicted_camera(pulled, "ucm")
+        per_view = bench.predicted_camera_per_view(pulled, "ucm")
+        # The parameters are symmetric, so the reading that averages them first cannot react at all.
+        assert averaged == pytest.approx(shared, abs=1e-4)
+        assert alpha == pytest.approx(0.62, abs=1e-6)
+        # The reading that converts first does, and it is the only one that does.
+        assert per_view["fov_pred_per_view"] > averaged + 1.0
+        assert per_view["alpha_view_spread"] == pytest.approx(
+            float(torch.tensor([0.62 - half_width, 0.62 + half_width]).std()), abs=1e-6
+        )
+        assert per_view["fov_view_spread"] > 1.0
+        gaps.append(per_view["fov_pred_per_view"] - averaged)
+    assert gaps[1] > gaps[0] > 0.0, "a wider spread has to move the two readings further apart"
+    # The size of it at the operating point of this project, so a refactor that quietly linearised
+    # the conversion would be caught by the number and not only by the sign.
+    assert gaps[0] == pytest.approx(3.14, abs=0.2)
+    assert gaps[1] == pytest.approx(24.46, abs=0.5)
+
+
+def test_a_camera_model_without_alpha_reports_no_alpha_spread():
+    """A pinhole checkpoint has nothing to spread, and None is not the same claim as zero."""
+    per_view = bench.predicted_camera_per_view(view_intrinsics([0.0] * 3, camera_model="pinhole"),
+                                               "pinhole")
+    assert per_view["alpha_view_spread"] is None
+    assert per_view["fov_view_spread"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_a_single_view_has_no_spread_to_report():
+    """One view is no disagreement to measure, which `train.view_spread` answers with None."""
+    per_view = bench.predicted_camera_per_view(view_intrinsics([0.62]), "ucm")
+    assert per_view["fov_view_spread"] is None and per_view["alpha_view_spread"] is None
+    assert per_view["fov_pred_per_view"] == pytest.approx(
+        bench.predicted_camera(view_intrinsics([0.62]), "ucm")[0], abs=1e-6
+    )
+
+
+def test_both_readings_refuse_a_checkpoint_without_the_extra_intrinsics():
+    """One check for the two, so neither can be fed four columns while the other refuses them."""
+    four = torch.tensor([[0.3, 0.3, 0.5, 0.5]], dtype=torch.float32)
+    with pytest.raises(ValueError, match="the ucm camera model needs 5"):
+        bench.predicted_camera(four, "ucm")
+    with pytest.raises(ValueError, match="the ucm camera model needs 5"):
+        bench.predicted_camera_per_view(four, "ucm")
+
+
+def per_view_record(fov_pred, fov_per_view, fov_spread, alpha_spread, alpha_pred=0.62):
+    return {"mse": 0.01, "psnr": 20.0, "ssim": 0.8, "mask_fraction": 0.7,
+            "fov_pred": fov_pred, "alpha_pred": alpha_pred,
+            "fov_pred_per_view": fov_per_view, "fov_view_spread": fov_spread,
+            "alpha_view_spread": alpha_spread,
+            "RPA@5": 0.5, "RPA@15": 0.75, "RPA@30": 1.0}
+
+
+def test_the_spread_over_the_views_is_not_the_scatter_over_the_samples():
+    """The confusion the column names exist to prevent, measured from both sides.
+
+    `fov_pred_std` and `alpha_pred_std` are the scatter of the per SAMPLE numbers over the samples
+    of a test camera. `fov_view_spread` and `alpha_view_spread` are the disagreement between the
+    VIEWS inside a sample, averaged over the samples. They are independent: a one camera per scene
+    model can have a large scatter and no spread, and a per view model can have a large spread and
+    no scatter at all. Each case is built here so that a column swapped for the other one fails.
+    """
+    camera = AugCamera("ucm", 160.0, 0.62)
+
+    scattered = bench.summarise_camera(camera, "ucm_160_a062", [
+        per_view_record(150.0, 150.0, 0.0, 0.0),
+        per_view_record(170.0, 170.0, 0.0, 0.0),
+    ])
+    assert scattered["fov_pred_std"] == pytest.approx(10.0), "the samples disagree"
+    assert scattered["fov_view_spread"] == pytest.approx(0.0), "their views do not"
+    assert scattered["alpha_view_spread"] == pytest.approx(0.0)
+
+    spread = bench.summarise_camera(camera, "ucm_160_a062", [
+        per_view_record(160.0, 168.0, 12.0, 0.07),
+        per_view_record(160.0, 168.0, 12.0, 0.07),
+    ])
+    assert spread["fov_pred_std"] == pytest.approx(0.0), "the samples agree"
+    assert spread["fov_view_spread"] == pytest.approx(12.0), "their views do not"
+    assert spread["alpha_view_spread"] == pytest.approx(0.07)
+    # And the pair of error columns, which is the point of carrying the spread at all.
+    assert spread["fov_err"] == pytest.approx(0.0)
+    assert spread["fov_err_per_view"] == pytest.approx(8.0)
+
+
+def test_the_per_view_error_is_the_mean_of_the_per_sample_errors():
+    """The same reduction `fov_err` uses, so the two columns are subtractable."""
+    camera = AugCamera("ucm", 160.0, 0.62)
+    row = bench.summarise_camera(camera, "ucm_160_a062", [
+        per_view_record(158.0, 150.0, 5.0, 0.03),
+        per_view_record(164.0, 174.0, 5.0, 0.03),
+    ])
+    assert row["fov_pred_mean_per_view"] == pytest.approx(162.0)
+    assert row["fov_err_per_view"] == pytest.approx(12.0), "mean of |150-160| and |174-160|"
+    assert row["fov_err"] == pytest.approx(3.0), "and the old column is untouched by all of it"
+
+
+def test_the_summary_names_both_readings_and_says_which_is_which():
+    """The file people read has to carry the distinction, not only the source."""
+    camera = AugCamera("ucm", 160.0, 0.62)
+    row = bench.summarise_camera(camera, "ucm_160_a062",
+                                 [per_view_record(160.0, 168.0, 12.0, 0.07)])
+    text = bench.summary_text([row], {"checkpoint": "none"}, None)
+    assert "fov_err_per_view" in text and "fov_view_spread" in text
+    assert "alpha_view_spread" in text
+    assert "averages the parameters over the views and converts once" in text
+    assert "not fov_pred_std and alpha_pred_std, which are the scatter over the samples" in text
+    assert "mean field of view error per view over 1 cameras 8.00 deg" in text
+
+
 # --- end to end with a stubbed model ---------------------------------------------------------------
 
 
@@ -408,9 +606,14 @@ class FakeModel:
     scene and the camera of the target views in pixels.
     """
 
-    def __init__(self, camera_model, views):
+    def __init__(self, camera_model, views, alpha_spread=0.0):
         self.camera_model = camera_model
         self.views = views
+        # How far the stub pulls alpha apart between the views of a sample, symmetrically about the
+        # scene value, so the mean over the views does not move and only a reading that converts
+        # every view separately can see it. Zero is the one camera per scene stub this file was
+        # written with, and at zero every tensor it returns is the one it returned before.
+        self.alpha_spread = float(alpha_spread)
         self.seen = []
         # The intrinsics every rebuilt pass was handed, so a test can read off that the third pass
         # really got the refined camera and not the predicted one again.
@@ -446,10 +649,20 @@ class FakeModel:
             self.overrides.append(fxfycxcy_override.detach().clone())
             row = fxfycxcy_override.reshape(b * v, -1)[0].tolist()
             factor = (row[0] / predicted_fx) ** 2
-        # The same camera in pixels, which is the form the real model hands to its renderer.
-        row_px = [value * size for value in row[:4]] + list(row[4:])
+        # One row per view. Identical rows unless the stub was asked for a camera per view, in which
+        # case alpha is spread symmetrically about the scene value, exactly the shape the per view
+        # alpha head produces: the mean over the views is unchanged, so `fov_err` cannot react and
+        # `fov_err_per_view` is the only column that can. The override path is left alone, because
+        # the refinement hands back one camera for the whole scene.
+        rows = [list(row) for _ in range(b * v)]
+        if self.alpha_spread and fxfycxcy_override is None and len(row) > 4 and b * v > 1:
+            offsets = torch.linspace(-1.0, 1.0, b * v, dtype=torch.float32).tolist()
+            rows = [r[:4] + [r[4] + offset * self.alpha_spread] + r[5:]
+                    for r, offset in zip(rows, offsets)]
+        # The same cameras in pixels, which is the form the real model hands to its renderer.
+        rows_px = [[value * size for value in r[:4]] + list(r[4:]) for r in rows]
         self.last_render = (images * 0.9 * factor).clamp(0, 1)
-        self.last_fx_px = row_px[0]
+        self.last_fx_px = rows_px[0][0]
         cloud = SimpleNamespace(
             _xyz=torch.zeros(2, 3), get_features=torch.zeros(2, 16, 3), _scaling=torch.zeros(2, 3),
             _rotation=torch.zeros(2, 4), _opacity=torch.zeros(2, 1),
@@ -457,7 +670,7 @@ class FakeModel:
         return edict(
             render=self.last_render,
             target_image=images,
-            fxfycxcy=torch.tensor([row] * (b * v), dtype=torch.float32, device=images.device),
+            fxfycxcy=torch.tensor(rows, dtype=torch.float32, device=images.device),
             c2w=batch["c2w"].clone(),
             # Every view is an input view here, and every view is a target view too. The real model
             # draws a subset and the harness reads this field to gather the lines of a refinement
@@ -465,7 +678,7 @@ class FakeModel:
             input_idx=torch.arange(v, device=images.device)[None],
             target_idx=torch.arange(v, device=images.device)[None],
             c2w_target=batch["c2w"].clone(),
-            fxfycxcy_target=torch.tensor([[row_px] * v], dtype=torch.float32, device=images.device),
+            fxfycxcy_target=torch.tensor([rows_px[:v]], dtype=torch.float32, device=images.device),
             gaussians=[cloud],
         )
 
@@ -493,7 +706,8 @@ def write_tartanair_tree(root, camera, frames, size):
     return str(root / "Env" / "Data_hard")
 
 
-def run_benchmark(tmp_path, monkeypatch, camera_model="ucm", camera_set="remap", extra=()):
+def run_benchmark(tmp_path, monkeypatch, camera_model="ucm", camera_set="remap", extra=(),
+                  alpha_spread=0.0):
     views = 4
     size = 32
     source = "lcam_fish" if camera_set == "remap" else "lcam_front"
@@ -502,7 +716,9 @@ def run_benchmark(tmp_path, monkeypatch, camera_model="ucm", camera_set="remap",
     holder = {}
 
     def fake_build_model(config, device, rank):
-        holder["model"] = FakeModel(str(config.model.get("camera_model", "pinhole")), views)
+        holder["model"] = FakeModel(
+            str(config.model.get("camera_model", "pinhole")), views, alpha_spread=alpha_spread
+        )
         return holder["model"]
 
     monkeypatch.setattr(evaluate, "build_model", fake_build_model)
@@ -687,6 +903,88 @@ def test_a_plain_summary_differs_from_the_old_one_only_by_the_renderer_lines(tmp
 def test_a_subset_of_cameras_can_be_selected(tmp_path, monkeypatch):
     out_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--cameras", "pinhole_090,ucm_190_a062"))
     assert [row["camera"] for row in read_rows(out_dir)] == ["pinhole_090", "ucm_190_a062"]
+
+
+def test_the_per_view_columns_are_appended_and_nothing_in_front_of_them_moves(tmp_path, monkeypatch):
+    """The hard condition, measured through the whole harness: the old file is the new file's prefix.
+
+    The file this script wrote before the per view columns existed is reconstructed from the run
+    that really happened, by writing the very same row objects with the old schema, and it has to
+    come out of `write_csv` byte for byte identical to the new file with its last four fields cut
+    off. That pins the whole of the claim: no column moved, none changed format, none changed value,
+    and the four new ones sit behind all of them.
+
+    It is the in repository half of the proof. The other half was run once by hand against the
+    revision before this change, on this stub, and gave the identical twenty one column file; the
+    commit records it. A test cannot hold the old revision, but it can hold this.
+    """
+    captured = {}
+    inner = bench.write_csv
+
+    def recording(path, rows, fields=None):
+        captured.update(rows=[dict(row) for row in rows], fields=fields)
+        return inner(path, rows, fields)
+
+    monkeypatch.setattr(bench, "write_csv", recording)
+    out_dir, _ = run_benchmark(tmp_path, monkeypatch)
+
+    assert captured["fields"] == bench.CSV_FIELDS
+    new_text = open(os.path.join(str(out_dir), "cameras.csv"), encoding="utf-8", newline="").read()
+    old_path = str(tmp_path / "as_it_was.csv")
+    inner(old_path, captured["rows"], OLD_CSV_FIELDS)
+    old_text = open(old_path, encoding="utf-8", newline="").read()
+
+    trimmed = "".join(
+        line.rsplit(",", len(PER_VIEW_FIELDS))[0] + "\r\n"
+        for line in new_text.split("\r\n")
+        if line
+    )
+    assert trimmed == old_text, "a column in front of the new ones moved, changed or was reformatted"
+    # The negative control: the file really did grow, so the comparison above is not vacuous.
+    assert new_text != old_text and len(new_text) > len(old_text)
+
+
+def test_a_one_camera_per_scene_run_reports_the_two_readings_as_one_number(tmp_path, monkeypatch):
+    """With every view on one camera the pair of columns is one measurement, written twice.
+
+    This is what makes the new columns safe to compare against the old numbers in the log: on every
+    checkpoint trained with `model.camera_per_view` off, and on every per view checkpoint whose
+    views happen to agree, the two error columns are the same string.
+    """
+    out_dir, _ = run_benchmark(tmp_path, monkeypatch)
+    for row in read_rows(out_dir):
+        assert row["fov_pred_mean_per_view"] == row["fov_pred_mean"], row["camera"]
+        assert row["fov_err_per_view"] == row["fov_err"], row["camera"]
+        assert float(row["fov_view_spread"]) == pytest.approx(0.0, abs=1e-6)
+        assert float(row["alpha_view_spread"]) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_a_camera_per_view_parts_the_two_readings_in_the_table(tmp_path, monkeypatch):
+    """The negative control of the test above, and the question the columns were added for.
+
+    The stub predicts the same alpha on average and a different one per view. Everything the old
+    schema reports is therefore unchanged to the last digit, including `alpha_pred_mean`, while the
+    per view reading moves by degrees. A table with only the old columns could not tell this
+    checkpoint from the one above, which is exactly the ambiguity in the sieve table.
+    """
+    shared_dir, _ = run_benchmark(tmp_path, monkeypatch)
+    spread_dir, _ = run_benchmark(tmp_path, monkeypatch, alpha_spread=0.10)
+    shared = {row["camera"]: row for row in read_rows(shared_dir)}
+    spread = {row["camera"]: row for row in read_rows(spread_dir)}
+
+    for name, before in shared.items():
+        after = spread[name]
+        for field in OLD_CSV_FIELDS:
+            assert after[field] == before[field], f"{name} {field} moved although the mean did not"
+        assert float(after["fov_view_spread"]) > 1.0, name
+        assert float(after["alpha_view_spread"]) > 0.05, name
+        assert float(after["fov_err_per_view"]) != float(after["fov_err"]), name
+        # And the one that is the point: the per view reading sees a camera the old column cannot.
+        assert abs(float(after["fov_pred_mean_per_view"]) - float(after["fov_pred_mean"])) > 1.0, name
+
+    summary = open(os.path.join(str(spread_dir), "summary.txt"), encoding="utf-8").read()
+    assert "the two readings of the predicted field of view" in summary
+    assert "mean field of view error per view over 15 cameras" in summary
 
 
 # --- the optional refinement --------------------------------------------------------------------
@@ -1570,3 +1868,22 @@ def test_an_unknown_camera_name_is_reported(tmp_path):
 def test_an_unknown_baseline_csv_is_reported(tmp_path):
     with pytest.raises(FileNotFoundError, match="baseline-csv"):
         bench.summary_text([], {}, str(tmp_path / "missing.csv"))
+
+
+def test_the_benchmark_refuses_a_checkpoint_built_with_the_wrong_camera_per_view(tmp_path):
+    """`load_model` inherits the guard, which is the path this table is actually produced through.
+
+    The benchmark is where the damage would be done: the weights of the two arms are the same set,
+    so a mismatch produces fifteen rows of plausible numbers for a model that was never trained,
+    and nothing in `cameras.csv` or `summary.txt` would say so. The check lives in
+    `evaluate.check_checkpoint_config` and its own behaviour is pinned in
+    `tests/test_camera_per_view.py`; what this pins is that the benchmark goes through it.
+    """
+    path = str(tmp_path / "per_view.pt")
+    torch.save({"model": {}, "config": {"model": {"camera_per_view": True}}}, path)
+    config = edict({
+        "model": {"class_name": "torch.nn.Identity", "camera_per_view": False},
+        "inference": False,
+    })
+    with pytest.raises(ValueError, match="trained with model.camera_per_view true"):
+        bench.load_model(config, path, torch.device("cpu"))

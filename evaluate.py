@@ -131,6 +131,55 @@ def extract_state_dict(checkpoint: Any) -> Dict[str, Any]:
     return cleaned
 
 
+GUARDED_MODEL_KEYS: Dict[str, Any] = {"camera_per_view": True}
+"""Model switches that have to agree between the checkpoint and the config it is loaded into.
+
+A switch belongs here when it changes what the weights MEAN without changing which weights exist.
+`model.camera_per_view` is exactly that: the per view heads are created whichever way the switch is
+set, so that a checkpoint moves between the two arms of the comparison without a key mismatch (see
+`ERayZer.__init__`), and the switch only decides whether their output is used. Loading a checkpoint
+trained with it on into a model built with it off therefore reports nothing at all, neither a
+missing nor an unexpected key, and quietly measures a different model: demonstrated on a per view
+run whose alpha reads 0.3359 instead of 0.6200 with `missing=[]` and `unexpected=[]`.
+
+The value next to the key is the default the model itself applies when the config does not mention
+the switch, and it has to stay in step with the one in `ERayZer.__init__`, because the check
+compares the EFFECTIVE setting on both sides and not the presence of a key.
+"""
+
+
+def check_checkpoint_config(config: edict, checkpoint: Any, ckpt_path: str = "") -> None:
+    """Refuse a checkpoint whose training config contradicts the config it is being loaded into.
+
+    `train.save_checkpoint` writes the whole training config under "config", and nothing read it
+    until now. Together with `load_state_dict(strict=False)` that left a silent failure mode for
+    every switch in `GUARDED_MODEL_KEYS`, which is worse than a crash: the run finishes, writes a
+    table, and the table is wrong.
+
+    Only keys the checkpoint really carries are compared. A checkpoint saved before a switch existed
+    says nothing about it, and the released `erayzer_multi.pt` carries no config at all, so neither
+    may be refused; an absent key is not a disagreement.
+    """
+    trained = checkpoint.get("config") if isinstance(checkpoint, dict) else None
+    trained_model = trained.get("model") if isinstance(trained, dict) else None
+    if not isinstance(trained_model, dict):
+        return
+    where = f" ({ckpt_path})" if ckpt_path else ""
+    for key, default in GUARDED_MODEL_KEYS.items():
+        if key not in trained_model:
+            continue
+        trained_value = bool(trained_model[key])
+        built_value = bool(config.model.get(key, default))
+        if trained_value != built_value:
+            raise ValueError(
+                f"this checkpoint{where} was trained with model.{key} {str(trained_value).lower()} "
+                f"and is being loaded into a model built with model.{key} "
+                f"{str(built_value).lower()}. The two share every weight, so nothing would be "
+                f"reported as missing or unexpected and the measurement would be silently wrong. "
+                f"Pass -s model.{key} {str(trained_value).lower()} or use the config of the run."
+            )
+
+
 def build_model(config: edict, device: torch.device, rank: int) -> torch.nn.Module:
     module_name, class_name = config.model.class_name.rsplit(".", 1)
     model_cls = importlib.import_module(module_name).__dict__[class_name]
@@ -139,6 +188,9 @@ def build_model(config: edict, device: torch.device, rank: int) -> torch.nn.Modu
     # On the CPU: a training checkpoint also holds the optimiser state, which is twice the size of
     # the weights and is never needed here, and load_state_dict copies onto the device anyway.
     checkpoint = torch.load(ckpt_path, map_location="cpu")
+    # Before a single weight is copied: a config that contradicts the one the checkpoint was trained
+    # with has to stop the run, not colour its results, see `check_checkpoint_config`.
+    check_checkpoint_config(config, checkpoint, str(ckpt_path))
     state_dict = extract_state_dict(checkpoint)
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
     if rank == 0:
