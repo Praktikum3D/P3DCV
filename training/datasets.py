@@ -96,6 +96,10 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             camera_aug_per_view_fraction=float(
                 dataset.get("camera_aug_per_view_fraction", DEFAULT_PER_VIEW_FRACTION)
             ),
+            # The loader has to know how many Gaussians per pixel the head predicts, because that is
+            # the resolution the rendering and the loss live at and therefore the resolution a real
+            # target image is needed at, see TartanAirDataset._augmented_views.
+            gs_per_pixel_sqrt=int(config.model.get("gs_per_pixel_sqrt", 1)),
         )
 
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")

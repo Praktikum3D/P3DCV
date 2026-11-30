@@ -938,11 +938,14 @@ def test_forward_pass_plumbs_the_data_mask_through():
     assert 'data.get("data_mask")' in source
     # padded together with the images, or the view indices would point at the wrong views
     assert source.index("data_mask_all = torch.cat") < source.index("v_all = v")
-    # split with the same batch_idx / input_idx gather the images use
-    assert "data_mask_all[batch_idx, input_idx]" in source
-    assert "data_mask_all[batch_idx, target_idx]" in source
+    # Split with the same batch_idx / input_idx gather the images use. The tensor it is split out of
+    # is data_mask_hr_all, the mask at the resolution the Gaussians and the loss live at, which with
+    # model.gs_per_pixel_sqrt at 1 is data_mask_all itself, see ERayZer.forward.
+    assert "image_hr_all, data_mask_hr_all = image_data_all, data_mask_all" in source
+    assert "data_mask_hr_all[batch_idx, input_idx]" in source
+    assert "data_mask_hr_all[batch_idx, target_idx]" in source
     # the split happens before the masking and before the result
-    split = source.index("data_mask_input = data_mask_all[batch_idx, input_idx]")
+    split = source.index("data_mask_input = data_mask_hr_all[batch_idx, input_idx]")
     assert split < source.index("mask_corner_opacity_from_data")
     assert split < source.index("result.target_data_mask")
     # and the old path is still there untouched for runs without augmentation

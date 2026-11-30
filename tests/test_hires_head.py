@@ -1,0 +1,558 @@
+"""More than one Gaussian per input pixel: `model.gs_per_pixel_sqrt`.
+
+The transformer stays at the configured image size and keeps its 16 by 16 pixel tokens. Only the
+last linear layer grows: with `u = model.gs_per_pixel_sqrt` every token decodes a (16u) by (16u)
+block, so the Gaussian grid, the rays the Gaussians sit on, the rendering and the loss all live at
+`u` times the image size, and the loader hands over a real image of that size instead of an
+interpolated one.
+
+What these tests are here to pin:
+
+* `u = 1` is the model as it was. The bit identity against the previous revision of the code itself
+  was checked once, outside pytest, by capturing the full state dict and every tensor of a forward
+  pass of the tiny model before the change and comparing them after with `torch.equal`; all of them
+  were equal. What stays here is the structural half of that claim, which does not need a git
+  checkout to run: the head keeps its width, the scale bounds keep their values, the Gaussian grid
+  and the render resolution stay the image resolution.
+* The initialisation that carries a trained checkpoint across: every pixel row of the old head goes
+  to its `u*u` children and nowhere else, and the model that comes out of it renders what the model
+  it came from rendered.
+* The pieces that would quietly produce a wrong number rather than an error: a `scaling_max` that
+  does not move with the bias would keep exactly the largest Gaussians large, and the target
+  interpolation in `train.compute_loss` would score a high resolution rendering against a blown up
+  low resolution image.
+
+Run from the repository root:
+    pytest tests/test_hires_head.py
+"""
+
+import math
+import os
+import random as pyrandom
+import sys
+import tempfile
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+from easydict import EasyDict as edict
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+cv2 = pytest.importorskip("cv2")
+
+import train
+import test_camera_aug as aug_tests
+import test_eucm_base as eucm_tests
+
+needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="the renderer needs a GPU")
+
+# The tiny model of test_eucm_base: 16 by 16 images, 8 by 8 patches, so 2 by 2 tokens.
+IMAGE = 16
+PATCH = 8
+CHANNELS = 3 + (3 + 1) ** 2 * 3 + 3 + 4 + 1  # xyz, sh, scaling, rotation, opacity
+
+
+def config(u, **model):
+    return eucm_tests.model_config("eucm", gs_per_pixel_sqrt=u, **model)
+
+
+def build(u, monkeypatch, **model):
+    return eucm_tests.build_model(config(u, **model), monkeypatch)
+
+
+def batch(u, device="cuda", seed=0):
+    """The tiny batch, plus the high resolution views the model needs once u is above one.
+
+    The low resolution images are the same tensors for every u, so two models disagreeing about the
+    rendering cannot be blamed on different inputs to the transformer.
+    """
+    data = eucm_tests.sample_batch(device=device, seed=seed)
+    if u > 1:
+        g = torch.Generator().manual_seed(seed + 100)
+        shape = list(data["image"].shape)
+        shape[-2:] = [shape[-2] * u, shape[-1] * u]
+        data["image_hr"] = torch.rand(*shape, generator=g).to(device)
+    return data
+
+
+def psnr(a, b):
+    return -10.0 * math.log10(max(F.mse_loss(a, b).item(), 1e-12))
+
+
+# ---------------------------------------------------------------------------------------------------
+# 1. u = 1 is the model from before
+
+
+@needs_gpu
+def test_one_gaussian_per_pixel_keeps_the_head_and_the_resolutions(monkeypatch):
+    """Every quantity the switch touches is at the value it had before the switch existed."""
+    model = build(1, monkeypatch)
+
+    assert (model.gph, model.gpw) == (model.ph, model.pw) == (PATCH, PATCH)
+    assert model.image_token_decoder[1].out_features == PATCH * PATCH * CHANNELS
+    assert (model.gaussian_image.height, model.gaussian_image.width) == (IMAGE, IMAGE)
+    assert model.upsampler.scaling_bias == config(1).model.get("scaling_bias", -2.3)
+    assert model.upsampler.scaling_max == config(1).model.get("scaling_max", -1.2)
+    assert model.corner_mask.numel() == IMAGE * IMAGE
+
+    result = model(batch(1))
+    assert result.render.shape[-2:] == (IMAGE, IMAGE)
+    assert result.target_image.shape[-2:] == (IMAGE, IMAGE)
+
+
+@needs_gpu
+def test_the_switch_defaults_to_one(monkeypatch):
+    """A config without the key behaves like a config with the key at 1, parameter set included."""
+    base = config(1)
+    del base.model["gs_per_pixel_sqrt"]
+    without = eucm_tests.build_model(base, monkeypatch)
+    with_one = build(1, monkeypatch)
+
+    assert without.gs_per_pixel_sqrt == 1
+    shapes = {name: tuple(p.shape) for name, p in without.named_parameters()}
+    assert shapes == {name: tuple(p.shape) for name, p in with_one.named_parameters()}
+
+
+@needs_gpu
+def test_a_nonsense_factor_is_refused(monkeypatch):
+    with pytest.raises(ValueError):
+        build(0, monkeypatch)
+
+
+# ---------------------------------------------------------------------------------------------------
+# 2. the head really is u*u times wider and everything downstream follows
+
+
+@needs_gpu
+@pytest.mark.parametrize("u", [2, 3])
+def test_the_head_and_the_gaussian_grid_grow_with_u(u, monkeypatch):
+    model = build(u, monkeypatch)
+
+    assert (model.gph, model.gpw) == (PATCH * u, PATCH * u)
+    assert model.image_token_decoder[1].out_features == (PATCH * u) ** 2 * CHANNELS
+    assert (model.gaussian_image.height, model.gaussian_image.width) == (IMAGE * u, IMAGE * u)
+    assert model.corner_mask.numel() == (IMAGE * u) ** 2
+
+    result = model(batch(u))
+    # One Gaussian per sub pixel of every input view, rendered and supervised at the fine resolution.
+    assert result.render.shape[-2:] == (IMAGE * u, IMAGE * u)
+    assert result.target_image.shape[-2:] == (IMAGE * u, IMAGE * u)
+    assert result.pixelalign_xyz.shape[-2:] == (IMAGE * u, IMAGE * u)
+    assert result.gaussians[0].get_xyz.shape[0] == 2 * (IMAGE * u) ** 2  # two input views
+
+
+@needs_gpu
+def test_the_high_resolution_target_is_required_and_checked(monkeypatch):
+    """Silence here would mean training against whatever happened to be in the batch."""
+    model = build(2, monkeypatch)
+    with pytest.raises(ValueError, match="image_hr"):
+        model(eucm_tests.sample_batch())
+
+    wrong = batch(2)
+    wrong["image_hr"] = wrong["image_hr"][..., :-2, :-2]
+    with pytest.raises(ValueError, match="expected"):
+        model(wrong)
+
+
+@needs_gpu
+def test_the_data_mask_has_to_come_in_the_high_resolution_too(monkeypatch):
+    """The mask hides the Gaussians of the empty image border, so it indexes the Gaussian grid."""
+    model = build(2, monkeypatch, mask_input_corners=True)
+    data = batch(2)
+    data["data_mask"] = torch.ones(1, 3, 1, IMAGE, IMAGE, device="cuda")
+    with pytest.raises(ValueError, match="data_mask_hr"):
+        model(data)
+
+    data["data_mask_hr"] = torch.ones(1, 3, 1, IMAGE * 2, IMAGE * 2, device="cuda")
+    data["data_mask_hr"][..., :4, :] = 0.0
+    result = model(data)
+    assert result.target_data_mask.shape[-2:] == (IMAGE * 2, IMAGE * 2)
+    assert result.render.shape[-2:] == (IMAGE * 2, IMAGE * 2)
+
+
+# ---------------------------------------------------------------------------------------------------
+# 3. the scale bounds
+
+
+@pytest.mark.parametrize("u", [1, 2, 4])
+def test_both_scale_bounds_move_with_u(u):
+    """Lowering only the bias would leave exactly the Gaussians that sit at the cap at their old size.
+
+    The cap is not decoration: config/erayzer_train_tartanair.yaml has scaling_bias -3.0 and
+    scaling_max -2.0, one log unit apart, so a trained checkpoint keeps its largest Gaussians right
+    at it. A cap that stays put would hold those at their old footprint while every other Gaussian
+    shrinks by log(u), which is the opposite of what a finer head is for.
+    """
+    from erayzer_core.model.erayzer import GaussiansUpsampler
+
+    cfg = config(u)
+    cfg.model.scaling_bias = -3.0
+    cfg.model.scaling_max = -2.0
+    upsampler = GaussiansUpsampler(cfg)
+
+    assert upsampler.scaling_bias == pytest.approx(-3.0 - math.log(u))
+    assert upsampler.scaling_max == pytest.approx(-2.0 - math.log(u))
+    assert upsampler.opacity_bias == cfg.model.get("opacity_bias", -2.0), "opacity is untouched"
+
+
+@needs_gpu
+def test_the_predicted_gaussians_really_are_smaller(monkeypatch):
+    """Through to_gs and the clamp, not just the two attributes."""
+    cfg = config(2)
+    cfg.model.scaling_bias = -3.0
+    cfg.model.scaling_max = -2.0
+    fine = eucm_tests.build_model(cfg, monkeypatch)
+
+    coarse_cfg = config(1)
+    coarse_cfg.model.scaling_bias = -3.0
+    coarse_cfg.model.scaling_max = -2.0
+    coarse = eucm_tests.build_model(coarse_cfg, monkeypatch)
+
+    raw = torch.zeros(1, 4, CHANNELS, device="cuda")
+    raw[..., 55:58] = 5.0  # scaling well above the cap, so the clamp decides
+    _, _, scaling_fine, _, _ = fine.upsampler.to_gs(raw)
+    _, _, scaling_coarse, _, _ = coarse.upsampler.to_gs(raw)
+    ratio = torch.exp(scaling_fine - scaling_coarse)
+    assert torch.allclose(ratio, torch.full_like(ratio, 0.5), atol=1e-6)
+
+
+# ---------------------------------------------------------------------------------------------------
+# 4. the initialisation out of a one Gaussian per pixel checkpoint
+
+
+def test_one_parent_channel_lands_in_exactly_its_four_children():
+    """The index formula, checked by setting a single row and looking for it everywhere.
+
+    The head output is read as 'b v n (ph pw c) -> b (v n ph pw) c', so channel c of pixel (i, j)
+    is row ((i * pw + j) * C + c). After tiling with u, the same channel of the child (2i + di,
+    2j + dj) is row (((2i + di) * 2pw + (2j + dj)) * C + c) and nothing else may carry the value.
+    """
+    ph = pw = 4
+    channels = 5
+    u = 2
+    old = torch.zeros(ph * pw * channels, 3)
+    i, j, c = 1, 3, 2
+    old[(i * pw + j) * channels + c] = torch.tensor([7.0, -1.0, 0.5])
+
+    new = train.tile_gaussian_head_weight(old, u, ph, pw)
+    assert new.shape == (ph * u * pw * u * channels, 3)
+
+    expected = {
+        (((u * i + di) * (pw * u) + (u * j + dj)) * channels + c)
+        for di in range(u)
+        for dj in range(u)
+    }
+    nonzero = set(torch.nonzero(new.abs().sum(dim=1)).flatten().tolist())
+    assert nonzero == expected
+    for row in expected:
+        assert torch.equal(new[row], old[(i * pw + j) * channels + c])
+
+
+def test_every_parent_row_reaches_its_children_and_the_total_is_conserved():
+    """Not one channel but all of them, so a formula that happens to work for one cannot pass."""
+    ph, pw, channels, u = 2, 3, 4, 3
+    old = torch.randn(ph * pw * channels, 2)
+    new = train.tile_gaussian_head_weight(old, u, ph, pw)
+
+    for i in range(ph):
+        for j in range(pw):
+            for c in range(channels):
+                parent = old[(i * pw + j) * channels + c]
+                for di in range(u):
+                    for dj in range(u):
+                        row = ((i * u + di) * (pw * u) + (j * u + dj)) * channels + c
+                        assert torch.equal(new[row], parent), (i, j, c, di, dj)
+
+
+def test_a_shape_that_cannot_be_explained_raises_instead_of_starting_from_noise():
+    """A silent skip would leave the most important weight random and look like a resumed run."""
+    model = torch.nn.Module()
+    model.gs_per_pixel_sqrt = 2
+    model.ph = model.pw = 8
+    model.image_token_decoder = torch.nn.Sequential(
+        torch.nn.Identity(), torch.nn.Linear(16, (8 * 2) ** 2 * CHANNELS, bias=False)
+    )
+
+    good = {train.GAUSSIAN_HEAD_WEIGHT: torch.randn(8 * 8 * CHANNELS, 16)}
+    assert train.adapt_gaussian_head(good, model)[train.GAUSSIAN_HEAD_WEIGHT].shape == (
+        (8 * 2) ** 2 * CHANNELS,
+        16,
+    )
+
+    for bad in (torch.randn(8 * 8 * CHANNELS, 32), torch.randn(7 * 8 * CHANNELS, 16)):
+        with pytest.raises(ValueError):
+            train.adapt_gaussian_head({train.GAUSSIAN_HEAD_WEIGHT: bad}, model)
+
+
+@needs_gpu
+def test_a_checkpoint_resumed_through_build_model_is_rebuilt(monkeypatch):
+    """training.resume_ckpt is how this run starts, so the rebuild has to sit on that path."""
+    coarse = build(1, monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "ckpt.pt")
+        torch.save({"model": {f"module.{k}": v for k, v in coarse.state_dict().items()}}, path)
+
+        cfg = config(2)
+        cfg.model.class_name = "erayzer_core.model.erayzer.ERayZer"
+        cfg.training.resume_ckpt = path
+        fine = train.build_model(cfg, torch.device("cuda"), rank=1)
+
+    old = coarse.image_token_decoder[1].weight
+    new = fine.image_token_decoder[1].weight
+    assert new.shape == (old.shape[0] * 4, old.shape[1])
+    assert torch.equal(new, train.tile_gaussian_head_weight(old, 2, PATCH, PATCH))
+    # everything that did not change shape came across untouched
+    assert torch.equal(fine.mlp_fuse[1].weight, coarse.mlp_fuse[1].weight)
+
+
+# ---------------------------------------------------------------------------------------------------
+# 5. the property the index formula exists for: the picture survives the rebuild
+
+
+def shuffled_pixels(weight, u, ph, pw):
+    """The same weight values with the children assigned to the wrong parents.
+
+    The control for the test below. Every channel keeps its own distribution, so the Gaussians are
+    the same multiset as in the tiled head and only sit on the wrong rays; a tiled head that scored
+    no better than this one would say the index formula carries no information.
+    """
+    rows, d = weight.shape
+    channels = rows // (ph * u * pw * u)
+    grid = weight.reshape(ph * u * pw * u, channels, d)
+    order = torch.randperm(grid.shape[0], generator=torch.Generator().manual_seed(7))
+    return grid[order].reshape(rows, d)
+
+
+@needs_gpu
+def test_the_tiled_model_renders_what_the_model_it_came_from_rendered(monkeypatch, capsys):
+    """The whole point of the initialisation, measured where it matters, on the rendering.
+
+    A randomly initialised model is a scene like any other as far as the renderer is concerned, so
+    this does not need a trained checkpoint to be meaningful: the claim is that four children on
+    their own sub pixel rays, each half the size of their parent, draw the picture the parent drew.
+    The number to beat is the same model with the very same weight values assigned to the wrong sub
+    pixels, which is what "the formula is right" has to mean.
+    """
+    coarse = build(1, monkeypatch)
+    fine = build(2, monkeypatch)
+    state = dict(coarse.state_dict())
+    state = train.adapt_gaussian_head(state, fine)
+    missing, unexpected = fine.load_state_dict(state, strict=False)
+    assert not unexpected
+
+    control = build(2, monkeypatch)
+    control.load_state_dict(state, strict=False)
+    with torch.no_grad():
+        control.image_token_decoder[1].weight.copy_(
+            shuffled_pixels(fine.image_token_decoder[1].weight, 2, PATCH, PATCH)
+        )
+
+    # the second control the plan names: a model that shares nothing with the parent
+    torch.manual_seed(12345)
+    stranger = eucm_tests.build_model(config(2), monkeypatch)
+
+    with torch.no_grad():
+        low = coarse(batch(1)).render.clamp(0, 1)
+        high = fine(batch(2)).render.clamp(0, 1)
+        wrong = control(batch(2)).render.clamp(0, 1)
+        other = stranger(batch(2)).render.clamp(0, 1)
+
+    b, v, c, h, w = low.shape
+    upsampled = F.interpolate(
+        low.reshape(b * v, c, h, w), scale_factor=2, mode="bilinear", align_corners=False
+    ).reshape(b, v, c, h * 2, w * 2)
+
+    tiled_psnr = psnr(high, upsampled)
+    control_psnr = psnr(wrong, upsampled)
+    stranger_psnr = psnr(other, upsampled)
+    downsampled = F.avg_pool2d(high.reshape(b * v, c, h * 2, w * 2), 2).reshape(b, v, c, h, w)
+    down_psnr = psnr(downsampled, low)
+    with capsys.disabled():
+        print(
+            f"\n  tiled head vs upsampled parent:            {tiled_psnr:.2f} dB"
+            f"\n  shuffled head vs upsampled parent:         {control_psnr:.2f} dB"
+            f"\n  unrelated model vs upsampled parent:       {stranger_psnr:.2f} dB"
+            f"\n  tiled head averaged back down vs parent:   {down_psnr:.2f} dB"
+        )
+
+    assert low.std().item() > 1e-4, "a blank rendering would make this test vacuous"
+    assert tiled_psnr > control_psnr + 3.0
+    assert tiled_psnr > stranger_psnr + 3.0
+    assert down_psnr > control_psnr + 3.0
+
+
+# ---------------------------------------------------------------------------------------------------
+# 6. the loss never gets to interpolate the target
+
+
+def loss_config(u, camera_model="pinhole"):
+    return edict(
+        {
+            "model": {"camera_model": camera_model, "gs_per_pixel_sqrt": u},
+            "training": {"l2_loss_weight": 1.0, "perceptual_loss_weight": 0.0},
+        }
+    )
+
+
+def test_the_loss_refuses_a_target_it_would_have_to_interpolate():
+    """train.compute_loss used to upsample silently, which would score blur against blur."""
+    pred = torch.rand(1, 2, 3, 32, 32)
+    small = torch.rand(1, 2, 3, 16, 16)
+    result = edict(render=pred, target_image=small, fxfycxcy_target=torch.zeros(1, 2, 4))
+
+    with pytest.raises(ValueError, match="image_hr"):
+        train.compute_loss(result, {"image": small}, loss_config(2), edict())
+
+    # the same mismatch is still interpolated for a one Gaussian per pixel run, unchanged
+    metrics = train.compute_loss(result, {"image": small}, loss_config(1), edict())
+    assert torch.isfinite(metrics.loss)
+
+
+@needs_gpu
+def test_a_whole_step_takes_its_loss_at_the_high_resolution(monkeypatch):
+    """End to end: the shapes agree, so the guard above never fires on the real path."""
+    model = build(2, monkeypatch)
+    data = batch(2)
+    result = model(data)
+    metrics = train.compute_loss(result, data, loss_config(2), edict())
+
+    assert result.render.shape == result.target_image.shape
+    assert result.render.shape[-2:] == (IMAGE * 2, IMAGE * 2)
+    assert torch.isfinite(metrics.loss)
+    metrics.loss.backward()
+    assert model.image_token_decoder[1].weight.grad.abs().sum().item() > 0
+
+
+def test_the_mask_from_the_batch_is_only_used_when_it_fits():
+    """batch["data_mask"] is the low resolution one; taking it at face value would broadcast wrongly."""
+    pred = torch.rand(1, 2, 3, 32, 32)
+    target = torch.rand(1, 2, 3, 32, 32)
+    result = edict(render=pred, target_image=target, fxfycxcy_target=torch.zeros(1, 2, 4))
+    batch_fields = {"image": target, "data_mask": torch.ones(1, 2, 1, 16, 16)}
+
+    metrics = train.compute_loss(result, batch_fields, loss_config(2), edict())
+    assert metrics.mask_fraction.item() == 1.0, "the low resolution mask must have been ignored"
+
+
+# ---------------------------------------------------------------------------------------------------
+# 7. the loader: 256 and 512 of one and the same camera
+
+
+@pytest.fixture(scope="module")
+def tiny_root():
+    with tempfile.TemporaryDirectory() as tmp:
+        aug_tests.write_trajectory(tmp, [aug_tests.synthetic_fisheye(seed=i) for i in range(3)])
+        yield tmp
+
+
+def sample_at(root, u, seed=5, **kwargs):
+    data = aug_tests.build_dataset(
+        root,
+        camera_augmentation=True,
+        camera_aug_per_view_fraction=0.0,
+        gs_per_pixel_sqrt=u,
+        **kwargs,
+    )
+    pyrandom.seed(seed)
+    return data[0]
+
+
+def test_the_loader_gives_both_resolutions_of_the_same_camera(tiny_root):
+    """One remap at 2 * image_size, the low resolution image is the box average of it.
+
+    The normalized intrinsics have to be the same number for both resolutions, because fx and cx of
+    `remap_views` both scale with the output size; that is what makes a 512 rendering of a camera
+    read off 256 pixel images meaningful at all.
+    """
+    one = sample_at(tiny_root, 1)
+    two = sample_at(tiny_root, 2)
+
+    assert one["image"].shape == (2, 3, 32, 32)
+    assert two["image"].shape == (2, 3, 32, 32)
+    assert two["image_hr"].shape == (2, 3, 64, 64)
+    assert two["data_mask"].shape == (2, 1, 32, 32)
+    assert two["data_mask_hr"].shape == (2, 1, 64, 64)
+
+    assert two["aug_fov_true"].item() == one["aug_fov_true"].item(), "the same drawn camera"
+    assert two["aug_model"].item() == one["aug_model"].item()
+    assert torch.allclose(two["fxfycxcy"], one["fxfycxcy"], rtol=1e-6, atol=0.0)
+
+    # the low resolution image is the fine one averaged down, not a second resampling
+    assert torch.equal(two["image"], F.avg_pool2d(two["image_hr"], 2))
+
+
+def test_the_low_resolution_image_is_the_one_the_checkpoint_was_trained_on(tiny_root, capsys):
+    """How far the one remap path moves the image the tokenizer reads, at the real image size.
+
+    A `u = 1` run samples the source into a 2 * 256 intermediate and averages that down; a `u = 2`
+    run samples into a 2 * 512 one, averages to 512 and averages again to 256. Both are box averages
+    of bilinear samples of the same 1000 pixel source, taken at different sample densities, so they
+    differ by a resampling rounding and not by content. The plan expected over 45 dB; measured here
+    it is around 43 on this synthetic fixture and 42 on a real `lcam_fish` frame, which is an RMS
+    error of about two levels out of 255. Below 40 would mean something other than rounding.
+
+    Run at the real 256, deliberately: the number shrinks with the output size, because a small
+    output averages more source pixels per output pixel and the two densities then disagree more
+    (33.9 dB at 32 pixels, 40.7 at 128, 43.5 at 256 on this fixture).
+    """
+    one = sample_at(tiny_root, 1, image_size=256)
+    two = sample_at(tiny_root, 2, image_size=256)
+    quality = psnr(two["image"], one["image"])
+    with capsys.disabled():
+        print(f"\n  tokenizer image, one remap against two: {quality:.2f} dB")
+    assert quality > 40.0, f"{quality:.1f} dB between the two paths is a different picture"
+
+
+def test_the_fine_mask_agrees_with_the_one_the_low_resolution_run_uses(tiny_root):
+    """The fine mask is the one the loss uses, the coarse one is its box average by construction.
+
+    The comparison against a `u = 1` run is at the real image size on purpose. Both masks are the
+    same analytic valid region, decided per supersampled pixel and averaged down, so they can only
+    disagree on the ring where the region ends, and that ring is a larger share of a small image
+    (1.6 percent of the pixels at 32, 0.15 percent at 256).
+    """
+    coarse = sample_at(tiny_root, 2)
+    assert torch.equal(coarse["data_mask"], (F.avg_pool2d(coarse["data_mask_hr"], 2) > 0.999).float())
+
+    one = sample_at(tiny_root, 1, image_size=256)
+    two = sample_at(tiny_root, 2, image_size=256)
+    assert 0.0 < one["data_mask"].mean().item() < 1.0, "a full or empty mask would be vacuous"
+    agreement = (two["data_mask"] == one["data_mask"]).float().mean().item()
+    assert agreement > 0.998, f"only {agreement:.4f} of the mask agrees with the u = 1 loader"
+
+
+def test_the_loader_refuses_the_fine_mode_without_the_augmentation(tiny_root):
+    """Only the resampling path reads the full resolution source, so only it can deliver image_hr."""
+    with pytest.raises(ValueError, match="camera_augmentation"):
+        aug_tests.build_dataset(tiny_root, camera_augmentation=False, gs_per_pixel_sqrt=2)
+
+
+def test_the_config_hands_the_factor_to_the_loader(tiny_root):
+    """build_dataset reads it off model.gs_per_pixel_sqrt, which is where the model reads it."""
+    from training.datasets import build_dataset
+
+    cfg = edict(
+        {
+            "dataset": {
+                "name": "tartanair",
+                "train_path": tiny_root,
+                "camera_name": "lcam_fish",
+                "camera_augmentation": True,
+                "camera_aug_per_view_fraction": 0.0,
+            },
+            "model": {
+                "image_tokenizer": {"image_size": 32, "patch_size": 16},
+                "gs_per_pixel_sqrt": 2,
+            },
+            "training": {
+                "num_views": 2,
+                "num_input_views": 1,
+                "view_selector": {"type": "uniform"},
+            },
+        }
+    )
+    assert build_dataset(cfg, split="train").gs_per_pixel_sqrt == 2
+    cfg.model.gs_per_pixel_sqrt = 1
+    assert build_dataset(cfg, split="train").gs_per_pixel_sqrt == 1

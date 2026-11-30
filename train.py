@@ -105,6 +105,67 @@ def worker_init_fn(worker_id: int) -> None:
     np.random.seed(seed)
 
 
+GAUSSIAN_HEAD_WEIGHT = "image_token_decoder.1.weight"
+"""The one weight whose shape depends on model.gs_per_pixel_sqrt, see ERayZer.__init__."""
+
+
+def tile_gaussian_head_weight(weight: torch.Tensor, u: int, ph: int, pw: int) -> torch.Tensor:
+    """Give every pixel row of the Gaussian head to its u*u children, [ph*pw*C, d] -> [ph*u*pw*u*C, d].
+
+    The head decodes one token into a ph by pw block of pixels, and `ERayZer.forward` reads its
+    output as 'b v n (ph pw c) -> b (v n ph pw) c', so the row of channel c of pixel (i, j) sits at
+    ((i * pw + j) * C + c). Raising u to 2 turns that block into a 2 ph by 2 pw one and every old
+    pixel into the four children (2i + di, 2j + dj).
+
+    Copying the parent row into all four of them is the initialisation that leaves the prediction
+    where it was: the children inherit the same depth, rotation, opacity and colour, so they describe
+    the same surface, but each one is multiplied onto the ray of its OWN sub pixel further down, and
+    `GaussiansUpsampler` has already shrunk them by log(u) so four of them cover what one covered.
+    Starting from random weights instead would throw away the whole pretrained reconstruction.
+    """
+    rows, d = weight.shape
+    if rows % (ph * pw) != 0:
+        raise ValueError(
+            f"{GAUSSIAN_HEAD_WEIGHT} has {rows} rows, which is not a multiple of the patch "
+            f"{ph}x{pw} of the checkpoint"
+        )
+    channels = rows // (ph * pw)
+    tiled = weight.reshape(ph, pw, channels, d)
+    tiled = tiled[:, None, :, None, :, :].expand(ph, u, pw, u, channels, d)
+    return tiled.reshape(ph * u * pw * u * channels, d)
+
+
+def adapt_gaussian_head(state_dict: Dict[str, torch.Tensor], model: torch.nn.Module) -> Dict[str, torch.Tensor]:
+    """Fit a checkpoint of a one Gaussian per pixel head onto a model with u*u of them.
+
+    `load_state_dict` refuses a shape mismatch even with strict=False, so the rebuild happens here,
+    before it is called. A mismatch that `tile_gaussian_head_weight` cannot explain raises instead of
+    being skipped, because skipping it would silently start the most important weight of the model
+    from its random initialisation and the run would look like it had resumed.
+    """
+    old = state_dict.get(GAUSSIAN_HEAD_WEIGHT)
+    if old is None:
+        return state_dict
+    want = model.state_dict()[GAUSSIAN_HEAD_WEIGHT]
+    if old.shape == want.shape:
+        return state_dict
+
+    u = int(getattr(model, "gs_per_pixel_sqrt", 1))
+    ph, pw = int(getattr(model, "ph", 0)), int(getattr(model, "pw", 0))
+    rebuilt = None
+    if u > 1 and ph > 0 and old.shape[1] == want.shape[1] and old.shape[0] * u * u == want.shape[0]:
+        rebuilt = tile_gaussian_head_weight(old, u, ph, pw)
+    if rebuilt is None or rebuilt.shape != want.shape:
+        raise ValueError(
+            f"cannot load {GAUSSIAN_HEAD_WEIGHT} of shape {tuple(old.shape)} into a model that "
+            f"wants {tuple(want.shape)} with model.gs_per_pixel_sqrt={u}; the checkpoint belongs to "
+            "a different patch size or a different channel layout"
+        )
+    state_dict = dict(state_dict)
+    state_dict[GAUSSIAN_HEAD_WEIGHT] = rebuilt.to(dtype=want.dtype)
+    return state_dict
+
+
 def build_model(config: edict, device: torch.device, rank: int) -> torch.nn.Module:
     module_name, class_name = config.model.class_name.rsplit(".", 1)
     model_cls = importlib.import_module(module_name).__dict__[class_name]
@@ -118,6 +179,7 @@ def build_model(config: edict, device: torch.device, rank: int) -> torch.nn.Modu
             key.removeprefix("module."): value
             for key, value in state_dict.items()
         }
+        state_dict = adapt_gaussian_head(state_dict, model)
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
         if is_rank0(rank):
             print(f"Loaded checkpoint: {resume_ckpt}")
@@ -304,6 +366,16 @@ def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, l
     pred = result.render.clamp(0.0, 1.0)
     target = result.get("target_image", batch["image"])
     if pred.shape[-2:] != target.shape[-2:]:
+        # Upsampling the target to the render resolution is the one thing a run with more than one
+        # Gaussian per pixel must never do: it would supervise a 512 pixel rendering against a blown
+        # up 256 pixel image and report a sharpness that was never in the data. The loader delivers a
+        # real high resolution target for that mode, so a mismatch here is a wiring error.
+        if int(config.model.get("gs_per_pixel_sqrt", 1)) > 1:
+            raise ValueError(
+                f"the rendering is {tuple(pred.shape[-2:])} and the target {tuple(target.shape[-2:])}; "
+                "with model.gs_per_pixel_sqrt > 1 the target has to be the high resolution image the "
+                "loader provides as 'image_hr', never an interpolated one"
+            )
         b, v = target.shape[:2]
         target = F.interpolate(
             target.reshape(b * v, *target.shape[2:]),
@@ -322,7 +394,14 @@ def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, l
     # Resolved first, because its presence also tells loss_render_mask that the static image circle
     # guessed from the dataset name no longer applies.
     data_mask = result.get("target_data_mask")
-    if data_mask is None and "data_mask" in batch and batch["data_mask"].shape[1] == v:
+    if (
+        data_mask is None
+        and "data_mask" in batch
+        and batch["data_mask"].shape[1] == v
+        # The batch field is the mask at the token resolution; it only fits when the rendering is
+        # taken at that resolution too, which is every run with one Gaussian per pixel.
+        and batch["data_mask"].shape[-2:] == pred.shape[-2:]
+    ):
         data_mask = batch["data_mask"]
     if data_mask is not None:
         data_mask = data_mask.detach().to(device=pred.device, dtype=pred.dtype)

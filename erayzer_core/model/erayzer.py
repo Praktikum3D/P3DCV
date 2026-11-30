@@ -140,6 +140,17 @@ class GaussiansUpsampler(nn.Module):
         self.scaling_max = self.config.model.get("scaling_max", -1.2)
         self.opacity_bias = self.config.model.get("opacity_bias", -2.0)
 
+        # With model.gs_per_pixel_sqrt = u every input pixel becomes u*u Gaussians sitting on a u
+        # times finer ray grid, so each of them has to cover u times less of the image to paint the
+        # same surface. scaling is a log size, so dividing the size by u is subtracting log(u), and
+        # BOTH ends move: scaling_max is where the largest Gaussians of a trained checkpoint sit, and
+        # leaving the cap where it was would keep exactly those at their old size while every other
+        # Gaussian shrinks, which is the opposite of what a sharper head is for.
+        u = int(self.config.model.get("gs_per_pixel_sqrt", 1))
+        if u > 1:
+            self.scaling_bias = self.scaling_bias - math.log(u)
+            self.scaling_max = self.scaling_max - math.log(u)
+
         """
         xyz : torch.tensor of shape (n_gaussians, 3)
         features : torch.tensor of shape (n_gaussians, (sh_degree + 1) ** 2, 3)
@@ -343,13 +354,36 @@ class ERayZer(nn.Module):
         )
         self.mlp_fuse.apply(_init_weights)
 
-        # 3D gaussian decoder
-        self.gs_per_pixel_sqrt = self.config.model.gs_per_pixel_sqrt
+        # 3D gaussian decoder.
+        #
+        # model.gs_per_pixel_sqrt = u is the only thing that makes the Gaussians finer than the
+        # transformer: the token grid stays hh x ww at the configured image size, but every token now
+        # decodes a (ph*u) x (pw*u) block instead of a ph x pw one, so the Gaussian grid is u times
+        # finer per axis and u*u Gaussians are born per input pixel. The transformer, its tokens and
+        # its plucker embedding are untouched, only this last linear layer grows, which is what keeps
+        # the cost of a sharper reconstruction in one place.
+        #
+        # gph and gpw are therefore the block size of everything on the Gaussian side, while ph and
+        # pw stay the patch size of the tokenizers. At u = 1 the two are the same object and every
+        # expression below is literally the one from before.
+        self.gs_per_pixel_sqrt = int(self.config.model.get("gs_per_pixel_sqrt", 1))
+        if self.gs_per_pixel_sqrt < 1:
+            raise ValueError(
+                f"model.gs_per_pixel_sqrt is a positive integer, got {self.config.model.gs_per_pixel_sqrt!r}"
+            )
+        self.gph = self.ph * self.gs_per_pixel_sqrt
+        self.gpw = self.pw * self.gs_per_pixel_sqrt
+        # Height and width of the Gaussian ray grid, the resolution the target views are rendered and
+        # supervised at. cam_info_to_plucker reads height and width off this object.
+        self.gaussian_image = edict(
+            height=int(self.config.model.target_image.height) * self.gs_per_pixel_sqrt,
+            width=int(self.config.model.target_image.width) * self.gs_per_pixel_sqrt,
+        )
         self.image_token_decoder = nn.Sequential(
             nn.LayerNorm(self.d, bias=False),
             nn.Linear(
                 self.d,
-                (self.ph * self.pw) * (
+                (self.gph * self.gpw) * (
                     3 + (self.config.model.gaussians.sh_degree + 1) ** 2 * 3 + 3 + 4 + 1
                 ),
                 bias=False,
@@ -396,9 +430,11 @@ class ERayZer(nn.Module):
         # not persistent: the mask is derived from the configured image size, no checkpoint carries it
         self.register_buffer(
             "corner_mask",
-            corner_gaussian_mask(self.hh, self.ww, self.ph, self.pw),
+            corner_gaussian_mask(self.hh, self.ww, self.gph, self.gpw),
             persistent=False,
         )
+
+        self.color_skip = None
 
         # config backup
         self.config_bk = copy.deepcopy(self.config)
@@ -501,6 +537,35 @@ class ERayZer(nn.Module):
         if data_mask_all is not None:
             data_mask_all = data_mask_all.to(device=device, dtype=image_data_all.dtype)
 
+        # The high resolution views, [b, v_all, c, h*u, w*u]. With more than one Gaussian per input
+        # pixel the Gaussian grid, the rendering and the loss all live at h*u, w*u, so the target has
+        # to be a real image of that size; upsampling the h x w one would measure sharpness that was
+        # never in the data. The loader delivers it as "image_hr", see TartanAirDataset.
+        u = self.gs_per_pixel_sqrt
+        image_hr_all = data_mask_hr_all = None
+        if u > 1:
+            image_hr_all = data.get("image_hr")
+            if image_hr_all is None:
+                raise ValueError(
+                    "model.gs_per_pixel_sqrt > 1 renders and supervises at the high resolution and "
+                    "needs the batch field 'image_hr'; the tartanair loader produces it, see "
+                    "TartanAirDataset._augmented_views"
+                )
+            image_hr_all = image_hr_all.to(device=device, dtype=image_data_all.dtype)
+            if image_hr_all.shape[-2:] != (h * u, w * u):
+                raise ValueError(
+                    f"'image_hr' is {tuple(image_hr_all.shape[-2:])}, expected {(h * u, w * u)} for "
+                    f"model.gs_per_pixel_sqrt={u}"
+                )
+            data_mask_hr_all = data.get("data_mask_hr")
+            if data_mask_hr_all is None and data_mask_all is not None:
+                raise ValueError(
+                    "a batch with 'data_mask' and model.gs_per_pixel_sqrt > 1 also needs "
+                    "'data_mask_hr', the same mask at the resolution the loss is taken at"
+                )
+            if data_mask_hr_all is not None:
+                data_mask_hr_all = data_mask_hr_all.to(device=device, dtype=image_data_all.dtype)
+
         # Padding input to 10 views if less than 10 views (repeat the last view)
         if v < 10:
             pad_input = True
@@ -513,9 +578,20 @@ class ERayZer(nn.Module):
             if data_mask_all is not None:  # the padded views repeat the last one, mask included
                 last_mask = data_mask_all[:, -1:, ...].repeat(1, pad_views, 1, 1, 1)
                 data_mask_all = torch.cat([data_mask_all, last_mask], dim=1)
+            if image_hr_all is not None:  # the high resolution views repeat with them
+                last_hr = image_hr_all[:, -1:, ...].repeat(1, pad_views, 1, 1, 1)
+                image_hr_all = torch.cat([image_hr_all, last_hr], dim=1)
+            if data_mask_hr_all is not None:
+                last_mask_hr = data_mask_hr_all[:, -1:, ...].repeat(1, pad_views, 1, 1, 1)
+                data_mask_hr_all = torch.cat([data_mask_hr_all, last_mask_hr], dim=1)
         else:
             pad_input = False
             v_all = v
+
+        if u == 1:
+            # One Gaussian per pixel: the high resolution views ARE the views, so every expression
+            # below that reads them is the one this model always had.
+            image_hr_all, data_mask_hr_all = image_data_all, data_mask_all
 
         '''se3 pose prediction for all views'''
         # tokenize images, add spatial-temporal p.e.
@@ -588,13 +664,16 @@ class ERayZer(nn.Module):
         img_tokens_input = img_tokens_all[batch_idx, input_idx]                 # [b, v_input, n, d]
         c2w_target = pred_c2w[batch_idx, target_idx]                            # [b, v_target, 4, 4]
         fxfycxcy_target = pred_fxfycxcy[batch_idx, target_idx].clone()          # [b, v_target, 4]
-        target_image = image_data_all[batch_idx, target_idx]
+        # Target image and masks come from the high resolution views, which at u = 1 are the views
+        # themselves: the loss is taken where the Gaussians are, and the corner mask indexes the
+        # Gaussian grid.
+        target_image = image_hr_all[batch_idx, target_idx]
         v_input = input_idx.shape[1]
         data_mask_input = data_mask_target = None
-        if data_mask_all is not None:
-            data_mask_input = data_mask_all[batch_idx, input_idx]                # [b, v_input, 1, h, w]
-            data_mask_target = data_mask_all[batch_idx, target_idx]              # [b, v_target, 1, h, w]
-    
+        if data_mask_hr_all is not None:
+            data_mask_input = data_mask_hr_all[batch_idx, input_idx]             # [b, v_input, 1, h*u, w*u]
+            data_mask_target = data_mask_hr_all[batch_idx, target_idx]           # [b, v_target, 1, h*u, w*u]
+
         plucker_rays_input = cam_info_to_plucker(c2w_input, fxfycxcy_input, self.config.model.target_image, normalized=normalized, return_moment=True, camera_model=self.config.model.get("camera_model", "pinhole"))
         plucker_rays_input = rearrange(plucker_rays_input, '(b v) c h w -> b v h w c', b=b, v=v_input)
         plucker_emb_input = self.input_pose_tokenizer(plucker_rays_input)                                     # [b*v_input, n, d]
@@ -622,17 +701,17 @@ class ERayZer(nn.Module):
             v=v_input,
         )
         img_aligned_gaussians = rearrange(
-            img_aligned_gaussians, 
-            'b v n (ph pw c) -> b (v n ph pw) c', 
-            ph=self.ph,
-            pw=self.pw,
+            img_aligned_gaussians,
+            'b v n (ph pw c) -> b (v n ph pw) c',
+            ph=self.gph,
+            pw=self.gpw,
         )
         xyz, features, scaling, rotation, opacity = self.upsampler.to_gs(img_aligned_gaussians)
         if self.mask_input_corners:
             # right here, so every later user of opacity sees the same tensor: the renderer, the video
             # renderer and the usage and opacity statistics further down
             if data_mask_input is not None:
-                opacity = mask_corner_opacity_from_data(opacity, data_mask_input, self.ph, self.pw)
+                opacity = mask_corner_opacity_from_data(opacity, data_mask_input, self.gph, self.gpw)
             else:
                 opacity = mask_corner_opacity(opacity, self.corner_mask, v_input)
         img_aligned_xyz = rearrange(
@@ -641,22 +720,24 @@ class ERayZer(nn.Module):
             v=v_input,
             hh=self.hh,
             ww=self.ww,
-            ph=self.ph,
-            pw=self.pw,
+            ph=self.gph,
+            pw=self.gpw,
         )
 
         if self.config.model.hard_pixelalign:
             img_aligned_xyz = img_aligned_xyz.mean(dim=2, keepdim=True)
             img_aligned_xyz = self.range_func(img_aligned_xyz)
-            plucker_rays_input = cam_info_to_plucker(c2w_input, fxfycxcy_input, self.config.model.target_image, normalized=normalized, return_moment=False, camera_model=self.config.model.get("camera_model", "pinhole"))
+            # self.gaussian_image is model.target_image scaled by u, so every Gaussian sits on the ray
+            # of its OWN sub pixel of the input view rather than four of them sharing one ray.
+            plucker_rays_input = cam_info_to_plucker(c2w_input, fxfycxcy_input, self.gaussian_image, normalized=normalized, return_moment=False, camera_model=self.config.model.get("camera_model", "pinhole"))
             plucker_rays_input = rearrange(plucker_rays_input, '(b v) c h w -> b v c h w', b=b)
             ray_o, ray_d = plucker_rays_input.split([3, 3], dim=2)
             img_aligned_xyz = ray_o + img_aligned_xyz * ray_d
             xyz = rearrange(
                 img_aligned_xyz,
                 "b v c (hh ph) (ww pw) -> b (v hh ww ph pw) c",
-                ph=self.ph,
-                pw=self.pw,
+                ph=self.gph,
+                pw=self.gpw,
             )
         else:
             xyz = img_aligned_xyz 
@@ -671,7 +752,9 @@ class ERayZer(nn.Module):
 
         loss_metrics = None
         render = None
-        height, width = h, w
+        # Render where the Gaussians are. fxfycxcy is normalized by the image size, so the same
+        # camera denormalized by h*u, w*u is the same physical camera at the finer resolution.
+        height, width = h * u, w * u
         if normalized:
             fxfycxcy_target[..., 0] *= width
             fxfycxcy_target[..., 1] *= height
@@ -703,16 +786,16 @@ class ERayZer(nn.Module):
         gaussians_usage = []
         gaussians_scale = []
         gaussians_opacity = []
-        for b in range(xyz.size(0)):
+        for i in range(xyz.size(0)):
             self.renderer.gaussians_model.empty()
             gaussians_model = copy.deepcopy(self.renderer.gaussians_model)
             gaussians.append(
                 gaussians_model.set_data(
-                    xyz[b].detach().float(),
-                    features[b].detach().float(),
-                    scaling[b].detach().float(),
-                    rotation[b].detach().float(),
-                    opacity[b].detach().float(),
+                    xyz[i].detach().float(),
+                    features[i].detach().float(),
+                    scaling[i].detach().float(),
+                    rotation[i].detach().float(),
+                    opacity[i].detach().float(),
                 )
             )
 
@@ -740,8 +823,8 @@ class ERayZer(nn.Module):
                 v=v_input,
                 hh=self.hh,
                 ww=self.ww,
-                ph=self.ph,
-                pw=self.pw,
+                ph=self.gph,
+                pw=self.gpw,
             )
             pixelalign_xyz.append(img_aligned_xyz)
         pixelalign_xyz = torch.stack(pixelalign_xyz, dim=0)
@@ -946,14 +1029,18 @@ class ERayZer(nn.Module):
                     batch_fx = frame_fxfycxcy[start:end].unsqueeze(0)  # [1, batch_size, 4]
 
                     # Call renderer on minibatch
+                    # The intrinsics arrive already denormalized by the resolution the target views
+                    # were rendered at, h*u by w*u, so the video has to use that same resolution or
+                    # it would draw a zoomed in crop of the scene.
+                    video_size = self.config.model.image_tokenizer.image_size * self.gs_per_pixel_sqrt
                     rendered_images_batch = self.renderer(
                         xyz,
                         features,
                         scaling,
                         rotation,
                         opacity,
-                        self.config.model.image_tokenizer.image_size,
-                        self.config.model.image_tokenizer.image_size,
+                        video_size,
+                        video_size,
                         C2W=batch_c2w,
                         fxfycxcy=batch_fx,
                     ).render.squeeze(0)  # [batch_size, H, W, 3]

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import Dataset
 
@@ -194,6 +195,7 @@ class TartanAirDataset(Dataset):
         camera_aug_mix: Optional[Dict[str, float]] = None,
         camera_aug_supersample: int = DEFAULT_SUPERSAMPLE,
         camera_aug_per_view_fraction: float = DEFAULT_PER_VIEW_FRACTION,
+        gs_per_pixel_sqrt: int = 1,
     ) -> None:
         self.dataset_path = os.path.abspath(os.path.expanduser(dataset_path))
         self.camera_name = camera_name
@@ -210,6 +212,16 @@ class TartanAirDataset(Dataset):
         self.camera_aug_supersample = max(1, int(camera_aug_supersample))
         self.camera_aug_mix = normalize_mix(camera_aug_mix) if self.camera_augmentation else None
         self.camera_aug_per_view_fraction = float(camera_aug_per_view_fraction)
+        # model.gs_per_pixel_sqrt = u makes the model render and take its loss at u times the token
+        # resolution, so it needs a real image of that size next to the one the tokenizer reads. The
+        # augmentation resamples from the 1000 x 1000 source, so that image is genuine data and not
+        # an upsampled 256 one, which is the whole reason the sharper head can be measured at all.
+        self.gs_per_pixel_sqrt = max(1, int(gs_per_pixel_sqrt))
+        if self.gs_per_pixel_sqrt > 1 and not self.camera_augmentation:
+            raise ValueError(
+                "model.gs_per_pixel_sqrt > 1 needs dataset.camera_augmentation, which is the only "
+                "path that resamples from the full resolution source and can deliver 'image_hr'"
+            )
         if not 0.0 <= self.camera_aug_per_view_fraction <= 1.0:
             raise ValueError(
                 "dataset.camera_aug_per_view_fraction is a share between 0 and 1, got "
@@ -377,8 +389,17 @@ class TartanAirDataset(Dataset):
         tossed when the fraction is positive, so a fraction of zero leaves the random stream, and
         with it every drawn camera, exactly where it was before.
 
+        With `gs_per_pixel_sqrt` above one the remap is run ONCE, at `image_size * u`, and the image
+        the tokenizer reads is the box average of that one. Two separate remaps would be cleaner but
+        cost five times the CPU per sample, and the loader is already the part that has to keep a GPU
+        busy. The consequence is that the `image_size` output is no longer bit for bit the one a run
+        with `u = 1` gets (that one averages a `image_size * supersample` intermediate, this one an
+        `image_size * u * supersample` one); `tests/test_hires_head.py` measures the difference and
+        it is far above 45 dB, so it is a rounding difference and not a different picture.
+
         Returns the images, the per view intrinsics and the extra batch fields `data_mask`,
-        `aug_fov_true`, `aug_alpha_true` and `aug_model`, the last three shaped as `_aug_truth` says.
+        `aug_fov_true`, `aug_alpha_true` and `aug_model`, the last three shaped as `_aug_truth` says,
+        plus `image_hr` and `data_mask_hr` once `u` is above one.
         """
         rng = np.random.default_rng(random.getrandbits(63))
         per_view = (
@@ -387,27 +408,32 @@ class TartanAirDataset(Dataset):
         )
         frames = [self._load_native_image(record, frame_idx) for frame_idx in indices]
 
+        # The size the remap is run at. fx and cx of `remap_views` both scale with it, so dividing by
+        # it gives the SAME normalized intrinsics for every size: one camera, two resolutions.
+        u = self.gs_per_pixel_sqrt
+        size = self.image_size * u
+
         if per_view:
             # One camera per view, so one remap per view. `remap_views` is reused per frame rather
             # than generalised, which keeps the shared path byte for byte the tested one.
             cameras = [sample_camera(rng, self.camera_aug_mix) for _ in indices]
             remapped = [
-                remap_views([frame], camera, self.image_size, self.camera_aug_supersample)
+                remap_views([frame], camera, size, self.camera_aug_supersample)
                 for frame, camera in zip(frames, cameras)
             ]
             images = torch.cat([item[0] for item in remapped], dim=0)
             data_mask = torch.cat([item[1] for item in remapped], dim=0)
             intr_px = torch.stack([item[2] for item in remapped], dim=0)            # [v, 4]
-            intr = intr_px / self.image_size if self.normalize_intrinsics else intr_px
+            intr = intr_px / size if self.normalize_intrinsics else intr_px
             intrinsics = intr.contiguous()
             alphas = [item[3] for item in remapped]
         else:
             camera = sample_camera(rng, self.camera_aug_mix)
             cameras = [camera] * len(indices)
             images, data_mask, intr_px, alpha_true = remap_views(
-                frames, camera, self.image_size, self.camera_aug_supersample
+                frames, camera, size, self.camera_aug_supersample
             )
-            intr = intr_px / self.image_size if self.normalize_intrinsics else intr_px
+            intr = intr_px / size if self.normalize_intrinsics else intr_px
             intrinsics = intr[None].expand(len(indices), -1).contiguous()
             alphas = [alpha_true] * len(indices)
 
@@ -417,6 +443,18 @@ class TartanAirDataset(Dataset):
             "aug_alpha_true": self._aug_truth([float(a) for a in alphas], torch.float32),
             "aug_model": self._aug_truth([c.code for c in cameras], torch.long),
         }
+        if u > 1:
+            # Keep the high resolution views for the renderer and the loss, and hand the tokenizer
+            # the box average of them. avg_pool2d over an integer factor IS cv2.INTER_AREA, the
+            # filter `_apply_remap` uses to come down from the supersampled intermediate, so the two
+            # resolutions are the same picture and not two different resamplings of the source. The
+            # mask threshold 0.999 is the one of `_apply_remap`: a pixel counts as data only if the
+            # whole box it averages is data.
+            extra["image_hr"] = images
+            extra["data_mask_hr"] = data_mask
+            images = F.avg_pool2d(images, u)
+            data_mask = (F.avg_pool2d(data_mask, u) > 0.999).to(data_mask.dtype)
+            extra["data_mask"] = data_mask
         return images, intrinsics, extra
 
     def _select_views(self, num_frames: int) -> List[int]:
