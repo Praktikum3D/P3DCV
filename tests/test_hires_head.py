@@ -54,26 +54,35 @@ PATCH = 8
 CHANNELS = 3 + (3 + 1) ** 2 * 3 + 3 + 4 + 1  # xyz, sh, scaling, rotation, opacity
 
 
-def config(u, **model):
-    return eucm_tests.model_config("eucm", gs_per_pixel_sqrt=u, **model)
+def config(u, views=3, inputs=2, **model):
+    """The tiny model of test_eucm_base with a view split this file can choose.
+
+    The default is the split that file uses, two input views and one target view. The video renderer
+    interpolates a trajectory through the target views and needs at least two of them, so the tests
+    that ask for `create_visual` take four views instead.
+    """
+    cfg = eucm_tests.model_config("eucm", gs_per_pixel_sqrt=u, **model)
+    cfg.training.num_views = views
+    cfg.training.num_input_views = inputs
+    cfg.training.num_target_views = views - inputs
+    return cfg
 
 
-def build(u, monkeypatch, **model):
-    return eucm_tests.build_model(config(u, **model), monkeypatch)
+def build(u, monkeypatch, views=3, inputs=2, **model):
+    return eucm_tests.build_model(config(u, views, inputs, **model), monkeypatch)
 
 
-def batch(u, device="cuda", seed=0):
+def batch(u, views=3, device="cuda", seed=0):
     """The tiny batch, plus the high resolution views the model needs once u is above one.
 
     The low resolution images are the same tensors for every u, so two models disagreeing about the
     rendering cannot be blamed on different inputs to the transformer.
     """
-    data = eucm_tests.sample_batch(device=device, seed=seed)
+    g = torch.Generator().manual_seed(seed)
+    data = {"image": torch.rand(1, views, 3, IMAGE, IMAGE, generator=g).to(device)}
     if u > 1:
         g = torch.Generator().manual_seed(seed + 100)
-        shape = list(data["image"].shape)
-        shape[-2:] = [shape[-2] * u, shape[-1] * u]
-        data["image_hr"] = torch.rand(*shape, generator=g).to(device)
+        data["image_hr"] = torch.rand(1, views, 3, IMAGE * u, IMAGE * u, generator=g).to(device)
     return data
 
 
@@ -128,14 +137,14 @@ def test_a_nonsense_factor_is_refused(monkeypatch):
 @needs_gpu
 @pytest.mark.parametrize("u", [2, 3])
 def test_the_head_and_the_gaussian_grid_grow_with_u(u, monkeypatch):
-    model = build(u, monkeypatch)
+    model = build(u, monkeypatch, views=4)
 
     assert (model.gph, model.gpw) == (PATCH * u, PATCH * u)
     assert model.image_token_decoder[1].out_features == (PATCH * u) ** 2 * CHANNELS
     assert (model.gaussian_image.height, model.gaussian_image.width) == (IMAGE * u, IMAGE * u)
     assert model.corner_mask.numel() == (IMAGE * u) ** 2
 
-    result = model(batch(u))
+    result = model(batch(u, views=4), create_visual=True)
     # One Gaussian per sub pixel of every input view, rendered and supervised at the fine resolution.
     assert result.render.shape[-2:] == (IMAGE * u, IMAGE * u)
     assert result.target_image.shape[-2:] == (IMAGE * u, IMAGE * u)
@@ -602,6 +611,61 @@ def test_the_loader_refuses_the_fine_mode_without_the_augmentation(tiny_root):
 
 
 # ---------------------------------------------------------------------------------------------------
+# 7b. the forward pass no longer copies every Gaussian when nobody is going to read them
+
+
+@needs_gpu
+@pytest.mark.parametrize("u", [1, 2])
+def test_the_statistics_are_the_numbers_the_copies_used_to_produce(u, monkeypatch):
+    """Against the GaussianModel properties themselves, which is where they used to come from.
+
+    `result.gaussians[0]` is still built by the old code when somebody asks for it, so this compares
+    the new arithmetic with the old one on the same forward pass, to the last bit of the float.
+    """
+    model = build(u, monkeypatch, views=4)
+    result = model(batch(u, views=4), create_visual=True)
+
+    gaussian = result.gaussians[0]
+    used = gaussian.get_opacity > 0.05
+    assert result.gaussians_usage[0] == (used.sum() / used.numel()).item()
+    assert result.gaussians_scale[0] == gaussian.get_scaling.mean().item()
+    assert result.gaussians_opacity[0] == gaussian.get_opacity.mean().item()
+    assert 0.0 <= result.gaussians_usage[0] <= 1.0
+    assert result.gaussians_scale[0] > 0.0
+
+
+@needs_gpu
+def test_the_statistics_survive_without_the_gaussian_objects(monkeypatch):
+    """They are what the training loop could log, and the training loop never builds the objects."""
+    model = build(2, monkeypatch, views=4)
+    data = batch(2, views=4)
+    training = model(data)
+    visual = model(data, create_visual=True)
+
+    assert training.gaussians == [] and training.pixelalign_xyz is None
+    assert len(visual.gaussians) == 1 and visual.pixelalign_xyz is not None
+    for key in ("gaussians_usage", "gaussians_scale", "gaussians_opacity"):
+        assert training[key] == visual[key], key
+
+
+@needs_gpu
+@pytest.mark.parametrize("mode", ["create_visual", "inference", "evaluation"])
+def test_the_gaussian_objects_are_there_for_everybody_who_reads_them(mode, monkeypatch):
+    """The viewer, scripts/infer.py and evaluate.py all read result.gaussians or pixelalign_xyz."""
+    model = build(2, monkeypatch, views=4)
+    if mode != "create_visual":
+        model.config[mode] = True
+    result = model(batch(2, views=4), create_visual=mode == "create_visual")
+
+    assert len(result.gaussians) == 1
+    assert result.pixelalign_xyz is not None
+    assert result.pixelalign_xyz.shape[-2:] == (IMAGE * 2, IMAGE * 2)
+    assert result.gaussians[0].get_xyz.shape[0] == result.pixelalign_xyz[0, 0, 0].numel() * (
+        result.pixelalign_xyz.shape[1]
+    )
+
+
+# ---------------------------------------------------------------------------------------------------
 # 8. the learning rate of the new head, and the levers of the training script
 
 
@@ -667,6 +731,45 @@ def test_head_lr_scale_of_one_is_the_schedule_everything_else_gets():
         rates = {group["name"]: group["lr"] for group in optimizer.param_groups}
         assert rates["head_decay"] == rates["decay"]
         assert rates["head_nodecay"] == rates["nodecay"]
+
+
+def load_check_script():
+    import importlib.util
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(repo, "scripts", "hires_init_check.py")
+    spec = importlib.util.spec_from_file_location("hires_init_check", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_cluster_check_builds_two_configs_that_differ_in_one_thing():
+    """scripts/hires_init_check.py compares the two arms, so its two configs may differ in one key.
+
+    Checked here rather than by running it, because it needs a real checkpoint and a GPU. The run
+    itself was done by hand on a tiny model and real frames before this was committed.
+    """
+    check = load_check_script()
+    namespace = edict(
+        config=os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "config",
+            "erayzer_train_tartanair.yaml",
+        ),
+        checkpoint="/nowhere/last.pt",
+        data="/nowhere/data",
+        batch_size=1,
+        overrides=[("model.camera_model", "eucm")],
+    )
+    coarse = check.build_config(namespace, 1)
+    fine = check.build_config(namespace, 3)
+
+    assert coarse.model.gs_per_pixel_sqrt == 1 and fine.model.gs_per_pixel_sqrt == 3
+    assert coarse.model.camera_model == fine.model.camera_model == "eucm"
+    assert coarse.dataset.camera_augmentation is True, "only that path delivers image_hr"
+    assert coarse.training.resume_ckpt == fine.training.resume_ckpt == "/nowhere/last.pt"
+    assert float(fine.training.perceptual_loss_weight) == 0.0, "nothing here trains"
 
 
 def test_the_training_script_carries_both_levers():

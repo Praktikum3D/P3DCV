@@ -802,59 +802,66 @@ class ERayZer(nn.Module):
             rendered_images=render.render
         )
 
+        want_gaussian_objects = bool(
+            create_visual or render_video or self.config.inference or self.config.get("evaluation", False)
+        )
         vis_only_results = None
-        if create_visual or render_video or self.config.inference or self.config.get("evaluation", False):
+        if want_gaussian_objects:
             with torch.no_grad():
                 vis_only_results = self.render_images_video(gaussian_attrs, c2w_target, fxfycxcy_target, normalized=False, step_back=self.config.get('evaluation_step_back_distance', 0))
                 # vis_only_results_input = self.render_images_video(gaussian_attrs, c2w_input, fxfycxcy_input, normalized=False)
 
-        gaussians = []
-        pixelalign_xyz = []
-        gaussians_usage = []
-        gaussians_scale = []
-        gaussians_opacity = []
+        # The three Gaussian statistics, straight off the tensors. They used to come out of a
+        # copy.deepcopy of the GaussianModel plus a detached float copy of all five attribute
+        # tensors, per batch element, in EVERY training forward pass, although nothing in the
+        # training loop reads the model objects; with u*u Gaussians per pixel that copy grows with
+        # u*u. get_opacity is sigmoid and get_scaling is exp (the renderer builds its GaussianModel
+        # without a scaling_modifier), so this is the same arithmetic on the same shapes and the
+        # numbers are unchanged to the bit. Stacking first and converting once costs one host
+        # synchronisation per forward pass instead of three per batch element.
+        threshold = 0.05
+        usage_t, scale_t, opacity_t = [], [], []
         for i in range(xyz.size(0)):
-            self.renderer.gaussians_model.empty()
-            gaussians_model = copy.deepcopy(self.renderer.gaussians_model)
-            gaussians.append(
-                gaussians_model.set_data(
-                    xyz[i].detach().float(),
-                    features[i].detach().float(),
-                    scaling[i].detach().float(),
-                    rotation[i].detach().float(),
-                    opacity[i].detach().float(),
+            opacity_act = torch.sigmoid(opacity[i].detach().float())
+            scaling_act = torch.exp(scaling[i].detach().float())
+            usage_mask = opacity_act > threshold
+            usage_t.append(usage_mask.sum() / usage_mask.numel())
+            scale_t.append(scaling_act.mean())
+            opacity_t.append(opacity_act.mean())
+        n_items = xyz.size(0)
+        stats = torch.stack(usage_t + scale_t + opacity_t).tolist()
+        gaussians_usage = stats[:n_items]
+        gaussians_scale = stats[n_items : 2 * n_items]
+        gaussians_opacity = stats[2 * n_items :]
+
+        # The GaussianModel objects and the pixel aligned point map are read by the viewer, the
+        # inference script and the evaluation, never by the training loop, so they are built when
+        # somebody asks for them. result.gaussians and result.pixelalign_xyz are therefore still
+        # there in exactly the cases that read them.
+        gaussians = []
+        pixelalign_xyz = None
+        if want_gaussian_objects:
+            for i in range(n_items):
+                self.renderer.gaussians_model.empty()
+                gaussians_model = copy.deepcopy(self.renderer.gaussians_model)
+                gaussians.append(
+                    gaussians_model.set_data(
+                        xyz[i].detach().float(),
+                        features[i].detach().float(),
+                        scaling[i].detach().float(),
+                        rotation[i].detach().float(),
+                        opacity[i].detach().float(),
+                    )
                 )
-            )
-
-            threshold = 0.05
-            usage_mask = gaussians[-1].get_opacity > threshold
-            usage = usage_mask.sum() / usage_mask.numel()
-            if torch.is_tensor(usage):
-                usage = usage.item()
-            gaussians_usage.append(usage)
-
-            mean_scale = gaussians[-1].get_scaling.mean()
-            if torch.is_tensor(mean_scale):
-                mean_scale = mean_scale.item()
-            gaussians_scale.append(mean_scale)
-
-            mean_opacity = gaussians[-1].get_opacity.mean()
-            if torch.is_tensor(mean_opacity):
-                mean_opacity = mean_opacity.item()
-            gaussians_opacity.append(mean_opacity)
-
-            img_aligned_xyz = gaussians[-1].get_xyz
-            img_aligned_xyz = rearrange(
-                img_aligned_xyz,
-                "(v hh ww ph pw) c -> v c (hh ph) (ww pw)",
+            pixelalign_xyz = rearrange(
+                xyz.detach().float(),
+                "b (v hh ww ph pw) c -> b v c (hh ph) (ww pw)",
                 v=v_input,
                 hh=self.hh,
                 ww=self.ww,
                 ph=self.gph,
                 pw=self.gpw,
             )
-            pixelalign_xyz.append(img_aligned_xyz)
-        pixelalign_xyz = torch.stack(pixelalign_xyz, dim=0)
 
         # return results
         result = edict(
@@ -872,6 +879,9 @@ class ERayZer(nn.Module):
             fxfycxcy_target=fxfycxcy_target,
             input_idx=input_idx,
             target_idx=target_idx,
+            gaussians_usage=gaussians_usage,
+            gaussians_scale=gaussians_scale,
+            gaussians_opacity=gaussians_opacity,
         )
 
         if data_mask_target is not None:
