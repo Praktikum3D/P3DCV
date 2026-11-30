@@ -412,6 +412,9 @@ class FakeModel:
         self.camera_model = camera_model
         self.views = views
         self.seen = []
+        # The intrinsics every rebuilt pass was handed, so a test can read off that the third pass
+        # really got the refined camera and not the predicted one again.
+        self.overrides = []
         self.renderer = FakeRenderer(self)
         self.last_render = None
         self.last_fx_px = None
@@ -419,16 +422,33 @@ class FakeModel:
     def eval(self):
         return self
 
-    def __call__(self, batch):
+    def __call__(self, batch, fxfycxcy_override=None):
         images = batch["image"]
         b, v = images.shape[:2]
         size = int(images.shape[-1])
         self.seen.append(images.detach().clone())
         width = {"ucm": 5, "eucm": 6}.get(self.camera_model, 4)
-        row = [FAKE_FX, FAKE_FX, 0.5, 0.5, 0.62, 1.0][:width]
+        # Rounded to float32 before anything divides by it, which is the precision the camera comes
+        # back in. Divided as a double it would miss one by a few parts in a billion and a control
+        # that rests on a focal length factor of exactly one would be off in the sixth decimal.
+        row = torch.tensor([FAKE_FX, FAKE_FX, 0.5, 0.5, 0.62, 1.0][:width], dtype=torch.float32).tolist()
+        predicted_fx = row[0]
+        factor = 1.0
+        if fxfycxcy_override is not None:
+            # The rebuilt pass, which is the real model building its scene with a camera handed in
+            # from outside. The stub cannot build a scene, so it reports that camera as the one it
+            # predicted and moves the image by the SQUARE of the focal length ratio: in the real
+            # model the camera reaches the image twice, once through the Gaussians it builds and
+            # once through the render, while `FakeRenderer` moves a frozen scene and so moves it
+            # once. The two columns are therefore different numbers, which is what makes a rebuilt
+            # column that quietly re-ran the rescoring visible; and at a ratio of one both still
+            # reproduce the first render bit for bit.
+            self.overrides.append(fxfycxcy_override.detach().clone())
+            row = fxfycxcy_override.reshape(b * v, -1)[0].tolist()
+            factor = (row[0] / predicted_fx) ** 2
         # The same camera in pixels, which is the form the real model hands to its renderer.
-        row_px = [FAKE_FX * size, FAKE_FX * size, 0.5 * size, 0.5 * size, 0.62, 1.0][:width]
-        self.last_render = (images * 0.9).clamp(0, 1)
+        row_px = [value * size for value in row[:4]] + list(row[4:])
+        self.last_render = (images * 0.9 * factor).clamp(0, 1)
         self.last_fx_px = row_px[0]
         cloud = SimpleNamespace(
             _xyz=torch.zeros(2, 3), get_features=torch.zeros(2, 16, 3), _scaling=torch.zeros(2, 3),
@@ -702,7 +722,8 @@ def test_the_refined_columns_exist_only_when_the_refinement_ran(tmp_path):
     assert bench.csv_fields([plain]) == bench.CSV_FIELDS
 
     refined_record = dict(sample_record(180.0), fov_refined=193.0, psnr_refined=21.5,
-                          ssim_refined=0.82, circle_drawn=1.0, circle_drawn_refined=0.94)
+                          ssim_refined=0.82, circle_drawn=1.0, circle_drawn_refined=0.94,
+                          psnr_rebuilt=23.25, ssim_rebuilt=0.87)
     refined = bench.summarise_camera(camera, "fisheye_195", [refined_record])
     assert bench.csv_fields([refined]) == bench.CSV_FIELDS + bench.REFINE_FIELDS
     assert refined["fov_pred_refined"] == pytest.approx(193.0)
@@ -716,6 +737,11 @@ def test_the_refined_columns_exist_only_when_the_refinement_ran(tmp_path):
     assert "n_finite_psnr_refined" in bench.REFINE_FIELDS, "a column, not a remark in the summary"
     assert refined["circle_drawn"] == pytest.approx(1.0)
     assert refined["circle_drawn_refined"] == pytest.approx(0.94)
+    # The third pass travels with the other refined columns and is counted the same way.
+    assert refined["psnr_rebuilt"] == pytest.approx(23.25)
+    assert refined["ssim_rebuilt"] == pytest.approx(0.87)
+    assert refined["n_finite_psnr_rebuilt"] == 1
+    assert "n_finite_psnr_rebuilt" in bench.REFINE_FIELDS, "a column, not a remark in the summary"
 
     path = str(tmp_path / "cameras.csv")
     bench.write_csv(path, [refined], bench.csv_fields([refined]))
@@ -827,8 +853,82 @@ def test_the_rescoring_renders_the_target_views_with_the_refined_camera(tmp_path
     ), "the camera is named in the summary with the numbers the table carries"
 
 
+def test_the_third_pass_builds_the_scene_with_the_refined_camera(tmp_path, monkeypatch):
+    """What the rebuilt pass is handed, and that it is a pass and not a second rescoring.
+
+    The column only means anything if the model really gets the refined camera to build with, so the
+    intrinsics of the call are read off the model rather than inferred from the number that comes
+    out. The stub answers a camera that reaches the image twice, once through the scene it builds
+    and once through the render, so `psnr_rebuilt` and `psnr_refined` have to be different numbers;
+    equal ones would be a rebuilt column that quietly re-ran the rescoring.
+    """
+    factor = 0.8
+    monkeypatch.setattr(
+        bench, "refine_prediction",
+        lambda result, camera_model, config, **kwargs: (
+            bench.predicted_camera(
+                bench.refined_intrinsics(result.fxfycxcy, fake_outcome(factor, camera_model)),
+                camera_model,
+            )[0],
+            fake_outcome(factor, camera_model, num_lines=5),
+        ),
+    )
+    out_dir, model = run_benchmark(
+        tmp_path, monkeypatch, extra=("--refine", "--cameras", "fisheye_150")
+    )
+
+    assert len(model.overrides) == 1, "one rebuilt pass per sample and test camera"
+    assert len(model.seen) == 2, "two forward passes, the predicted camera and the refined one"
+    override = model.overrides[0]
+    predicted = torch.tensor([[FAKE_FX, FAKE_FX, 0.5, 0.5, 0.62]] * 4)
+    assert override.shape == predicted.shape, "one row per view, the camera of the whole scene"
+    assert torch.allclose(override[:, :2], predicted[:, :2] * factor, atol=1e-6)
+    assert torch.equal(override[:, 2:], predicted[:, 2:]), "cx, cy and alpha do not move"
+    # Normalised, the form the model predicts in, not the pixels the renderer is handed.
+    assert float(override[0, 0]) < 1.0
+
+    row = read_rows(out_dir)[0]
+    assert float(row["psnr_rebuilt"]) != float(row["psnr_refined"]), "a pass, not a second rescoring"
+    assert float(row["psnr_rebuilt"]) != float(row["psnr"])
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    assert "psnr_rebuilt" in summary and "d_rebuilt" in summary
+    assert "mean psnr rebuilt with the refined camera" in summary
+    assert "the scene built again with the refined camera" in summary, "its cost gets its own line"
+    assert "d_rebuilt is the column that answers it" in summary
+
+
+def test_the_third_pass_refuses_to_score_against_different_target_views():
+    """A rebuilt pass that drew another view split would compare two different ground truths.
+
+    The split is deterministic for an eval model, so this cannot happen quietly and it must not be
+    allowed to happen silently either: the gain would then be the split rather than the camera.
+    """
+    images = torch.rand(4, 3, 8, 8)
+
+    class Drifting:
+        """Returns a different set of target views on the rebuilt pass than on the first one."""
+
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, batch, fxfycxcy_override=None):
+            self.calls += 1
+            target = batch["image"] if self.calls == 1 else batch["image"].flip(-1)
+            return edict(render=target * 0.9, target_image=target,
+                         fxfycxcy=torch.tensor([[0.3, 0.3, 0.5, 0.5]] * 4))
+
+    model = Drifting()
+    first = model({"image": images[None]})
+    with pytest.raises(RuntimeError, match="different target views"):
+        bench.rebuild_with_refined(
+            model, first, fake_outcome(1.0, "pinhole"), None, images,
+            torch.eye(4).repeat(4, 1, 1), torch.zeros(4, 2, dtype=torch.long), None,
+            torch.device("cpu"), torch.float32, False,
+        )
+
+
 def test_both_scorings_of_a_sample_use_the_very_same_mask(tmp_path, monkeypatch):
-    """The pixel set of the refined score is the pixel set of the unrefined one, element for element.
+    """Every scoring of a sample runs on one pixel set, the refined and the rebuilt one included.
 
     This is the decision the whole column rests on, so it is pinned at the only place it can be
     pinned: the mask that reaches `evaluate.image_metrics`. The scoring mask belongs to the TEST
@@ -856,9 +956,9 @@ def test_both_scorings_of_a_sample_use_the_very_same_mask(tmp_path, monkeypatch)
         tmp_path, monkeypatch, extra=("--refine", "--cameras", "fisheye_150")
     )
 
-    assert len(masks) == 2, "one scoring before the refinement and one after it"
-    assert masks[0] is not None and masks[1] is not None
-    assert torch.equal(masks[0], masks[1])
+    assert len(masks) == 3, "one scoring before the refinement, one after it, one rebuilt"
+    assert all(mask is not None for mask in masks)
+    assert torch.equal(masks[0], masks[1]) and torch.equal(masks[0], masks[2])
     # And it really is the mask of the test camera, not an all ones stand in that would agree with
     # itself just as happily: a 150 degree fisheye does not fill the corners of its frame.
     assert 0.0 < float(masks[0].mean()) < 1.0
@@ -887,6 +987,10 @@ def test_a_refinement_that_moves_nothing_reproduces_the_unrefined_scores(tmp_pat
         assert row["psnr_refined"] == row["psnr"], row["camera"]
         assert row["ssim_refined"] == row["ssim"], row["camera"]
         assert row["fov_pred_refined"] == row["fov_pred_mean"], row["camera"]
+        # The rebuilt pass too: a camera that did not move is the predicted camera, so building the
+        # scene with it is building the scene the first pass built.
+        assert row["psnr_rebuilt"] == row["psnr"], row["camera"]
+        assert row["ssim_rebuilt"] == row["ssim"], row["camera"]
 
 
 HORIZONTAL_CHAIN = np.array([[[480.0, 500.0], [500.0, 500.0], [520.0, 500.0]]], dtype=np.float32)
@@ -1060,14 +1164,20 @@ def test_a_refined_psnr_that_rests_on_fewer_samples_cannot_flatter_itself():
     camera = AugCamera("ucm", 190.0, 0.8)
     records = [
         dict(sample_record(188.0, psnr=12.0), fov_refined=189.0, psnr_refined=26.5,
-             ssim_refined=0.9, circle_drawn=0.97, circle_drawn_refined=0.91),
+             ssim_refined=0.9, circle_drawn=0.97, circle_drawn_refined=0.91,
+             psnr_rebuilt=27.0, ssim_rebuilt=0.91),
         dict(sample_record(188.0, psnr=20.0), fov_refined=189.0, psnr_refined=float("nan"),
-             ssim_refined=float("nan"), circle_drawn=0.97, circle_drawn_refined=0.91),
+             ssim_refined=float("nan"), circle_drawn=0.97, circle_drawn_refined=0.91,
+             psnr_rebuilt=21.0, ssim_rebuilt=0.85),
         dict(sample_record(188.0, psnr=20.0), fov_refined=189.0, psnr_refined=float("inf"),
-             ssim_refined=float("nan"), circle_drawn=0.97, circle_drawn_refined=0.91),
+             ssim_refined=float("nan"), circle_drawn=0.97, circle_drawn_refined=0.91,
+             psnr_rebuilt=21.0, ssim_rebuilt=0.85),
     ]
     row = bench.summarise_camera(camera, "ucm_190_a080", records)
     assert row["n_finite_psnr"] == 3 and row["n_finite_psnr_refined"] == 1
+    # The rebuilt column is healthy on this row on purpose: the warning has to name the column that
+    # actually lost samples, not every refined column at once.
+    assert row["n_finite_psnr_rebuilt"] == 3
     assert float(row["psnr"]) == pytest.approx(17.3333, abs=1e-3)
     assert float(row["psnr_refined"]) == pytest.approx(26.5)
     assert float(row["psnr_refined"]) - float(row["psnr"]) > 9.0, "the flattering gain is there"
@@ -1088,6 +1198,19 @@ def test_a_refined_psnr_that_rests_on_fewer_samples_cannot_flatter_itself():
     )
     assert healthy["n_finite_psnr_refined"] == 3
     assert bench.unstable_rows([healthy]) == []
+
+    # And the same hazard one pass further on: the rebuilt column is a whole forward pass at the
+    # refined camera, so it can lose samples the other two kept, and a mean over the survivors
+    # would be the same lie. `unstable_rows` has to catch it from this column alone.
+    rebuilt_only = bench.summarise_camera(
+        camera, "ucm_190_a080",
+        [dict(r, psnr_refined=26.5, ssim_refined=0.9) for r in records[:1]]
+        + [dict(r, psnr_refined=26.5, ssim_refined=0.9, psnr_rebuilt=float("nan"))
+           for r in records[1:]],
+    )
+    assert rebuilt_only["n_finite_psnr_refined"] == 3 and rebuilt_only["n_finite_psnr_rebuilt"] == 1
+    assert bench.unstable_rows([rebuilt_only]) == [rebuilt_only]
+    assert "psnr rebuilt 1 of 3" in bench.summary_text([rebuilt_only], {"checkpoint": "none"}, None)
 
 
 def test_the_drawable_share_of_the_circle_is_measured_and_not_assumed():

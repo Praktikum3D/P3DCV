@@ -46,6 +46,15 @@ reconstruction would have to be rebuilt with, a rise would say it improves the p
 `circle_drawn` and `circle_drawn_refined` go with those two as a diagnostic, never as part of the
 metric: how much of the scored image circle each of the two cameras can draw at all.
 
+And then a THIRD pass, which is the rebuild the paragraph above says the answer would need
+(`rebuild_with_refined`): the same images through the model once more with the refined camera
+substituted for the predicted one, so the rays, the Gaussians and the render all come from it and
+the scene is built with it rather than moved onto it. `psnr_rebuilt` and `ssim_rebuilt` are scored
+against the same target images on the same pixels as the other two, so the three psnr columns of a
+row are one comparison. It costs a second forward pass and roughly doubles the model time of a
+sample, which is the price of the only column that can say whether the refined camera is a better
+reconstruction rather than a better number.
+
 Example:
 
     python scripts/camera_benchmark.py \
@@ -526,6 +535,9 @@ REFINE_FIELDS = [
     "n_finite_psnr_refined",
     "circle_drawn",
     "circle_drawn_refined",
+    "psnr_rebuilt",
+    "ssim_rebuilt",
+    "n_finite_psnr_rebuilt",
 ]
 """The extra columns of a `--refine` run, appended after `CSV_FIELDS`.
 
@@ -548,6 +560,18 @@ can image at all, before and after the refinement (`drawable_circle_share`). A w
 more frame to fill and a (E)UCM camera can lose the rim of the circle entirely, so a difference in
 `psnr_refined` can come from the area rather than from the fit. These two columns say which,
 instead of leaving a reader to guess.
+
+`psnr_rebuilt` and `ssim_rebuilt` are the third pass and the open question itself
+(`rebuild_with_refined`): the same images through the model a second time with the refined camera
+substituted for the predicted one, so the scene is BUILT with it rather than only rendered with it.
+`psnr_refined` carries a fixed cost of one to two decibel that belongs to the frozen scene and not
+to the camera, so it cannot answer whether the better camera is a better reconstruction; this pair
+can. `psnr_rebuilt` above `psnr` says the refined camera is a gain, at or below it says the refined
+field of view is a number and not a product.
+
+`n_finite_psnr_rebuilt` is there for the reason `n_finite_psnr_refined` is: the third pass can fail
+on samples the first one survived, and a mean over the survivors would show a gain made of the
+dropped samples. `unstable_rows` reads it like the other two.
 
 They are written ONLY when the refinement ran. An empty column written always would already be a
 change of the file, header included, and the whole point of the option being opt in is that a run
@@ -578,6 +602,10 @@ FLOAT_FORMAT = {
     "ssim_refined": "{:.6f}",
     "circle_drawn": "{:.6f}",
     "circle_drawn_refined": "{:.6f}",
+    # And the same again for the rebuilt pair, so all three psnr columns of a row can be read
+    # against one another without a reader having to know which one it is looking at.
+    "psnr_rebuilt": "{:.4f}",
+    "ssim_rebuilt": "{:.6f}",
 }
 
 
@@ -673,6 +701,13 @@ def summarise_camera(camera: AugCamera, name: str, records: List[Dict[str, float
         # samples is the number to report.
         row["circle_drawn"] = _mean([r.get("circle_drawn") for r in records])
         row["circle_drawn_refined"] = _mean([r.get("circle_drawn_refined") for r in records])
+        # The third pass: the scene built with the refined camera instead of rendered with it, see
+        # `rebuild_with_refined`. Written under the same condition as the four columns above, so the
+        # refined block of a row stays all there or all absent and `csv_fields` keeps one condition.
+        psnr_rebuilt = [r.get("psnr_rebuilt") for r in records]
+        row["psnr_rebuilt"] = _mean(psnr_rebuilt)
+        row["ssim_rebuilt"] = _mean([r.get("ssim_rebuilt") for r in records])
+        row["n_finite_psnr_rebuilt"] = len(_finite(psnr_rebuilt))
         # Not CSV columns, numbers `summary_text` needs: how many samples the refinement had any
         # line to work with (on the rest it could not move the camera and did not try), and how
         # many ended up pinned at the focal length trust region instead of converging.
@@ -694,8 +729,9 @@ def unstable_rows(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
     The refined psnr counts here too, and it has to: it is the one column whose samples can fail on
     their own, because the second render runs at a camera the forward pass never used. A row that
     averaged it over one sample out of three while `psnr` averaged over all three would otherwise
-    report a gain of nine decibels made entirely of the samples it dropped. Absent on a plain row,
-    where the stand in is the full count and the condition is therefore never true.
+    report a gain of nine decibels made entirely of the samples it dropped. The rebuilt psnr is the
+    same hazard once more removed, since its whole forward pass runs at that camera. Both are absent
+    on a plain row, where the stand in is the full count and the condition is therefore never true.
     """
     return [
         row
@@ -703,6 +739,7 @@ def unstable_rows(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
         if int(row["n_finite_fov"]) < int(row["n_samples"])
         or int(row["n_finite_psnr"]) < int(row["n_samples"])
         or int(row.get("n_finite_psnr_refined", row["n_samples"])) < int(row["n_samples"])
+        or int(row.get("n_finite_psnr_rebuilt", row["n_samples"])) < int(row["n_samples"])
     ]
 
 
@@ -782,6 +819,7 @@ def summary_text(
         lines.append(
             f"{'camera':<18}{'fov_err':>9}{'fov_err_refined':>17}{'gain':>9}{'with lines':>12}"
             f"{'at the limit':>14}{'psnr':>9}{'psnr_refined':>14}{'d_psnr':>9}"
+            f"{'psnr_rebuilt':>14}{'d_rebuilt':>11}"
         )
         for row in refined:
             # A missing count is reported as unknown and never as full coverage: this block exists
@@ -792,12 +830,16 @@ def summary_text(
             # psnr columns say nan instead of inventing one.
             psnr_before = float(row["psnr"])
             psnr_after = float(row.get("psnr_refined", float("nan")))
+            # The third pass, next to the second one and against the same `psnr`: a reader comparing
+            # the two differences is reading the whole question off one line.
+            psnr_rebuilt = float(row.get("psnr_rebuilt", float("nan")))
             lines.append(
                 f"{row['camera']:<18}{float(row['fov_err']):>9.2f}"
                 f"{float(row['fov_err_refined']):>17.2f}"
                 f"{float(row['fov_err']) - float(row['fov_err_refined']):>9.2f}"
                 f"{counted:>12}{limited:>14}"
                 f"{psnr_before:>9.2f}{psnr_after:>14.2f}{psnr_after - psnr_before:>9.2f}"
+                f"{psnr_rebuilt:>14.2f}{psnr_rebuilt - psnr_before:>11.2f}"
             )
         # The caveat belongs here and not only in the source, because this file is what gets read.
         # d_psnr is not the same kind of number as gain: the Gaussians and the poses are a
@@ -809,6 +851,13 @@ def summary_text(
             "d_psnr is not a verdict on the refinement. The scene and the poses were built under "
             "the predicted camera and are frozen here, so changing the camera alone costs psnr "
             "even when the camera is right, see rescore_refined"
+        )
+        # d_rebuilt is the one that is a verdict, and the difference has to be stated where the two
+        # columns stand next to each other, or they will be read as two versions of one number.
+        lines.append(
+            "d_rebuilt is the column that answers it. There the scene is BUILT with the refined "
+            "camera, so a positive number says the better camera is a better reconstruction and not "
+            "only a better estimate, see rebuild_with_refined"
         )
         mean_refined = _mean([float(row["fov_err_refined"]) for row in refined])
         lines.append(
@@ -825,6 +874,18 @@ def summary_text(
         )
         lines.append(
             f"mean ssim after the refinement {_mean([row.get('ssim_refined') for row in refined]):.4f}, "
+            f"before {_mean([float(row['ssim']) for row in refined]):.4f}"
+        )
+        # And the third pass, reported against the same `psnr` as the second one so the two
+        # differences can be compared directly, see `rebuild_with_refined`.
+        lines.append(
+            f"mean psnr rebuilt with the refined camera "
+            f"{_mean([row.get('psnr_rebuilt') for row in refined]):.3f}, "
+            f"before {_mean([float(row['psnr']) for row in refined]):.3f}"
+        )
+        lines.append(
+            f"mean ssim rebuilt with the refined camera "
+            f"{_mean([row.get('ssim_rebuilt') for row in refined]):.4f}, "
             f"before {_mean([float(row['ssim']) for row in refined]):.4f}"
         )
         # The honest reading of the line above: a refinement with no lines did not run, and a row of
@@ -845,6 +906,10 @@ def summary_text(
             f"samples the psnr after the refinement rests on "
             f"{_total(refined, 'n_finite_psnr_refined')} of {total_samples}, "
             f"before the refinement {sum(int(row['n_finite_psnr']) for row in refined)}"
+        )
+        lines.append(
+            f"samples the psnr rebuilt with the refined camera rests on "
+            f"{_total(refined, 'n_finite_psnr_rebuilt')} of {total_samples}"
         )
         # The area diagnostic, see REFINE_FIELDS. A reader comparing the two psnr columns needs to
         # know whether the refined camera had more of the scored circle to fill, and the cameras
@@ -876,8 +941,8 @@ def summary_text(
         lines.append(
             f"WARNING: {len(unstable)} of {len(rows)} cameras produced samples the metrics could not "
             "use (NaN or infinite). Their means rest on the remaining samples only, so these numbers "
-            "flatter an unstable checkpoint. n_finite_fov, n_finite_psnr and n_finite_psnr_refined "
-            "in the CSV say how many."
+            "flatter an unstable checkpoint. n_finite_fov, n_finite_psnr, n_finite_psnr_refined and "
+            "n_finite_psnr_rebuilt in the CSV say how many."
         )
         for row in unstable:
             # The refined count is named per row and not only in the run total above, because the
@@ -886,6 +951,8 @@ def summary_text(
             after = (
                 "" if "n_finite_psnr_refined" not in row
                 else f", psnr after the refinement {int(row['n_finite_psnr_refined'])} "
+                     f"of {int(row['n_samples'])}"
+                     f", psnr rebuilt {int(row.get('n_finite_psnr_rebuilt', 0))} "
                      f"of {int(row['n_samples'])}"
             )
             lines.append(
@@ -1026,7 +1093,8 @@ def front_batch(
     return stacked.to(device), intr_px, c2w.to(device), idx.to(device)
 
 
-def run_model(model, images, c2w, index, data_mask, device, amp_dtype, amp_enabled):
+def run_model(model, images, c2w, index, data_mask, device, amp_dtype, amp_enabled,
+              fxfycxcy_override=None):
     """One forward pass on a single sample, batch of one.
 
     The batch deliberately carries no `fxfycxcy`: the whole question is what the model reads off the
@@ -1034,6 +1102,10 @@ def run_model(model, images, c2w, index, data_mask, device, amp_dtype, amp_enabl
     the ground truth the pose metric is scored against and the model does not read it either.
     `data_mask` is the validity region of the test camera, which the camera augmentation also passes
     during training and which is the same for every checkpoint, so it changes no comparison.
+
+    `fxfycxcy_override` is passed straight to `ERayZer.forward` and is None for every pass but the
+    rebuilt one (`rebuild_with_refined`). Both passes go through this one function so that they differ
+    in the camera and in nothing else, down to the autocast context they run in.
     """
     batch = {
         "image": images[None],
@@ -1048,7 +1120,11 @@ def run_model(model, images, c2w, index, data_mask, device, amp_dtype, amp_enabl
         else nullcontext()
     )
     with torch.no_grad(), ctx:
-        return model(batch)
+        if fxfycxcy_override is None:
+            # Called without the argument, so a plain run reaches the model exactly as it did
+            # before the option existed, whatever the model's signature is.
+            return model(batch)
+        return model(batch, fxfycxcy_override=fxfycxcy_override)
 
 
 def image_scores(pred: torch.Tensor, target: torch.Tensor, mask) -> Dict[str, float]:
@@ -1193,6 +1269,55 @@ def rescore_refined(
     }
 
 
+def rebuild_with_refined(
+    model, result, outcome: RefineResult, mask, images, gt_c2w, index, data_mask,
+    device, amp_dtype, amp_enabled,
+) -> Dict[str, float]:
+    """PSNR and SSIM of a reconstruction BUILT with the refined camera, not just rendered with it.
+
+    `rescore_refined` moves the camera of a frozen scene and loses one to two decibel on every test
+    camera, however much better the camera got, because the Gaussians are pixel aligned under the
+    camera that built them and the scene is glued to it. That cost says nothing about the refined
+    camera, which is why this third pass exists: the same images go through the model a second time
+    with the refined intrinsics substituted for the predicted ones (`ERayZer.forward`,
+    `replace_intrinsics`), so the rays, the Gaussians and the render all come from that camera. If
+    the refinement is a real improvement and not only a better number, `psnr_rebuilt` is the column
+    that shows it.
+
+    Everything but the camera is held fixed. The same sample, the same images, the same autocast,
+    the same scoring mask of the TEST camera and the same target images, for the reason
+    `rescore_refined` spells out at length: a mask that followed the rendering camera would let a
+    wider camera win by scoring fewer pixels. The predicted POSES are not carried over, they are
+    predicted again, and they come out of the same deterministic pass over the same images, which
+    the target image check below pins.
+
+    What this does NOT do is refine again on the rebuilt scene. One pass of refinement is what the
+    refined columns report, and the rebuilt column has to be the product of exactly that one pass or
+    the two would no longer be comparable.
+    """
+    target = result.get("target_image", None)
+    if target is None:
+        raise RuntimeError("the model returned no target_image, so there is nothing to score against")
+    # The refined camera in the normalised form the model predicts and `forward` substitutes into,
+    # built by the function that also builds the camera the refined field of view is read from, so
+    # the rebuilt scene and the refined columns cannot drift apart.
+    override = refined_intrinsics(result.fxfycxcy, outcome)
+    rebuilt = run_model(model, images, gt_c2w, index, data_mask, device, amp_dtype, amp_enabled,
+                        fxfycxcy_override=override)
+    rebuilt_target = rebuilt.get("target_image", None)
+    if rebuilt_target is None or not torch.equal(rebuilt_target, target):
+        # The two passes have to draw the same view split, or `psnr` and `psnr_rebuilt` would be
+        # scored against different ground truth and their difference would be the split rather than
+        # the camera. The split is deterministic for an eval model, so this is a guard and not a
+        # branch, and it is an error rather than a warning because the column would be meaningless.
+        raise RuntimeError(
+            "the rebuilt forward pass returned different target views than the first one, so the "
+            "two scorings would not be comparable; the view split has to be deterministic"
+        )
+    scores = image_scores(rebuilt.render.float().clamp(0, 1), rebuilt_target.float(), mask)
+    return {"psnr_rebuilt": scores["psnr"], "ssim_rebuilt": scores["ssim"]}
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", "-c", required=True, help="the config of the run the checkpoint comes from")
@@ -1213,10 +1338,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--baseline-csv", default="", help="a cameras.csv to report the difference against")
     parser.add_argument("--refine", action="store_true",
                         help="refine the camera of every sample before scoring it, report the "
-                             "field of view before and after, and render the target views again "
-                             "with the refined camera to report psnr and ssim before and after; "
-                             "off by default, and with it off this script writes exactly the bytes "
-                             "it wrote without the option")
+                             "field of view before and after, render the target views again "
+                             "with the refined camera to report psnr and ssim before and after, "
+                             "and build the scene a third time with that camera to report psnr and "
+                             "ssim of the rebuilt reconstruction; costs a second forward pass per "
+                             "sample; off by default, and with it off this script writes exactly "
+                             "the bytes it wrote without the option")
     parser.add_argument("--refine-steps", type=int, default=DEFAULT_STEPS,
                         help="Adam steps of the refinement, 0 for the null operation")
     parser.add_argument("--refine-image-weight", type=float, default=REFINE_IMAGE_WEIGHT,
@@ -1278,6 +1405,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     panels: Dict[str, List[Tuple[str, torch.Tensor, torch.Tensor]]] = {}
     refine_seconds: List[float] = []
     rescore_seconds: List[float] = []
+    rebuild_seconds: List[float] = []
     renderer = None
     # Which renderer draws the views and how it assigns tiles. Both decide whether anything is
     # drawn beyond 90 degrees off axis at all, so they decide what psnr means on the wide cameras;
@@ -1368,11 +1496,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     rescore_refined(result, renderer, outcome, mask, camera_model, beyond_90)
                 )
                 rescore_seconds.append(time.perf_counter() - started)
+                # And the third: the same images through the model again, with the refined camera
+                # built into the scene instead of applied to a finished one.
+                started = time.perf_counter()
+                records[name][-1].update(
+                    rebuild_with_refined(
+                        model, result, outcome, mask, images, gt_c2w, index,
+                        None if (args.no_data_mask or valid is None) else valid,
+                        device, amp_dtype, amp_enabled,
+                    )
+                )
+                rebuild_seconds.append(time.perf_counter() - started)
                 extra = (
                     f" refined {fov_refined:7.2f} ({outcome.num_lines} lines, "
                     f"{refine_seconds[-1]:.1f} s"
                     + (", at the focal length limit)" if outcome.hit_focal_limit else ")")
                     + f" psnr {records[name][-1]['psnr_refined']:6.2f}"
+                    + f" rebuilt {records[name][-1]['psnr_rebuilt']:6.2f}"
                 )
             print(
                 f"[{sample_number + 1}/{len(samples)}] {name:<18} "
@@ -1427,6 +1567,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         header["rescore"] = (
             "the target views rendered again with the refined camera and scored on the same mask, "
             f"{float(np.mean(rescore_seconds)) if rescore_seconds else float('nan'):.2f} s per sample"
+        )
+        # The third pass is a whole forward pass and roughly doubles the model time of a sample, so
+        # it gets its own line rather than hiding inside the one above.
+        header["rebuild"] = (
+            "the scene built again with the refined camera and scored on the same mask, "
+            f"{float(np.mean(rebuild_seconds)) if rebuild_seconds else float('nan'):.2f} s per sample"
         )
     text = summary_text(
         rows,
