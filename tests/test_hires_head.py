@@ -604,6 +604,37 @@ def test_the_model_hands_over_the_coarse_target_as_well(monkeypatch):
     assert torch.equal(result.target_image_lowres, expected)
 
 
+@needs_gpu
+def test_a_checkpoint_from_the_middle_of_a_run_is_enough(monkeypatch):
+    """The measurement happens on a last.pt written at step 1500, not on a finished run.
+
+    Such a file carries the optimizer and the scheduler next to the weights and its param_groups
+    belong to the six group partition of this branch. Nothing in the two entry points may need any
+    of that: they read the weights and the run's own config and nothing else.
+    """
+    import evaluate
+
+    model = build(2, monkeypatch)
+    optimizer = train.configure_optimizer(model, 0.05, 1e-4, (0.9, 0.95))
+    scheduler = train.configure_lr_scheduler(optimizer, 20000, 100, head_lr_scale=2.0)
+    cfg = config(2)
+    cfg.model.class_name = "erayzer_core.model.erayzer.ERayZer"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "last.pt")
+        train.save_checkpoint(path, model, optimizer, scheduler, 1500, 375, cfg)
+        saved = torch.load(path, map_location="cpu")
+        assert saved["step"] == 1500 and len(saved["optimizer"]["param_groups"]) == 6
+
+        cfg.evaluation = edict({"checkpoint_path": path, "out_dir": tmp})
+        loaded = evaluate.build_model(cfg, torch.device("cuda"), rank=1)
+
+    assert torch.equal(
+        loaded.image_token_decoder[1].weight, model.image_token_decoder[1].weight
+    ), "a mid run checkpoint of a fine head loads as it is, with no rebuild"
+    assert torch.equal(loaded.color_skip.weight, model.color_skip.weight)
+
+
 def test_the_evaluation_refuses_the_same_interpolation():
     """evaluate.py scores on its own copy of that branch, and it is the number the run is judged by."""
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -893,24 +924,13 @@ def test_head_lr_scale_of_one_is_the_schedule_everything_else_gets():
         assert rates["head_nodecay"] == rates["nodecay"]
 
 
-def load_check_script():
-    import importlib.util
-
-    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    path = os.path.join(repo, "scripts", "hires_init_check.py")
-    spec = importlib.util.spec_from_file_location("hires_init_check", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def test_the_cluster_check_builds_two_configs_that_differ_in_one_thing():
     """scripts/hires_init_check.py compares the two arms, so its two configs may differ in one key.
 
     Checked here rather than by running it, because it needs a real checkpoint and a GPU. The run
     itself was done by hand on a tiny model and real frames before this was committed.
     """
-    check = load_check_script()
+    check = load_script("hires_init_check.py")
     namespace = edict(
         config=os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -930,6 +950,80 @@ def test_the_cluster_check_builds_two_configs_that_differ_in_one_thing():
     assert coarse.dataset.camera_augmentation is True, "only that path delivers image_hr"
     assert coarse.training.resume_ckpt == fine.training.resume_ckpt == "/nowhere/last.pt"
     assert float(fine.training.perceptual_loss_weight) == 0.0, "nothing here trains"
+
+
+# ---------------------------------------------------------------------------------------------------
+# 8b. the side by side pictures
+
+
+def load_script(name):
+    import importlib.util
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(repo, "scripts", name)
+    spec = importlib.util.spec_from_file_location(name[:-3], path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_comparison_upscales_without_smoothing():
+    """A smooth upscaler would lend the coarse tiles edges they do not have, in a sharpness panel."""
+    compare = load_script("hires_compare_images.py")
+    small = torch.tensor([[[0.0, 1.0], [1.0, 0.0]]]).repeat(3, 1, 1)
+
+    big = compare.upscale(small, 4)
+    assert big.shape == (3, 4, 4)
+    assert set(big.flatten().tolist()) == {0.0, 1.0}, "nearest neighbour keeps the two values"
+    assert torch.equal(compare.upscale(small, 2), small), "already at size, untouched"
+
+
+def test_the_detail_box_stays_inside_the_valid_region():
+    """On a fisheye frame the centre is fine, but a crop may not hang over the black border."""
+    compare = load_script("hires_compare_images.py")
+    size, crop = 64, 16
+
+    assert compare.detail_box(None, size, crop) == (24, 24), "centred without a mask"
+
+    corner = torch.zeros(1, size, size)
+    corner[:, 4:20, 4:20] = 1.0
+    top, left = compare.detail_box(corner, size, crop)
+    assert (top, left) == (4, 4)
+    assert corner[0, top : top + crop, left : left + crop].min().item() == 1.0
+
+    assert compare.detail_box(torch.zeros(1, size, size), size, crop) == (24, 24), "empty mask"
+
+
+def test_the_comparison_builds_two_independent_configs(tmp_path):
+    """One config per run, each with its own checkpoint, and neither carries a second weight path."""
+    compare = load_script("hires_compare_images.py")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = os.path.join(repo, "config", "erayzer_train_tartanair.yaml")
+    args = edict(data="/nowhere/data", overrides=[("model.camera_model", "eucm")])
+
+    old = compare.build_config(base, args, "/nowhere/old.pt")
+    new = compare.build_config(base, args, "/nowhere/new.pt")
+    assert old.evaluation["checkpoint_path"] == "/nowhere/old.pt"
+    assert new.evaluation["checkpoint_path"] == "/nowhere/new.pt"
+    assert str(old.training.resume_ckpt).lower() == "none", "the weights come from one place only"
+    assert old.dataset.eval_path == "/nowhere/data"
+    assert old.model.camera_model == "eucm", "the -s overrides reach both"
+    assert float(old.training.perceptual_loss_weight) == 0.0, "nothing here trains"
+
+
+def test_the_comparison_job_names_both_runs_and_their_own_configs():
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = open(os.path.join(repo, "slurm", "hires_compare.sh")).read()
+    assert 'OLD_CONFIG="${OLD_CONFIG:-$OLD_DIR/config.yaml}"' in script
+    assert 'NEW_CONFIG="${NEW_CONFIG:-$NEW_DIR/config.yaml}"' in script
+    assert "scripts/hires_compare_images.py" in script
+
+    evaluation = open(os.path.join(repo, "slurm", "hires_evaluate.sh")).read()
+    assert "-s evaluation.checkpoint_path" in evaluation
+    assert "-s training.resume_ckpt none" in evaluation
+    # the holdout is read as stored unless the caller says otherwise
+    assert "-s dataset.camera_augmentation false" in evaluation
+    assert 'CONFIG="${CONFIG:-config/erayzer_train_tartanair.yaml}"' in evaluation
 
 
 def test_the_training_script_carries_both_levers():
