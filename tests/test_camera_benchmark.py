@@ -624,7 +624,7 @@ def test_the_refined_columns_exist_only_when_the_refinement_ran(tmp_path):
     assert bench.csv_fields([plain]) == bench.CSV_FIELDS
 
     refined_record = dict(sample_record(180.0), fov_refined=193.0, psnr_refined=21.5,
-                          ssim_refined=0.82)
+                          ssim_refined=0.82, circle_drawn=1.0, circle_drawn_refined=0.94)
     refined = bench.summarise_camera(camera, "fisheye_195", [refined_record])
     assert bench.csv_fields([refined]) == bench.CSV_FIELDS + bench.REFINE_FIELDS
     assert refined["fov_pred_refined"] == pytest.approx(193.0)
@@ -635,7 +635,9 @@ def test_the_refined_columns_exist_only_when_the_refinement_ran(tmp_path):
     assert refined["psnr"] == pytest.approx(20.0), "and the unrefined psnr stays what it was"
     assert refined["ssim"] == pytest.approx(0.8)
     assert refined["n_finite_psnr_refined"] == 1
-    assert "n_finite_psnr_refined" not in bench.CSV_FIELDS + bench.REFINE_FIELDS
+    assert "n_finite_psnr_refined" in bench.REFINE_FIELDS, "a column, not a remark in the summary"
+    assert refined["circle_drawn"] == pytest.approx(1.0)
+    assert refined["circle_drawn_refined"] == pytest.approx(0.94)
 
     path = str(tmp_path / "cameras.csv")
     bench.write_csv(path, [refined], bench.csv_fields([refined]))
@@ -690,6 +692,12 @@ def test_a_refined_run_adds_the_refined_columns_and_touches_nothing_else(tmp_pat
     assert "after the refinement" in summary and "refine 200 steps" in summary
     assert "mean psnr after the refinement" in summary
     assert "rescore the target views rendered again with the refined camera" in summary
+    # The caveat that lives in the docstring of `rescore_refined` has to reach the file that is
+    # read, because a reader of this table will otherwise take d_psnr for a verdict.
+    assert "d_psnr is not a verdict on the refinement" in summary
+    assert "changing the camera alone costs psnr even when the camera is right" in summary
+    assert "gain positive means the camera got closer to the truth" in summary
+    assert "share of the scored image circle the render camera can draw" in summary
 
 
 def test_the_rescoring_renders_the_target_views_with_the_refined_camera(tmp_path, monkeypatch):
@@ -729,6 +737,16 @@ def test_the_rescoring_renders_the_target_views_with_the_refined_camera(tmp_path
     # that really changed has to show up as a different score.
     assert float(row["psnr_refined"]) < float(row["psnr"])
     assert float(row["ssim_refined"]) != float(row["ssim"])
+    # And the diagnostic, which is about the cameras and not about the stub: the refined camera is
+    # shorter, so its image circle reaches further out and a UCM camera draws less of the circle it
+    # is scored on. Both shares are real numbers from `render_mask`, not placeholders.
+    assert 0.0 < float(row["circle_drawn_refined"]) < float(row["circle_drawn"]) <= 1.0
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    assert "cameras that cannot draw all of it" in summary
+    assert (
+        f"{'fisheye_150':<18}{float(row['circle_drawn']):>9.4f}"
+        f"{float(row['circle_drawn_refined']):>15.4f}" in summary
+    ), "the camera is named in the summary with the numbers the table carries"
 
 
 def test_both_scorings_of_a_sample_use_the_very_same_mask(tmp_path, monkeypatch):
@@ -952,6 +970,73 @@ def test_samples_pinned_at_the_focal_length_limit_are_counted_too():
     assert "samples that ended at the focal length trust region 1 of 2" in text
 
 
+def test_a_refined_psnr_that_rests_on_fewer_samples_cannot_flatter_itself():
+    """The gain made of dropped samples, which is the way this column can lie and look healthy.
+
+    `_mean` drops the unusable samples of each column on its own, so a camera whose second render
+    fails on most of its samples would average `psnr_refined` over the one that survived and show a
+    gain against a `psnr` averaged over all of them. Constructed to the measured case: 17.33 over
+    three samples against 26.50 over one, a gain of 9.2 dB out of nothing at all. The row has to
+    carry the count as a column and has to come back from `unstable_rows`, naming itself.
+    """
+    camera = AugCamera("ucm", 190.0, 0.8)
+    records = [
+        dict(sample_record(188.0, psnr=12.0), fov_refined=189.0, psnr_refined=26.5,
+             ssim_refined=0.9, circle_drawn=0.97, circle_drawn_refined=0.91),
+        dict(sample_record(188.0, psnr=20.0), fov_refined=189.0, psnr_refined=float("nan"),
+             ssim_refined=float("nan"), circle_drawn=0.97, circle_drawn_refined=0.91),
+        dict(sample_record(188.0, psnr=20.0), fov_refined=189.0, psnr_refined=float("inf"),
+             ssim_refined=float("nan"), circle_drawn=0.97, circle_drawn_refined=0.91),
+    ]
+    row = bench.summarise_camera(camera, "ucm_190_a080", records)
+    assert row["n_finite_psnr"] == 3 and row["n_finite_psnr_refined"] == 1
+    assert float(row["psnr"]) == pytest.approx(17.3333, abs=1e-3)
+    assert float(row["psnr_refined"]) == pytest.approx(26.5)
+    assert float(row["psnr_refined"]) - float(row["psnr"]) > 9.0, "the flattering gain is there"
+
+    assert bench.unstable_rows([row]) == [row], "and the row is now reported as unstable"
+    text = bench.summary_text([row], {"checkpoint": "none"}, None)
+    assert "WARNING" in text
+    assert "psnr after the refinement 1 of 3" in text, "named per row, not only as a run total"
+    assert "n_finite_psnr_refined" in text
+
+    # And the count is in the file a reader parses, not only in the text a reader skims.
+    assert "n_finite_psnr_refined" in bench.csv_fields([row])
+
+    # The control: the same row with all three refined samples usable is not unstable at all.
+    healthy = bench.summarise_camera(
+        camera, "ucm_190_a080",
+        [dict(r, psnr_refined=26.5, ssim_refined=0.9) for r in records],
+    )
+    assert healthy["n_finite_psnr_refined"] == 3
+    assert bench.unstable_rows([healthy]) == []
+
+
+def test_the_drawable_share_of_the_circle_is_measured_and_not_assumed():
+    """The diagnostic: how much of the scored circle a rendering camera can draw at all.
+
+    A pinhole draws all of it whatever its focal length, which is what makes a number below one
+    meaningful on the wide cameras. An equidistant fisheye whose focal length is short enough
+    pushes the circle past the 90 degrees the renderer stops at, and then part of what it is scored
+    on is background it cannot reach, which is a cost of that camera and not a fault of the mask.
+    """
+    size = 64
+    centre = [size / 2.0, size / 2.0]
+    pinhole = torch.tensor([[12.0, 12.0] + centre])
+    assert bench.drawable_circle_share(pinhole, size, size, "pinhole", False) == pytest.approx(1.0)
+
+    # theta at the rim of the circle is (w / 2) / f for an equidistant fisheye, so a focal length
+    # below w / pi puts the rim past 90 degrees off axis.
+    wide = torch.tensor([[12.0, 12.0] + centre])
+    narrow = torch.tensor([[40.0, 40.0] + centre])
+    assert 12.0 < size / math.pi < 40.0
+    assert bench.drawable_circle_share(narrow, size, size, "fisheye", False) == pytest.approx(1.0)
+    partial = bench.drawable_circle_share(wide, size, size, "fisheye", False)
+    assert 0.0 < partial < 1.0, "the rim of the circle is outside what this camera can draw"
+    # And with the renderer that really fills the image, the very same camera draws all of it.
+    assert bench.drawable_circle_share(wide, size, size, "fisheye", True) == pytest.approx(1.0)
+
+
 def test_a_count_the_run_did_not_record_is_reported_as_unknown():
     """The coverage block must never flatter itself by assuming the full sample count."""
     camera = AugCamera("fisheye", 195.0)
@@ -962,7 +1047,10 @@ def test_a_count_the_run_did_not_record_is_reported_as_unknown():
     assert bench._total([row], "n_refine_limited") == "?"
     text = bench.summary_text([row], {"checkpoint": "none"}, None)
     assert "samples the refinement had lines on ? of 1" in text
-    assert "? of 1" in text and "1 of 1" not in text
+    # Both coverage counts of the refinement, unknown and never silently full. Named one by one
+    # rather than by the absence of "1 of 1" anywhere, because the block now also carries counts
+    # the run really did record and those may say 1 of 1 with every right to.
+    assert "samples that ended at the focal length trust region ? of 1" in text
 
 
 def test_a_refinement_without_cuda_says_why_instead_of_failing_inside_the_renderer():
@@ -1000,6 +1088,9 @@ def test_the_refinement_settings_reach_the_refinement_and_the_report(tmp_path, m
     assert "7 steps, image weight 0.25, focal length limit 0.5" in summary
     assert f"lines from the source frames at {FISH_SIZE} px" in summary
     assert "samples that ended at the focal length trust region 1 of 1" in summary
+    # What drew the images, which decides what psnr means on a camera wider than 180 degrees.
+    assert "renderer gsplat, geer_tile_mode pbf" in summary
+    assert "beyond_90_deg no, cut at 90 degrees off axis" in summary
 
 
 def test_a_line_cache_from_training_does_not_reach_the_refinement(tmp_path, monkeypatch):
@@ -1158,12 +1249,14 @@ def test_a_refinement_of_zero_steps_scores_the_very_same_image():
         bench.refined_intrinsics(result.fxfycxcy_target, outcome), result.fxfycxcy_target.float()
     ), "a refinement of zero steps may not move a single bit of the camera"
 
-    after = bench.rescore_refined(result, renderer, outcome, mask)
+    after = bench.rescore_refined(result, renderer, outcome, mask, "fisheye", True)
     assert after["psnr_refined"] == before["psnr"]
     assert after["ssim_refined"] == before["ssim"]
+    # The diagnostic follows the same camera, so after zero steps it cannot have moved either.
+    assert after["circle_drawn_refined"] == after["circle_drawn"]
     # The negative control, so that the equality above is not the equality of two constants: the
     # same scoring at a camera that really moved is a different number.
-    moved = bench.rescore_refined(result, renderer, fake_outcome(0.8, "fisheye"), mask)
+    moved = bench.rescore_refined(result, renderer, fake_outcome(0.8, "fisheye"), mask, "fisheye", True)
     assert moved["psnr_refined"] != before["psnr"]
 
 
@@ -1192,7 +1285,7 @@ def test_the_rescoring_rises_when_a_deliberately_wrong_camera_is_pulled_back():
     fov_after, outcome = bench.refine_prediction(
         result, "fisheye", refine_config(scene), steps=150, image_weight=1.0, detect_size=0
     )
-    after = bench.rescore_refined(result, renderer, outcome, mask)
+    after = bench.rescore_refined(result, renderer, outcome, mask, "fisheye", True)
     assert abs(fov_after - 150.0) < abs(fov_before - 150.0) / 2.0, "the camera has to get better"
     assert after["psnr_refined"] > before["psnr"] + 1.0, f"{before['psnr']} -> {after['psnr_refined']}"
     assert after["ssim_refined"] > before["ssim"]

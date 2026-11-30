@@ -40,6 +40,8 @@ did. Both answers are worth having and they mean different things. The Gaussians
 to the input views under the PREDICTED camera, so a more correct camera may well fit the already
 built scene worse; a drop would say the refinement is a camera estimator whose result the
 reconstruction would have to be rebuilt with, a rise would say it improves the product itself.
+`circle_drawn` and `circle_drawn_refined` go with those two as a diagnostic, never as part of the
+metric: how much of the scored image circle each of the two cameras can draw at all.
 
 Example:
 
@@ -69,7 +71,7 @@ from easydict import EasyDict as edict
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import evaluate  # noqa: E402  (the repository root has to be on the path first)
-from erayzer_core.model.utils_gaussian import UCM_MODELS, camera_theta  # noqa: E402
+from erayzer_core.model.utils_gaussian import UCM_MODELS, camera_theta, render_mask  # noqa: E402
 from erayzer_core.utils.camera_eval import evaluate_camera_pose_metrics  # noqa: E402
 from training.camera_augmentation import (  # noqa: E402
     DEFAULT_SUPERSAMPLE,
@@ -497,14 +499,36 @@ CSV_FIELDS = [
 ]
 """Columns of `cameras.csv`, in this order. Appending is allowed, reordering breaks every reader."""
 
-REFINE_FIELDS = ["fov_pred_refined", "fov_err_refined", "psnr_refined", "ssim_refined"]
-"""The four extra columns of a `--refine` run, appended after `CSV_FIELDS`.
+REFINE_FIELDS = [
+    "fov_pred_refined",
+    "fov_err_refined",
+    "psnr_refined",
+    "ssim_refined",
+    "n_finite_psnr_refined",
+    "circle_drawn",
+    "circle_drawn_refined",
+]
+"""The extra columns of a `--refine` run, appended after `CSV_FIELDS`.
 
 The first pair is the camera after the refinement, the second is what the target views look like
 when they are rendered with that camera (`rescore_refined`), measured against the same target
 images on the same pixels as `psnr` and `ssim`. The pair next to the pair is the whole point: a
 field of view error that falls while the psnr falls too means something quite different from both
 of them improving, and only the second pair can tell the two apart.
+
+`n_finite_psnr_refined` is what keeps that pair a pair. Each column drops its own unusable samples
+(`_finite`), so a camera whose second render fails on most samples would average `psnr_refined`
+over the few that survived and show a gain made entirely of dropped samples. Measured on a
+constructed row: psnr 17.33 over three samples against psnr_refined 26.50 over one, a gain of
+9.2 dB out of nothing. The count is therefore a column of its own, `unstable_rows` reads it, and a
+row where it falls short of `n_finite_psnr` is warned about by name.
+
+`circle_drawn` and `circle_drawn_refined` are a diagnostic and not part of any metric: the share of
+the image circle, the reference area of the circle mask, that the camera a view was RENDERED with
+can image at all, before and after the refinement (`drawable_circle_share`). A wider camera has
+more frame to fill and a (E)UCM camera can lose the rim of the circle entirely, so a difference in
+`psnr_refined` can come from the area rather than from the fit. These two columns say which,
+instead of leaving a reader to guess.
 
 They are written ONLY when the refinement ran. An empty column written always would already be a
 change of the file, header included, and the whole point of the option being opt in is that a run
@@ -533,6 +557,8 @@ FLOAT_FORMAT = {
     # subtracted by eye and by a reader that was written against the old ones.
     "psnr_refined": "{:.4f}",
     "ssim_refined": "{:.6f}",
+    "circle_drawn": "{:.6f}",
+    "circle_drawn_refined": "{:.6f}",
 }
 
 
@@ -619,15 +645,20 @@ def summarise_camera(camera: AugCamera, name: str, records: List[Dict[str, float
         psnr_refined = [r.get("psnr_refined") for r in records]
         row["psnr_refined"] = _mean(psnr_refined)
         row["ssim_refined"] = _mean([r.get("ssim_refined") for r in records])
+        # How many samples that mean really rests on. `psnr` and `psnr_refined` are one comparison
+        # only while both run over the same samples, so this is a column of the table and a
+        # condition in `unstable_rows`, not a remark: a column that drops the samples where the
+        # second render failed would show a gain made of the dropped samples, see REFINE_FIELDS.
+        row["n_finite_psnr_refined"] = len(_finite(psnr_refined))
+        # The diagnostic pair, see REFINE_FIELDS. Both are shares of one area, so the mean over the
+        # samples is the number to report.
+        row["circle_drawn"] = _mean([r.get("circle_drawn") for r in records])
+        row["circle_drawn_refined"] = _mean([r.get("circle_drawn_refined") for r in records])
         # Not CSV columns, numbers `summary_text` needs: how many samples the refinement had any
         # line to work with (on the rest it could not move the camera and did not try), and how
         # many ended up pinned at the focal length trust region instead of converging.
         row["n_refine_lined"] = sum(1 for r in records if int(r.get("refine_lines", 0)) > 0)
         row["n_refine_limited"] = sum(1 for r in records if int(r.get("refine_hit_limit", 0)))
-        # And how many samples the refined psnr really rests on. `psnr` and `psnr_refined` are only
-        # the same comparison while both means run over the same samples, so a difference between
-        # this count and `n_finite_psnr` has to be visible rather than averaged away.
-        row["n_finite_psnr_refined"] = len(_finite(psnr_refined))
     return row
 
 
@@ -639,12 +670,20 @@ def csv_fields(rows: List[Dict[str, object]]) -> List[str]:
 
 
 def unstable_rows(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
-    """The rows whose means rest on fewer samples than the row claims to have scored."""
+    """The rows whose means rest on fewer samples than the row claims to have scored.
+
+    The refined psnr counts here too, and it has to: it is the one column whose samples can fail on
+    their own, because the second render runs at a camera the forward pass never used. A row that
+    averaged it over one sample out of three while `psnr` averaged over all three would otherwise
+    report a gain of nine decibels made entirely of the samples it dropped. Absent on a plain row,
+    where the stand in is the full count and the condition is therefore never true.
+    """
     return [
         row
         for row in rows
         if int(row["n_finite_fov"]) < int(row["n_samples"])
         or int(row["n_finite_psnr"]) < int(row["n_samples"])
+        or int(row.get("n_finite_psnr_refined", row["n_samples"])) < int(row["n_samples"])
     ]
 
 
@@ -720,7 +759,7 @@ def summary_text(
     if refined:
         # Written only by a --refine run, so an ordinary summary.txt is exactly what it always was.
         lines.append("")
-        lines.append("after the refinement, gain positive means the refinement helped")
+        lines.append("after the refinement, gain positive means the camera got closer to the truth")
         lines.append(
             f"{'camera':<18}{'fov_err':>9}{'fov_err_refined':>17}{'gain':>9}{'with lines':>12}"
             f"{'at the limit':>14}{'psnr':>9}{'psnr_refined':>14}{'d_psnr':>9}"
@@ -741,6 +780,17 @@ def summary_text(
                 f"{counted:>12}{limited:>14}"
                 f"{psnr_before:>9.2f}{psnr_after:>14.2f}{psnr_after - psnr_before:>9.2f}"
             )
+        # The caveat belongs here and not only in the source, because this file is what gets read.
+        # d_psnr is not the same kind of number as gain: the Gaussians and the poses are a
+        # consistent explanation of the images UNDER the predicted camera, so moving the camera
+        # alone costs psnr mechanically, however much closer to the truth the new camera is. A fall
+        # is therefore evidence about the scene and the camera together, not a verdict on the
+        # refinement; only a reconstruction rebuilt with the refined camera could give that.
+        lines.append(
+            "d_psnr is not a verdict on the refinement. The scene and the poses were built under "
+            "the predicted camera and are frozen here, so changing the camera alone costs psnr "
+            "even when the camera is right, see rescore_refined"
+        )
         mean_refined = _mean([float(row["fov_err_refined"]) for row in refined])
         lines.append(
             f"mean field of view error after the refinement over {len(refined)} cameras "
@@ -777,6 +827,29 @@ def summary_text(
             f"{_total(refined, 'n_finite_psnr_refined')} of {total_samples}, "
             f"before the refinement {sum(int(row['n_finite_psnr']) for row in refined)}"
         )
+        # The area diagnostic, see REFINE_FIELDS. A reader comparing the two psnr columns needs to
+        # know whether the refined camera had more of the scored circle to fill, and the cameras
+        # where that is so are the only ones worth listing; the rest draw all of it.
+        drawn = [float(row.get("circle_drawn", float("nan"))) for row in refined]
+        drawn_refined = [float(row.get("circle_drawn_refined", float("nan"))) for row in refined]
+        lines.append(
+            f"share of the scored image circle the render camera can draw, mean "
+            f"{_mean(drawn):.4f} predicted and {_mean(drawn_refined):.4f} refined"
+        )
+        partial = [
+            (row, before, after) for row, before, after in zip(refined, drawn, drawn_refined)
+            if not (before >= 1.0 and after >= 1.0)
+        ]
+        if not partial:
+            lines.append("every camera draws the whole circle, before and after")
+        else:
+            lines.append(
+                "cameras that cannot draw all of it, so part of what they are scored on is "
+                "background they cannot reach"
+            )
+            lines.append(f"{'camera':<18}{'drawn':>9}{'drawn_refined':>15}")
+            for row, before, after in partial:
+                lines.append(f"{row['camera']:<18}{before:>9.4f}{after:>15.4f}")
 
     unstable = unstable_rows(rows)
     if unstable:
@@ -784,12 +857,21 @@ def summary_text(
         lines.append(
             f"WARNING: {len(unstable)} of {len(rows)} cameras produced samples the metrics could not "
             "use (NaN or infinite). Their means rest on the remaining samples only, so these numbers "
-            "flatter an unstable checkpoint. n_finite_fov and n_finite_psnr in the CSV say how many."
+            "flatter an unstable checkpoint. n_finite_fov, n_finite_psnr and n_finite_psnr_refined "
+            "in the CSV say how many."
         )
         for row in unstable:
+            # The refined count is named per row and not only in the run total above, because the
+            # damage is per row: one camera whose second render failed on most samples is a gain
+            # built out of the samples it dropped, and a total of the whole run hides it.
+            after = (
+                "" if "n_finite_psnr_refined" not in row
+                else f", psnr after the refinement {int(row['n_finite_psnr_refined'])} "
+                     f"of {int(row['n_samples'])}"
+            )
             lines.append(
                 f"  {row['camera']:<18} fov {int(row['n_finite_fov'])} of {int(row['n_samples'])}, "
-                f"psnr {int(row['n_finite_psnr'])} of {int(row['n_samples'])}"
+                f"psnr {int(row['n_finite_psnr'])} of {int(row['n_samples'])}{after}"
             )
 
     if baseline:
@@ -994,7 +1076,35 @@ def score_sample(result, mask, camera_model, gt_c2w) -> Dict[str, float]:
     }
 
 
-def rescore_refined(result, renderer, outcome: RefineResult, mask) -> Dict[str, float]:
+def drawable_circle_share(
+    fxfycxcy_px: torch.Tensor, h: int, w: int, camera_model: str, exact: bool
+) -> float:
+    """Share of the image circle a RENDERING camera can image at all, averaged over its views.
+
+    One minus `evaluate.circle_mask_shortfall` of the camera model's own range, which is the
+    function that already exists for this question and was not being used. The circle spanning the
+    image width is the reference area the circle mask scores on, so a share below one says the
+    camera is being scored on pixels it cannot reach, which it fills with background: a real cost
+    of that camera, carried by the metric on purpose (see `rescore_refined`) and named here so that
+    a reader can tell a psnr difference of fit from a psnr difference of area.
+
+    A pinhole camera always draws the whole circle. An equidistant fisheye loses the rim once its
+    focal length is short enough to push the border past the renderer's reach, and a (E)UCM camera
+    loses it where its projection stops being defined, which is the case `circle_mask_shortfall`
+    was written for and the case a wide refined camera can walk into.
+
+    `exact` is the condition `loss_render_mask` computes: 3DGEER in its "projection" tile mode
+    really fills the image out to the border, everything else stops at 90 degrees off axis. Getting
+    it wrong here would report a shortfall the renderer does not have, or hide one it does.
+    """
+    drawn = render_mask(fxfycxcy_px.detach().float(), h, w, camera_model, exact=exact)
+    missing = evaluate.circle_mask_shortfall(drawn, fxfycxcy_px.detach().float(), h, w)
+    return float((1.0 - missing).mean().item())
+
+
+def rescore_refined(
+    result, renderer, outcome: RefineResult, mask, camera_model: str, exact: bool = False
+) -> Dict[str, float]:
     """PSNR and SSIM of the target views rendered a second time, with the refined camera.
 
     The scene is the one the forward pass built and it is frozen; the poses are the ones the forward
@@ -1021,6 +1131,11 @@ def rescore_refined(result, renderer, outcome: RefineResult, mask) -> Dict[str, 
 
     So the two numbers differ in the image and in nothing else. What they do NOT measure is the
     refinement of the whole reconstruction: the Gaussians stay as the predicted camera built them.
+    That is also why a fall in psnr is not a verdict on the refinement, and the summary says so.
+
+    `camera_model` and `exact` are only for the diagnostic pair `drawable_circle_share` returns.
+    They change nothing about the rendering or the scoring, which is the point: the question of how
+    much of the scored circle each camera can draw is answered next to the metric and not inside it.
     """
     target = result.get("target_image", None)
     if target is None:
@@ -1029,6 +1144,8 @@ def rescore_refined(result, renderer, outcome: RefineResult, mask) -> Dict[str, 
         raise RuntimeError("the benchmark runs one sample at a time, so the batch has to be one")
     cloud = result.gaussians[0]
     height, width = int(target.shape[-2]), int(target.shape[-1])
+    predicted_px = result.fxfycxcy_target[:1].detach().float()
+    refined_px = refined_intrinsics(result.fxfycxcy_target[:1], outcome)
     # .float() on everything the renderer is handed, which is what the autocast wrapper on
     # `Renderer.forward` does to the model's own call; doing it here as well means the second render
     # starts from the same floats as the first whether or not the forward pass ran under autocast.
@@ -1042,10 +1159,19 @@ def rescore_refined(result, renderer, outcome: RefineResult, mask) -> Dict[str, 
             height,
             width,
             C2W=result.c2w_target[:1].detach().float(),
-            fxfycxcy=refined_intrinsics(result.fxfycxcy_target[:1], outcome),
+            fxfycxcy=refined_px,
         ).render
     scores = image_scores(render.float().clamp(0, 1), target.float(), mask)
-    return {"psnr_refined": scores["psnr"], "ssim_refined": scores["ssim"]}
+    return {
+        "psnr_refined": scores["psnr"],
+        "ssim_refined": scores["ssim"],
+        # Both shares from one function on one pair of cameras, so the two columns can only differ
+        # by the camera, see `drawable_circle_share`.
+        "circle_drawn": drawable_circle_share(predicted_px[0], height, width, camera_model, exact),
+        "circle_drawn_refined": drawable_circle_share(
+            refined_px[0], height, width, camera_model, exact
+        ),
+    }
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -1134,6 +1260,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     refine_seconds: List[float] = []
     rescore_seconds: List[float] = []
     renderer = None
+    # Which renderer draws the views and how it assigns tiles. Both decide whether anything is
+    # drawn beyond 90 degrees off axis at all, so they decide what psnr means on the wide cameras;
+    # `drawable_circle_share` needs the same condition `loss_render_mask` computes from them.
+    renderer_name = str(config.model.get("renderer", "gsplat"))
+    tile_mode = str(config.model.get("geer_tile_mode", "pbf"))
+    beyond_90 = renderer_name == "geer" and tile_mode == "projection"
     if args.refine:
         # The model's own renderer, taken once and handed to every rescoring: the second render has
         # to come out of the same object with the same configuration as the first, see
@@ -1213,7 +1345,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 refine_seconds.append(time.perf_counter() - started)
                 # And the second half: the same target views, the same mask, the refined camera.
                 started = time.perf_counter()
-                records[name][-1].update(rescore_refined(result, renderer, outcome, mask))
+                records[name][-1].update(
+                    rescore_refined(result, renderer, outcome, mask, camera_model, beyond_90)
+                )
                 rescore_seconds.append(time.perf_counter() - started)
                 extra = (
                     f" refined {fov_refined:7.2f} ({outcome.num_lines} lines, "
@@ -1243,6 +1377,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "source": f"{source_camera} at {FISH_FOV_DEG} deg" if remap else source_camera,
     }
     if args.refine:
+        # What drew the images, which is the pair of switches that decides whether anything is
+        # drawn beyond 90 degrees off axis and therefore what psnr measures on a 195 degree camera.
+        # Only in a refined run, because the header of a plain run has to stay the bytes it was;
+        # moving these two lines out of this branch is a deliberate change of every summary.txt
+        # this project has written, not a side effect of adding a column.
+        header["renderer"] = f"{renderer_name}, geer_tile_mode {tile_mode}"
+        header["beyond_90_deg"] = (
+            "yes, the camera model's own range" if beyond_90 else "no, cut at 90 degrees off axis"
+        )
         # The detection resolution is read back from what the detections actually came in at,
         # rather than from the setting that was asked for, because it is the number that decides
         # whether the plumb lines carry any signal at all.
