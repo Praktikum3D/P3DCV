@@ -32,6 +32,15 @@ reconstruction rather than the camera. With the option off nothing about this st
 output is unchanged, byte for byte, which matters because every number in the log of this project
 was produced by it.
 
+A refined run then renders the target views a SECOND time, with the refined camera and the frozen
+scene, and scores them against the very same target images on the very same pixels
+(`rescore_refined`). That is the other half of the question the benchmark exists for: the field of
+view error says the camera got better, `psnr_refined` and `ssim_refined` say whether the picture
+did. Both answers are worth having and they mean different things. The Gaussians are pixel aligned
+to the input views under the PREDICTED camera, so a more correct camera may well fit the already
+built scene worse; a drop would say the refinement is a camera estimator whose result the
+reconstruction would have to be rebuilt with, a rise would say it improves the product itself.
+
 Example:
 
     python scripts/camera_benchmark.py \
@@ -297,6 +306,38 @@ def source_lines(dataset, sample: Sample, frames, camera: AugCamera, images, val
     return found["line_pixels"][input_idx.detach().cpu()]
 
 
+def refined_intrinsics(fxfycxcy: torch.Tensor, outcome: RefineResult) -> torch.Tensor:
+    """`fxfycxcy` [..., d] with the refinement applied to it, same shape, same units.
+
+    The refinement moves one scalar, the focal length of the scene, so what it produces is a FACTOR
+    on the focal length it started from. A factor is unitless, which is what lets the very same
+    function correct the normalised intrinsics `predicted_camera` reads and the pixel intrinsics the
+    target views were rendered with. cx and cy are not refined and alpha only moves when the caller
+    unfroze it, so both are carried over untouched.
+
+    One function for both uses, deliberately: the camera the refined field of view is read from and
+    the camera the refined image is rendered with have to be the one camera, or the two refined
+    columns would describe different cameras and could not be read next to each other.
+
+    With a refinement of zero steps the factor is exactly one, because the offset enters as exp(0)
+    and the mean of the unchanged column is the same float as the mean it is divided by. Multiplying
+    by that one changes no bit, which is what makes `--refine-steps 0` an exact null operation all
+    the way through to the rendering.
+    """
+    initial = outcome.initial_fxfycxcy[..., 0].float().mean()
+    factor = outcome.fxfycxcy[..., 0].float().mean() / initial.clamp_min(1e-12)
+    refined = fxfycxcy.detach().float().clone()
+    refined[..., 0] = refined[..., 0] * factor.to(refined.device)
+    refined[..., 1] = refined[..., 1] * factor.to(refined.device)
+    # alpha is frozen by default; writing it back only when it really moved keeps the zero step case
+    # exact, since a mean over the views is not guaranteed to return the value it averaged.
+    if refined.shape[-1] > 4 and outcome.fxfycxcy.shape[-1] > 4 and not torch.equal(
+        outcome.fxfycxcy[..., 4], outcome.initial_fxfycxcy[..., 4]
+    ):
+        refined[..., 4] = outcome.fxfycxcy[..., 4].float().mean().to(refined.device)
+    return refined
+
+
 def refine_prediction(
     result,
     camera_model: str,
@@ -312,9 +353,9 @@ def refine_prediction(
     """The field of view of one sample after the camera of its scene has been refined.
 
     The refinement moves one scalar, the focal length of the scene (alpha stays frozen, see
-    `refine_camera`), so what it returns is a FACTOR on the predicted focal length. That factor is
-    applied to the very intrinsics `predicted_camera` reads, and the field of view is then computed by
-    that same function. Two things follow, and both are deliberate:
+    `refine_camera`), so what it returns is a FACTOR on the predicted focal length. `refined_intrinsics`
+    applies that factor to the very intrinsics `predicted_camera` reads, and the field of view is then
+    computed by that same function. Two things follow, and both are deliberate:
 
     * a refinement of zero steps reproduces the predicted number exactly, bit for bit, because the
       factor is exactly one and multiplying by it changes no float,
@@ -349,18 +390,7 @@ def refine_prediction(
         progress=None,
     )
 
-    initial = outcome.initial_fxfycxcy[..., 0].float().mean()
-    factor = outcome.fxfycxcy[..., 0].float().mean() / initial.clamp_min(1e-12)
-    refined = result.fxfycxcy.detach().float().clone()
-    refined[..., 0] = refined[..., 0] * factor
-    refined[..., 1] = refined[..., 1] * factor
-    # alpha is frozen by default; writing it back only when it really moved keeps the zero step case
-    # exact, since a mean over the views is not guaranteed to return the value it averaged.
-    if refined.shape[-1] > 4 and outcome.fxfycxcy.shape[-1] > 4 and not torch.equal(
-        outcome.fxfycxcy[..., 4], outcome.initial_fxfycxcy[..., 4]
-    ):
-        refined[..., 4] = outcome.fxfycxcy[..., 4].float().mean()
-    fov, _ = predicted_camera(refined, camera_model)
+    fov, _ = predicted_camera(refined_intrinsics(result.fxfycxcy, outcome), camera_model)
     return fov, outcome
 
 
@@ -467,8 +497,14 @@ CSV_FIELDS = [
 ]
 """Columns of `cameras.csv`, in this order. Appending is allowed, reordering breaks every reader."""
 
-REFINE_FIELDS = ["fov_pred_refined", "fov_err_refined"]
-"""The two extra columns of a `--refine` run, appended after `CSV_FIELDS`.
+REFINE_FIELDS = ["fov_pred_refined", "fov_err_refined", "psnr_refined", "ssim_refined"]
+"""The four extra columns of a `--refine` run, appended after `CSV_FIELDS`.
+
+The first pair is the camera after the refinement, the second is what the target views look like
+when they are rendered with that camera (`rescore_refined`), measured against the same target
+images on the same pixels as `psnr` and `ssim`. The pair next to the pair is the whole point: a
+field of view error that falls while the psnr falls too means something quite different from both
+of them improving, and only the second pair can tell the two apart.
 
 They are written ONLY when the refinement ran. An empty column written always would already be a
 change of the file, header included, and the whole point of the option being opt in is that a run
@@ -493,6 +529,10 @@ FLOAT_FORMAT = {
     "RPA@30": "{:.6f}",
     "fov_pred_refined": "{:.4f}",
     "fov_err_refined": "{:.4f}",
+    # The same formats their unrefined counterparts use, so the two columns of a pair can be
+    # subtracted by eye and by a reader that was written against the old ones.
+    "psnr_refined": "{:.4f}",
+    "ssim_refined": "{:.6f}",
 }
 
 
@@ -573,11 +613,21 @@ def summarise_camera(camera: AugCamera, name: str, records: List[Dict[str, float
     if any(value is not None for value in fov_refined):
         row["fov_pred_refined"] = _mean(fov_refined)
         row["fov_err_refined"] = _mean([abs(value - fov_true) for value in _finite(fov_refined)])
+        # The image after the refinement, scored on the same pixels as `psnr` and `ssim` above, see
+        # `rescore_refined`. Written whenever the refinement ran, so that the four refined columns
+        # are either all there or all absent and `csv_fields` has one condition and not two.
+        psnr_refined = [r.get("psnr_refined") for r in records]
+        row["psnr_refined"] = _mean(psnr_refined)
+        row["ssim_refined"] = _mean([r.get("ssim_refined") for r in records])
         # Not CSV columns, numbers `summary_text` needs: how many samples the refinement had any
         # line to work with (on the rest it could not move the camera and did not try), and how
         # many ended up pinned at the focal length trust region instead of converging.
         row["n_refine_lined"] = sum(1 for r in records if int(r.get("refine_lines", 0)) > 0)
         row["n_refine_limited"] = sum(1 for r in records if int(r.get("refine_hit_limit", 0)))
+        # And how many samples the refined psnr really rests on. `psnr` and `psnr_refined` are only
+        # the same comparison while both means run over the same samples, so a difference between
+        # this count and `n_finite_psnr` has to be visible rather than averaged away.
+        row["n_finite_psnr_refined"] = len(_finite(psnr_refined))
     return row
 
 
@@ -673,23 +723,40 @@ def summary_text(
         lines.append("after the refinement, gain positive means the refinement helped")
         lines.append(
             f"{'camera':<18}{'fov_err':>9}{'fov_err_refined':>17}{'gain':>9}{'with lines':>12}"
-            f"{'at the limit':>14}"
+            f"{'at the limit':>14}{'psnr':>9}{'psnr_refined':>14}{'d_psnr':>9}"
         )
         for row in refined:
             # A missing count is reported as unknown and never as full coverage: this block exists
             # to stop the refinement looking better supported than it was.
             counted = f"{_count(row, 'n_refine_lined')} of {int(row['n_samples'])}"
             limited = f"{_count(row, 'n_refine_limited')} of {int(row['n_samples'])}"
+            # A run whose refinement was replaced from outside carries no refined image, so the
+            # psnr columns say nan instead of inventing one.
+            psnr_before = float(row["psnr"])
+            psnr_after = float(row.get("psnr_refined", float("nan")))
             lines.append(
                 f"{row['camera']:<18}{float(row['fov_err']):>9.2f}"
                 f"{float(row['fov_err_refined']):>17.2f}"
                 f"{float(row['fov_err']) - float(row['fov_err_refined']):>9.2f}"
                 f"{counted:>12}{limited:>14}"
+                f"{psnr_before:>9.2f}{psnr_after:>14.2f}{psnr_after - psnr_before:>9.2f}"
             )
         mean_refined = _mean([float(row["fov_err_refined"]) for row in refined])
         lines.append(
             f"mean field of view error after the refinement over {len(refined)} cameras "
             f"{mean_refined:.2f} deg, before {_mean([float(row['fov_err']) for row in refined]):.2f} deg"
+        )
+        # The second half of the question, and the one the field of view error cannot answer: the
+        # same target images, the same pixels, the same frozen scene, rendered with the refined
+        # camera instead of the predicted one. A rise says the refinement improves the product, a
+        # fall says the corrected camera no longer fits the scene that was built with the old one.
+        lines.append(
+            f"mean psnr after the refinement {_mean([row.get('psnr_refined') for row in refined]):.3f}, "
+            f"before {_mean([float(row['psnr']) for row in refined]):.3f}"
+        )
+        lines.append(
+            f"mean ssim after the refinement {_mean([row.get('ssim_refined') for row in refined]):.4f}, "
+            f"before {_mean([float(row['ssim']) for row in refined]):.4f}"
         )
         # The honest reading of the line above: a refinement with no lines did not run, and a row of
         # unchanged numbers means "never started" and not "tried and failed".
@@ -703,6 +770,12 @@ def summary_text(
         lines.append(
             f"samples that ended at the focal length trust region "
             f"{_total(refined, 'n_refine_limited')} of {total_samples}"
+        )
+        # The psnr pair is a comparison only as long as both halves average over the same samples.
+        lines.append(
+            f"samples the psnr after the refinement rests on "
+            f"{_total(refined, 'n_finite_psnr_refined')} of {total_samples}, "
+            f"before the refinement {sum(int(row['n_finite_psnr']) for row in refined)}"
         )
 
     unstable = unstable_rows(rows)
@@ -877,13 +950,13 @@ def run_model(model, images, c2w, index, data_mask, device, amp_dtype, amp_enabl
         return model(batch)
 
 
-def score_sample(result, mask, camera_model, gt_c2w) -> Dict[str, float]:
-    """PSNR, SSIM, RPA and the predicted camera of one forward pass."""
-    pred = result.render.float().clamp(0, 1)
-    target = result.get("target_image", None)
-    if target is None:
-        raise RuntimeError("the model returned no target_image, so there is nothing to score against")
-    target = target.float()
+def image_scores(pred: torch.Tensor, target: torch.Tensor, mask) -> Dict[str, float]:
+    """mse, psnr, ssim and the scored fraction of one render [b, v, c, h, w] against its target.
+
+    Both scorings of a refined run go through here, which is the point of it being a function: the
+    refined render has to be measured by the identical expression on the identical pixels, or the
+    difference between the two psnr columns would be partly the measurement rather than the camera.
+    """
     if pred.shape != target.shape:
         raise RuntimeError(f"render {tuple(pred.shape)} and target {tuple(target.shape)} differ in shape")
     b, v, c, h, w = pred.shape
@@ -895,18 +968,84 @@ def score_sample(result, mask, camera_model, gt_c2w) -> Dict[str, float]:
     masks = None if mask is None else mask.to(pred.device, pred.dtype).expand(b * v, -1, h, w)
     metrics = evaluate.image_metrics(pred, target, masks)
     mse = float(metrics["mse"].mean().item())
-    fov_pred, alpha_pred = predicted_camera(result.fxfycxcy, camera_model)
-    views = gt_c2w.shape[0]
-    rpa = evaluate_camera_pose_metrics(gt_c2w.detach(), result.c2w[0, :views].detach().float())
     return {
         "mse": mse,
         "psnr": -10.0 * math.log10(max(mse, 1e-8)),
         "ssim": float(metrics["ssim"].mean().item()),
         "mask_fraction": float(metrics["mask_fraction"].mean().item()),
+    }
+
+
+def score_sample(result, mask, camera_model, gt_c2w) -> Dict[str, float]:
+    """PSNR, SSIM, RPA and the predicted camera of one forward pass."""
+    pred = result.render.float().clamp(0, 1)
+    target = result.get("target_image", None)
+    if target is None:
+        raise RuntimeError("the model returned no target_image, so there is nothing to score against")
+    scores = image_scores(pred, target.float(), mask)
+    fov_pred, alpha_pred = predicted_camera(result.fxfycxcy, camera_model)
+    views = gt_c2w.shape[0]
+    rpa = evaluate_camera_pose_metrics(gt_c2w.detach(), result.c2w[0, :views].detach().float())
+    return {
+        **scores,
         "fov_pred": fov_pred,
         "alpha_pred": alpha_pred,
         **{key: float(value) for key, value in rpa.items()},
     }
+
+
+def rescore_refined(result, renderer, outcome: RefineResult, mask) -> Dict[str, float]:
+    """PSNR and SSIM of the target views rendered a second time, with the refined camera.
+
+    The scene is the one the forward pass built and it is frozen; the poses are the ones the forward
+    pass predicted; the only thing that changes is the camera, scaled by the refinement's focal
+    length factor (`refined_intrinsics`). The renderer is the model's own `Renderer` instance, not a
+    second one configured to look like it, so the two renders differ in the camera and in nothing
+    else, and `--refine-steps 0` returns the first image bit for bit.
+
+    The mask is the caller's scoring mask, UNCHANGED, and that is the decision this whole column
+    rests on:
+
+    * It is the mask of the TEST camera, built by `scoring_mask` from the remap validity and the
+      true intrinsics of the camera the target images were resampled into. It does not contain the
+      predicted camera at all, refined or not, which is what makes psnr comparable between two
+      models in the first place (see the module docstring), and `psnr` against `psnr_refined` is
+      exactly such a comparison between two cameras over one scene.
+    * The target images did not move. A mask is a statement about which target pixels count, and
+      nothing about the refinement changes which pixels of the ground truth exist.
+    * A mask that followed the rendering camera would let the refinement win the comparison by
+      scoring fewer or easier pixels, which is the local minimum `training/camera_refine.py` freezes
+      its own pixel set against. A wider refined camera draws the scene into a smaller part of the
+      frame and fills the rim with background; those pixels are a real cost of that camera and the
+      measurement has to carry it, not mask it away.
+
+    So the two numbers differ in the image and in nothing else. What they do NOT measure is the
+    refinement of the whole reconstruction: the Gaussians stay as the predicted camera built them.
+    """
+    target = result.get("target_image", None)
+    if target is None:
+        raise RuntimeError("the model returned no target_image, so there is nothing to score against")
+    if int(target.shape[0]) != 1 or len(result.gaussians) != 1:
+        raise RuntimeError("the benchmark runs one sample at a time, so the batch has to be one")
+    cloud = result.gaussians[0]
+    height, width = int(target.shape[-2]), int(target.shape[-1])
+    # .float() on everything the renderer is handed, which is what the autocast wrapper on
+    # `Renderer.forward` does to the model's own call; doing it here as well means the second render
+    # starts from the same floats as the first whether or not the forward pass ran under autocast.
+    with torch.no_grad():
+        render = renderer(
+            cloud._xyz[None].float(),
+            cloud.get_features[None].float(),
+            cloud._scaling[None].float(),
+            cloud._rotation[None].float(),
+            cloud._opacity[None].float(),
+            height,
+            width,
+            C2W=result.c2w_target[:1].detach().float(),
+            fxfycxcy=refined_intrinsics(result.fxfycxcy_target[:1], outcome),
+        ).render
+    scores = image_scores(render.float().clamp(0, 1), target.float(), mask)
+    return {"psnr_refined": scores["psnr"], "ssim_refined": scores["ssim"]}
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -928,9 +1067,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-data-mask", action="store_true", help="hide the test camera validity from the model")
     parser.add_argument("--baseline-csv", default="", help="a cameras.csv to report the difference against")
     parser.add_argument("--refine", action="store_true",
-                        help="refine the camera of every sample before scoring it and report the "
-                             "field of view before and after; off by default, and with it off this "
-                             "script writes exactly the bytes it wrote without the option")
+                        help="refine the camera of every sample before scoring it, report the "
+                             "field of view before and after, and render the target views again "
+                             "with the refined camera to report psnr and ssim before and after; "
+                             "off by default, and with it off this script writes exactly the bytes "
+                             "it wrote without the option")
     parser.add_argument("--refine-steps", type=int, default=DEFAULT_STEPS,
                         help="Adam steps of the refinement, 0 for the null operation")
     parser.add_argument("--refine-image-weight", type=float, default=REFINE_IMAGE_WEIGHT,
@@ -991,6 +1132,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     records: Dict[str, List[Dict[str, float]]] = {name: [] for name in names}
     panels: Dict[str, List[Tuple[str, torch.Tensor, torch.Tensor]]] = {}
     refine_seconds: List[float] = []
+    rescore_seconds: List[float] = []
+    renderer = None
+    if args.refine:
+        # The model's own renderer, taken once and handed to every rescoring: the second render has
+        # to come out of the same object with the same configuration as the first, see
+        # `rescore_refined`.
+        renderer = getattr(model, "renderer", None)
+        if renderer is None:
+            raise RuntimeError(
+                "--refine scores the target views again with the refined camera and needs the "
+                "model's own renderer for it, but this model has no .renderer attribute"
+            )
     if args.refine and remap:
         # The sharpest detection there is, which is what DEFAULT_LINE_NATIVE_SIZE names as the right
         # setting for a per scene refinement: it runs on a handful of frames and can afford it,
@@ -1058,10 +1211,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 records[name][-1]["refine_lines"] = outcome.num_lines
                 records[name][-1]["refine_hit_limit"] = int(outcome.hit_focal_limit)
                 refine_seconds.append(time.perf_counter() - started)
+                # And the second half: the same target views, the same mask, the refined camera.
+                started = time.perf_counter()
+                records[name][-1].update(rescore_refined(result, renderer, outcome, mask))
+                rescore_seconds.append(time.perf_counter() - started)
                 extra = (
                     f" refined {fov_refined:7.2f} ({outcome.num_lines} lines, "
                     f"{refine_seconds[-1]:.1f} s"
                     + (", at the focal length limit)" if outcome.hit_focal_limit else ")")
+                    + f" psnr {records[name][-1]['psnr_refined']:6.2f}"
                 )
             print(
                 f"[{sample_number + 1}/{len(samples)}] {name:<18} "
@@ -1098,6 +1256,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             f"{args.refine_steps} steps, image weight {args.refine_image_weight}, "
             f"focal length limit {args.refine_log_f_limit}, lines from {lines_from}, "
             f"{float(np.mean(refine_seconds)) if refine_seconds else float('nan'):.1f} s per sample"
+        )
+        # The cost of the second half, reported on its own line rather than folded into the one
+        # above: it is one more render of the target views and nothing else, and a reader comparing
+        # a refined run against a plain one should be able to see how much of the time it was.
+        header["rescore"] = (
+            "the target views rendered again with the refined camera and scored on the same mask, "
+            f"{float(np.mean(rescore_seconds)) if rescore_seconds else float('nan'):.2f} s per sample"
         )
     text = summary_text(
         rows,
