@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 import erayzer_core  # noqa: F401
 from erayzer_core.model.utils_gaussian import loss_render_mask
 from erayzer_core.utils.camera_eval import evaluate_camera_pose_metrics
+from train import adapt_gaussian_head
 from training.datasets import build_dataset as build_config_dataset
 
 
@@ -95,6 +96,10 @@ def build_model(config: edict, device: torch.device, rank: int) -> torch.nn.Modu
         key.removeprefix("module."): value
         for key, value in state_dict.items()
     }
+    # Same rebuild the training entry point does: a checkpoint of a one Gaussian per pixel head is
+    # widened onto a model with more of them, which is what makes the step 0 comparison between the
+    # two possible at all. A checkpoint that already has the fine head passes through untouched.
+    state_dict = adapt_gaussian_head(state_dict, model)
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
     if rank == 0:
         print(f"Loaded checkpoint: {ckpt_path}")

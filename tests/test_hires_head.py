@@ -514,6 +514,32 @@ def test_the_loss_refuses_a_target_it_would_have_to_interpolate():
     assert torch.isfinite(metrics.loss)
 
 
+@needs_gpu
+def test_the_evaluation_rebuilds_the_head_the_same_way(monkeypatch):
+    """evaluate.py has its own build_model, and without the rebuild it cannot load the checkpoint.
+
+    This is the step 0 measurement: the coarse checkpoint scored through the fine model. Before the
+    rebuild reached this entry point, load_state_dict raised on the shape of the head and the run
+    could not even start.
+    """
+    import evaluate
+
+    coarse = build(1, monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "ckpt.pt")
+        torch.save({"model": coarse.state_dict()}, path)
+
+        cfg = config(2)
+        cfg.model.class_name = "erayzer_core.model.erayzer.ERayZer"
+        cfg.evaluation = edict({"checkpoint_path": path, "out_dir": tmp})
+        fine = evaluate.build_model(cfg, torch.device("cuda"), rank=1)
+
+    assert torch.equal(
+        fine.image_token_decoder[1].weight,
+        train.tile_gaussian_head_weight(coarse.image_token_decoder[1].weight, 2, PATCH, PATCH),
+    )
+
+
 def test_the_evaluation_refuses_the_same_interpolation():
     """evaluate.py scores on its own copy of that branch, and it is the number the run is judged by."""
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
