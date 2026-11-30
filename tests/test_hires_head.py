@@ -601,6 +601,83 @@ def test_the_loader_refuses_the_fine_mode_without_the_augmentation(tiny_root):
         aug_tests.build_dataset(tiny_root, camera_augmentation=False, gs_per_pixel_sqrt=2)
 
 
+# ---------------------------------------------------------------------------------------------------
+# 8. the learning rate of the new head, and the levers of the training script
+
+
+def head_and_camera_model():
+    """A stand in with the shape of the real head: a layer norm gain and two weight matrices."""
+    model = torch.nn.Module()
+    model.image_token_decoder = torch.nn.Sequential(
+        torch.nn.LayerNorm(8, bias=False), torch.nn.Linear(8, 8, bias=False)
+    )
+    model.color_skip = torch.nn.Linear(3, 3, bias=False)
+    model.alpha_head = torch.nn.Linear(8, 1)
+    model.backbone = torch.nn.Linear(8, 8)
+    return model
+
+
+def test_the_gaussian_head_is_its_own_parameter_group():
+    """Decoder and colour skip in the head groups, the camera heads still in theirs, rest untouched."""
+    assert train.is_head_parameter("module.image_token_decoder.1.weight")
+    assert train.is_head_parameter("color_skip.weight")
+    assert not train.is_head_parameter("transformer_encoder.0.attn.qkv.weight")
+
+    model = head_and_camera_model()
+    optimizer = train.configure_optimizer(model, 0.05, 1e-4, (0.9, 0.95))
+    groups = {group["name"]: {id(p) for p in group["params"]} for group in optimizer.param_groups}
+
+    assert optimizer.param_groups[0]["name"] == "decay", "train/lr logs this group"
+    assert groups["head_decay"] == {
+        id(model.image_token_decoder[1].weight),
+        id(model.color_skip.weight),
+    }
+    # the layer norm gain of the head is one dimensional, so it lands in the head's nodecay group
+    assert groups["head_nodecay"] == {id(model.image_token_decoder[0].weight)}
+    assert groups["camera_decay"] == {id(model.alpha_head.weight)}
+    assert groups["camera_nodecay"] == {id(model.alpha_head.bias)}
+    assert groups["decay"] == {id(model.backbone.weight)}
+    assert groups["nodecay"] == {id(model.backbone.bias)}
+    # the camera heads win over the head names, so an existing comparison keeps its partition
+    assert not (groups["head_decay"] & groups["camera_decay"])
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.1, 5.0])
+def test_head_lr_scale_only_moves_the_head_groups(scale):
+    model = head_and_camera_model()
+    optimizer = train.configure_optimizer(model, 0.05, 1e-3, (0.9, 0.95))
+    scheduler = train.configure_lr_scheduler(
+        optimizer, total_train_steps=100, warmup_steps=0, head_lr_scale=scale
+    )
+    scheduler.step()
+
+    rates = {group["name"]: group["lr"] for group in optimizer.param_groups}
+    for name, lr in rates.items():
+        expected = rates["decay"] * (scale if name.startswith("head") else 1.0)
+        assert lr == pytest.approx(expected), name
+
+
+def test_head_lr_scale_of_one_is_the_schedule_everything_else_gets():
+    """The default must not be a different number that happens to be close."""
+    model = head_and_camera_model()
+    optimizer = train.configure_optimizer(model, 0.05, 1e-3, (0.9, 0.95))
+    scheduler = train.configure_lr_scheduler(optimizer, total_train_steps=50, warmup_steps=5)
+    for _ in range(20):
+        scheduler.step()
+        rates = {group["name"]: group["lr"] for group in optimizer.param_groups}
+        assert rates["head_decay"] == rates["decay"]
+        assert rates["head_nodecay"] == rates["nodecay"]
+
+
+def test_the_training_script_carries_both_levers():
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = open(os.path.join(repo, "slurm", "train_tartanair.sh")).read()
+    assert '[[ -n "${GS_PER_PIXEL_SQRT:-}" ]]' in script
+    assert "-s model.gs_per_pixel_sqrt" in script
+    assert '[[ -n "${HEAD_LR_SCALE:-}" ]]' in script
+    assert "-s training.head_lr_scale" in script
+
+
 def test_the_config_hands_the_factor_to_the_loader(tiny_root):
     """build_dataset reads it off model.gs_per_pixel_sqrt, which is where the model reads it."""
     from training.datasets import build_dataset

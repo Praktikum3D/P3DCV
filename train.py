@@ -235,6 +235,19 @@ def is_camera_parameter(name: str) -> bool:
     return any(head in name for head in CAMERA_HEAD_NAMES)
 
 
+# The Gaussian head: the linear layer that decodes a token into its block of Gaussians and the
+# colour skip that adds the input pixel to their DC colour. With model.gs_per_pixel_sqrt above 1 the
+# decoder has just been widened from a checkpoint and the skip starts at zero, so these two are the
+# weights such a run is about while the transformer behind them is already trained;
+# training.head_lr_scale is the handle for letting them move faster or slower than the rest.
+HEAD_PARAM_NAMES = ("image_token_decoder", "color_skip")
+
+
+def is_head_parameter(name: str) -> bool:
+    """True for a parameter of the Gaussian head, see HEAD_PARAM_NAMES."""
+    return any(head in name for head in HEAD_PARAM_NAMES)
+
+
 def configure_optimizer(
     model: torch.nn.Module,
     weight_decay: float,
@@ -242,20 +255,26 @@ def configure_optimizer(
     betas: tuple[float, float],
 ) -> torch.optim.Optimizer:
     param_dict = {name: param for name, param in model.named_parameters() if param.requires_grad}
-    # The camera heads become their own groups so the learning rate schedule can treat them separately.
-    # Within each half the split by dimension decides the weight decay exactly as it did before.
-    decay_params, nodecay_params, camera_decay_params, camera_nodecay_params = [], [], [], []
+    # The camera heads and the Gaussian head become their own groups so the learning rate schedule
+    # can treat them separately. Within each part the split by dimension decides the weight decay
+    # exactly as it did before. A parameter belongs to at most one of the two, the camera heads
+    # first, because that partition is the one a running comparison depends on.
+    buckets: Dict[str, list] = {
+        f"{part}{suffix}": []
+        for part in ("", "camera_", "head_")
+        for suffix in ("decay", "nodecay")
+    }
     for name, param in param_dict.items():
-        camera = is_camera_parameter(name)
-        if param.dim() >= 2:
-            (camera_decay_params if camera else decay_params).append(param)
+        if is_camera_parameter(name):
+            part = "camera_"
+        elif is_head_parameter(name):
+            part = "head_"
         else:
-            (camera_nodecay_params if camera else nodecay_params).append(param)
+            part = ""
+        buckets[f"{part}{'decay' if param.dim() >= 2 else 'nodecay'}"].append(param)
     candidates = [
-        {"name": "decay", "params": decay_params, "weight_decay": weight_decay},
-        {"name": "nodecay", "params": nodecay_params, "weight_decay": 0.0},
-        {"name": "camera_decay", "params": camera_decay_params, "weight_decay": weight_decay},
-        {"name": "camera_nodecay", "params": camera_nodecay_params, "weight_decay": 0.0},
+        {"name": name, "params": params, "weight_decay": 0.0 if name.endswith("nodecay") else weight_decay}
+        for name, params in buckets.items()
     ]
     # Fused AdamW rejects empty groups, and train/lr logs param_groups[0], which stays the main decay group.
     optim_groups = [group for group in candidates if len(group["params"]) > 0]
@@ -307,6 +326,7 @@ def configure_lr_scheduler(
     scheduler_type: str = "cosine",
     camera_lr_scale: float = 1.0,
     camera_lr_decay_updates: int = 0,
+    head_lr_scale: float = 1.0,
 ) -> torch.optim.lr_scheduler.LambdaLR:
     """Warmup plus decay for every group, with an extra factor on the camera head groups.
 
@@ -315,11 +335,17 @@ def configure_lr_scheduler(
     length and the UCM alpha reach their correct value early and drift away over the rest of a long
     run, so freezing them after the healthy phase keeps them there. camera_lr_decay_updates is counted
     in parameter updates, the unit the scheduler ticks in, not in forward/backward passes.
+
+    head_lr_scale is the same idea without the decay, head_lr(t) = lr(t) * head_lr_scale, for the
+    Gaussian head groups. A run that widens the head from a checkpoint asks a freshly built layer to
+    learn next to a trained transformer, which is exactly the situation where the two want different
+    step sizes. At 1.0 the head lambda returns the same floats as the base one.
     """
     total_train_steps = max(1, int(total_train_steps))
     warmup_steps = max(0, int(warmup_steps))
     camera_lr_scale = float(camera_lr_scale)
     camera_lr_decay_updates = max(0, int(camera_lr_decay_updates))
+    head_lr_scale = float(head_lr_scale)
 
     def lr_lambda(current_step: int) -> float:
         if warmup_steps > 0 and current_step < warmup_steps:
@@ -344,12 +370,19 @@ def configure_lr_scheduler(
             factor = factor * camera_lr_scale
         return factor
 
-    # One lambda per group, in the order of optimizer.param_groups. With the defaults the camera
-    # lambda returns the very same floats as the base one, so nothing about training changes.
-    lr_lambdas = [
-        camera_lr_lambda if str(group.get("name", "")).startswith("camera") else lr_lambda
-        for group in optimizer.param_groups
-    ]
+    def head_lr_lambda(current_step: int) -> float:
+        return lr_lambda(current_step) * head_lr_scale
+
+    # One lambda per group, in the order of optimizer.param_groups. With the defaults the camera and
+    # the head lambda return the very same floats as the base one, so nothing about training changes.
+    def pick(name: str):
+        if name.startswith("camera"):
+            return camera_lr_lambda
+        if name.startswith("head"):
+            return head_lr_lambda
+        return lr_lambda
+
+    lr_lambdas = [pick(str(group.get("name", ""))) for group in optimizer.param_groups]
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambdas)
 
 
@@ -757,6 +790,7 @@ def main() -> None:
         camera_lr_decay_updates=fwdbwd_passes_to_param_updates(
             int(config.training.get("camera_lr_decay_steps", 0)), grad_accum
         ),
+        head_lr_scale=float(config.training.get("head_lr_scale", 1.0)),
     )
     resume_ckpt = config.training.get("resume_ckpt")
     step = 0

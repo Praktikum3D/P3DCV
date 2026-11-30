@@ -50,6 +50,10 @@ model:
     sh_degree: 3
     upsampler:
       upsample_factor: 1
+  # gs_per_pixel_sqrt = u predicts u*u Gaussians per input pixel, on a u times finer ray grid, and
+  # renders and supervises at u times the image size against the real high resolution frames the
+  # loader then produces. The transformer and its tokens stay at image_tokenizer.image_size. 1 is
+  # one Gaussian per pixel, the model as it was; set it with -s model.gs_per_pixel_sqrt 2.
   gs_per_pixel_sqrt: 1
   hard_pixelalign: true
   # mask_input_corners hides the Gaussians of the black fisheye corners, which no loss ever sees. It
@@ -102,6 +106,11 @@ training:
   # 0 turns the decay off). The defaults 1.0 and 0 reproduce the schedule the other parameters get.
   camera_lr_scale: 1.0
   camera_lr_decay_steps: 0
+  # Learning rate of the Gaussian head (the token decoder and the colour skip) as a factor of lr. A
+  # run with model.gs_per_pixel_sqrt above 1 asks a freshly widened head to learn next to a trained
+  # transformer, which is where the two want different step sizes. 1.0 is the schedule everything
+  # else gets.
+  head_lr_scale: 1.0
   grad_accum_steps: 4
   grad_clip_norm: 1.0
   # Steps with a gradient norm above grad_clip_norm times this factor are skipped (default 2 skipped

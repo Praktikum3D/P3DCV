@@ -139,6 +139,22 @@ if [[ -n "${CAMERA_PER_VIEW:-}" ]]; then
         "${EXTRA_ARGS[@]}"
     )
 fi
+# GS_PER_PIXEL_SQRT=2 predicts four Gaussians per input pixel and renders and supervises at twice the
+# image size against the real high resolution frames. Unset keeps one Gaussian per pixel.
+if [[ -n "${GS_PER_PIXEL_SQRT:-}" ]]; then
+    EXTRA_ARGS=(
+        -s model.gs_per_pixel_sqrt "$GS_PER_PIXEL_SQRT"
+        "${EXTRA_ARGS[@]}"
+    )
+fi
+# HEAD_LR_SCALE multiplies the learning rate of the Gaussian head, the token decoder and the colour
+# skip, leaving every other parameter on the usual schedule. Unset means the usual schedule for it too.
+if [[ -n "${HEAD_LR_SCALE:-}" ]]; then
+    EXTRA_ARGS=(
+        -s training.head_lr_scale "$HEAD_LR_SCALE"
+        "${EXTRA_ARGS[@]}"
+    )
+fi
 # LEARN_BETA=1 lets CAMERA_MODEL=eucm learn its beta. Unset keeps beta at exactly 1, which is the UCM.
 if [[ -n "${LEARN_BETA:-}" ]]; then
     EXTRA_ARGS=(
