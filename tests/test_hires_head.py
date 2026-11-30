@@ -636,6 +636,122 @@ def test_a_checkpoint_from_the_middle_of_a_run_is_enough(monkeypatch):
     assert torch.equal(loaded.color_skip.weight, model.color_skip.weight)
 
 
+def write_eval_config(tmp, model_config, data_root, checkpoint, out_dir):
+    """A config.yaml evaluate.main() can be pointed at, for the tiny model on the tiny fixture."""
+    import yaml
+
+    data = {
+        "inference": False,
+        "model": dict(train._to_plain(model_config.model), class_name="erayzer_core.model.erayzer.ERayZer"),
+        "dataset": {
+            "name": "tartanair",
+            "eval_path": str(data_root),
+            "camera_name": "lcam_fish",
+            "camera_augmentation": False,
+        },
+        "training": {
+            "num_views": 3,
+            "num_input_views": 2,
+            "num_target_views": 1,
+            "batch_size_per_gpu": 1,
+            "num_workers": 0,
+            "use_amp": False,
+            "grad_checkpoint_every": 1,
+            "view_selector": {"type": "uniform"},
+        },
+        "evaluation": {
+            "checkpoint_path": str(checkpoint),
+            "out_dir": str(out_dir),
+            "max_batches": 1,
+            "save_examples": 0,
+        },
+    }
+    path = os.path.join(tmp, "config.yaml")
+    with open(path, "w", encoding="utf-8") as handle:
+        yaml.safe_dump(data, handle)
+    return path
+
+
+@needs_gpu
+def test_the_lowres_column_is_scored_against_the_real_coarse_frames(tiny_root, monkeypatch):
+    """psnr_lowres is the number that decides whether the finer head earned its place.
+
+    Its meaning rests on two wires nothing else in this suite touches: the prediction has to be the
+    box average of the fine rendering, and the target has to be the REAL frame at the coarse
+    resolution, the one the tokenizer read, not a downsampling of the fine target. Scoring against
+    the downsampled fine target would quietly remove the resampling difference between the two
+    resolutions from the number and make it incomparable with every number measured before the
+    finer head existed, while still printing a plausible value. It survived the whole suite until a
+    review mutated exactly that line.
+
+    So this runs evaluate.main() end to end on the tiny fixture and looks at what the scoring
+    function was actually handed, which is the only place the two claims are visible.
+    """
+    import evaluate
+    from training.datasets import build_dataset as build_config_dataset
+
+    recorded = []
+    real_score_views = evaluate.score_views
+
+    def recording(pred, target, mask):
+        recorded.append((pred.detach().cpu().clone(), target.detach().cpu().clone(), mask))
+        return real_score_views(pred, target, mask)
+
+    monkeypatch.setattr(evaluate, "score_views", recording)
+
+    cfg = config(2, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        model = eucm_tests.build_model(cfg, monkeypatch)
+        checkpoint = os.path.join(tmp, "ckpt.pt")
+        torch.save({"model": model.state_dict()}, checkpoint)
+        out_dir = os.path.join(tmp, "out")
+        config_path = write_eval_config(tmp, cfg, tiny_root, checkpoint, out_dir)
+
+        monkeypatch.setattr(sys, "argv", ["evaluate.py", "--config", config_path])
+        torch.manual_seed(0)
+        evaluate.main()
+
+        assert len(recorded) == 2, "one scoring at each resolution"
+        (fine_pred, fine_target, _), (low_pred, low_target, low_mask) = recorded
+
+        # 1. the coarse prediction is the fine rendering averaged down, and nothing else
+        b, v, c, h, w = fine_pred.shape
+        expected = F.avg_pool2d(fine_pred.reshape(b * v, c, h, w), 2).reshape(low_pred.shape)
+        assert torch.equal(low_pred, expected)
+
+        # 2. the coarse target is NOT the fine target averaged down. On the plain path the two
+        # resolutions are two LANCZOS resamples of one source, so a run that scored against the
+        # downsampled fine target would be scoring against a picture the model never had to match.
+        downsampled = F.avg_pool2d(fine_target.reshape(b * v, c, h, w).float(), 2).reshape(
+            low_target.shape
+        )
+        assert not torch.equal(low_target.float(), downsampled.float())
+
+        # 3. and it IS one of the real coarse frames the loader produced
+        dataset = build_config_dataset(train.load_config(config_path, []), split="eval")
+        torch.manual_seed(0)
+        pyrandom.seed(0)
+        frames = dataset[0]["image"].float()
+        for view in range(low_target.shape[1]):
+            target = low_target[0, view].float()
+            assert any(
+                torch.allclose(target, frames[index].clamp(0, 1))
+                for index in range(frames.shape[0])
+            ), f"coarse target view {view} is not any frame the loader read"
+
+        # 4. the mask, when there is one, belongs to the coarse resolution
+        if low_mask is not None:
+            assert low_mask.shape[-2:] == low_target.shape[-2:]
+
+        with open(os.path.join(out_dir, "metrics.txt"), encoding="utf-8") as handle:
+            metrics = handle.read()
+        assert "psnr_lowres" in metrics and "lowres_size: 32" in metrics
+
+
 def test_the_evaluation_refuses_the_same_interpolation():
     """evaluate.py scores on its own copy of that branch, and it is the number the run is judged by."""
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
