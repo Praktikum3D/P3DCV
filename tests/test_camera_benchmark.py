@@ -881,22 +881,23 @@ def test_a_plain_summary_differs_from_the_old_one_only_by_the_renderer_lines(tmp
     # behind them, and `main` asserts that pairing against RENDERER_FIELDS itself.
     assert list(captured["header"]) == [
         "checkpoint", "config", "data", "camera_model", "camera_set", "samples", "seed", "mask",
-        "image_size", "source", "renderer", "beyond_90_deg",
+        "image_size", "source", "renderer", "beyond_90_deg", "view_split",
     ]
 
     text = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
     lines = text.splitlines(True)
-    added = [f"  {key} {captured['header'][key]}\n" for key in bench.RENDERER_FIELDS]
-    assert len(added) == 2
+    gained = bench.RENDERER_FIELDS + bench.SPLIT_FIELDS
+    added = [f"  {key} {captured['header'][key]}\n" for key in gained]
+    assert len(added) == 3
     first = lines.index(added[0])
-    assert lines[first + 1] == added[1], "the two lines are adjacent"
-    assert lines[first + 2] == "\n", "and they close the header block"
+    assert lines[first + 1] == added[1] and lines[first + 2] == added[2], "the lines are adjacent"
+    assert lines[first + 3] == "\n", "and they close the header block"
 
     for line in added:
         assert lines.count(line) == 1, f"added once, not scattered through the file: {line!r}"
         lines.remove(line)
     old_header = {
-        key: value for key, value in captured["header"].items() if key not in bench.RENDERER_FIELDS
+        key: value for key, value in captured["header"].items() if key not in gained
     }
     assert "".join(lines) == inner(
         captured["rows"], old_header, captured["baseline"], captured["samples"]
@@ -1155,6 +1156,18 @@ def test_a_perfect_estimator_reads_zero_through_a_non_contiguous_view_split(tmp_
     # Two rendered views out of four, so half the estimates of the run above and no more.
     assert sum(int(row["n_samples"]) for row in rows) == 2 * 6
 
+    # And the estimates landed in the rows of the cameras of views 3 and 1, which is the half a
+    # zero error cannot pin on its own: reading the camera of the rendered view j out of row j of
+    # the intrinsics is SELF CONSISTENT, it files view 0's prediction under view 0's camera and
+    # reads zero, while scoring it against view 3's image and counting it for the wrong camera.
+    names = [bench.camera_name(camera) for camera in exact_cameras()]
+    expected = {}
+    for chosen in bench.mixed_assignment(len(names), 6, 4, DEFAULT_SEED):
+        for view in (3, 1):
+            name = names[chosen[view]]
+            expected[name] = expected.get(name, 0) + 1
+    assert {str(row["camera"]): int(row["n_samples"]) for row in rows} == expected
+
 
 def test_a_deliberately_wrong_estimator_does_not_read_zero(tmp_path, monkeypatch):
     """The negative control: the zero above is a measurement and not a constant.
@@ -1349,6 +1362,195 @@ def test_the_mixed_mode_refuses_what_it_cannot_mean(tmp_path):
     with pytest.raises(ValueError, match="every view would get the same one"):
         bench.main(["--config", CONFIG, "--checkpoint", CONFIG, "--data", str(tmp_path),
                     "--out-dir", str(tmp_path), "--mixed-cameras", "--cameras", "pinhole_090"])
+
+
+class SplitModel(FakeModel):
+    """A stub that draws its target views at random out of the global torch generator.
+
+    That is what `ERayZer._split_indices` does whenever `training.random_split` is on, which the
+    shipped config has, and nothing in this benchmark seeded it. The stub reproduces exactly that
+    one property so the seeding can be measured through the whole harness rather than asserted of
+    a function in isolation.
+    """
+
+    def __call__(self, batch, fxfycxcy_override=None):
+        result = super().__call__(batch, fxfycxcy_override)
+        views = int(result.target_idx.shape[1])
+        chosen, _ = torch.randperm(views)[: max(2, views // 2)].sort()
+        result.target_idx = chosen[None].to(result.render.device)
+        result.target_image = result.target_image[:, chosen]
+        result.render = result.render[:, chosen]
+        result.c2w_target = result.c2w_target[:, chosen]
+        result.fxfycxcy_target = result.fxfycxcy_target[:, chosen]
+        return result
+
+
+def test_two_mixed_runs_of_one_checkpoint_write_the_identical_table(tmp_path, monkeypatch):
+    """The target view split decides WHICH CAMERA an estimate belongs to, so it has to be pinned.
+
+    `_split_indices` draws the input views with `torch.randperm` from the global generator, and
+    the benchmark seeded nothing, so two runs of one checkpoint scored different views. In a plain
+    run that moved psnr and ssim; in a mixed run it moves the rows themselves, their counts and
+    their field of view numbers, which is the table a feature decision is read off.
+
+    Run twice with a stub that really draws its split, and the file has to come back character for
+    character. The control is the same pair of runs with the seeding taken out, which must NOT
+    agree, or this test would pass on a stub that never randomised anything.
+    """
+    def run():
+        out_dir, _ = run_benchmark(
+            tmp_path, monkeypatch, extra=("--samples", "6", "--mixed-cameras"),
+            model_factory=lambda camera_model, views: SplitModel(camera_model, views),
+        )
+        return open(os.path.join(str(out_dir), "cameras.csv"), encoding="utf-8",
+                    newline="").read()
+
+    torch.manual_seed(1)
+    first = run()
+    torch.manual_seed(2)
+    assert run() == first, "two runs of one checkpoint have to produce one table"
+
+    # The negative control: without the seeding the two runs part, so the equality above is the
+    # seeding and not a stub that happens to be deterministic.
+    monkeypatch.setattr(bench, "view_split_seed", lambda seed, sample_number: None)
+    torch.manual_seed(3)
+    loose_first = run()
+    torch.manual_seed(4)
+    assert run() != loose_first, "the stub really does draw its split at random"
+
+
+def test_the_seeded_view_split_is_named_in_the_header(tmp_path, monkeypatch):
+    """A reader has to be able to tell a run with a drawn split from one with a pinned split."""
+    out_dir, _ = run_benchmark(tmp_path, monkeypatch)
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    assert f"  view_split target views drawn per sample from torch seeded with {DEFAULT_SEED}" in summary
+    assert bench.view_split_seed(7, 0) != bench.view_split_seed(7, 1), "per sample, not per run"
+    assert bench.view_split_seed(7, 0) != bench.view_split_seed(8, 0), "and out of --seed"
+    assert bench.view_split_seed(7, 3) == bench.view_split_seed(7, 3)
+
+
+def test_the_head_numbers_are_weighted_by_the_estimates_behind_each_row():
+    """An unweighted mean over rows that rest on different counts is not the error per estimate.
+
+    Two cameras, one with nine estimates at one degree and one with a single estimate at a hundred.
+    The mean over the rows is 50.5 degrees and the mean over the estimates is 10.9, and the
+    criterion is about an estimate. A plain run has one weight for every row, so the same code
+    path has to give the old number back there, which the byte identity of a plain run pins.
+    """
+    rows = [
+        {"camera": "a", "camera_model": "ucm", "fov_true": 160.0, "fov_pred_mean": 161.0,
+         "fov_err": 1.0, "fov_pass": 1, "alpha_true": 0.6, "alpha_pred_mean": 0.6,
+         "alpha_err": 0.01, "psnr": 30.0, "ssim": 0.9, "RPA@5": 1.0, "RPA@15": 1.0, "RPA@30": 1.0,
+         "n_samples": 9, "n_finite_fov": 9, "n_finite_psnr": 9},
+        {"camera": "b", "camera_model": "ucm", "fov_true": 190.0, "fov_pred_mean": 90.0,
+         "fov_err": 100.0, "fov_pass": 0, "alpha_true": 0.6, "alpha_pred_mean": 0.3,
+         "alpha_err": 0.30, "psnr": 10.0, "ssim": 0.1, "RPA@5": 0.0, "RPA@15": 0.0, "RPA@30": 0.0,
+         "n_samples": 1, "n_finite_fov": 1, "n_finite_psnr": 1},
+    ]
+    plain = bench.summary_text(rows, {}, None)
+    assert "mean field of view error over 2 cameras 50.50 deg" in plain
+    assert "mean psnr 20.000" in plain
+
+    weighted = bench.summary_text(rows, {}, None, None, {"counts": {}, "uncovered": []})
+    assert "mean field of view error over 2 cameras 10.90 deg" in weighted
+    assert "mean psnr 28.000" in weighted
+    assert "mean ssim 0.8200" in weighted
+    assert "mean alpha error above 120 deg 0.0390 over 2 cameras" in weighted
+    assert "mean alpha error above 120 deg 0.1550 over 2 cameras" in plain
+    assert "weighted by n" in weighted
+
+
+def test_a_mixed_run_that_missed_cameras_warns_where_the_head_numbers_are():
+    """A head number over an incomplete camera set is not the head number of a full run."""
+    rows = [
+        {"camera": "a", "camera_model": "ucm", "fov_true": 160.0, "fov_pred_mean": 161.0,
+         "fov_err": 1.0, "fov_pass": 1, "alpha_true": 0.6, "alpha_pred_mean": 0.6,
+         "alpha_err": 0.01, "psnr": 30.0, "ssim": 0.9, "RPA@5": 1.0, "RPA@15": 1.0, "RPA@30": 1.0,
+         "n_samples": 3, "n_finite_fov": 3, "n_finite_psnr": 3},
+    ]
+    text = bench.summary_text(
+        rows, {}, None, None, {"counts": {"a": 3}, "uncovered": ["b", "c"]}
+    )
+    head = text.split("the two readings")[0]
+    assert "WARNING: 2 of 3 test cameras got no estimate at all (b, c)" in head
+    assert "NOT comparable against a run that covered the whole set" in head
+
+
+def test_a_baseline_from_the_other_camera_mode_is_refused(tmp_path):
+    """The obvious workflow, a mixed run against the plain baseline already in the log."""
+    plain = str(tmp_path / "plain.csv")
+    with open(plain, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=bench.CSV_FIELDS)
+        writer.writeheader()
+    mixed = str(tmp_path / "mixed.csv")
+    with open(mixed, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=bench.CSV_FIELDS + bench.MIXED_FIELDS)
+        writer.writeheader()
+
+    with pytest.raises(ValueError, match="one camera per sample run and this is a one camera per view"):
+        bench.summary_text([], {}, plain, None, {"counts": {}, "uncovered": []})
+    with pytest.raises(ValueError, match="one camera per view run and this is a one camera per sample"):
+        bench.summary_text([], {}, mixed)
+    # And the two matching pairs go through, or the refusal would have shut the option off.
+    assert bench.summary_text([], {}, plain) is not None
+    assert bench.summary_text([], {}, mixed, None, {"counts": {}, "uncovered": []}) is not None
+
+
+def test_a_mixed_table_says_so_and_a_plain_one_carries_no_such_column(tmp_path, monkeypatch):
+    """The mode has to be recoverable from the data file, not only from the report next to it."""
+    mixed_dir, _ = run_benchmark(
+        tmp_path, monkeypatch, extra=("--samples", "6", "--mixed-cameras")
+    )
+    with open(os.path.join(str(mixed_dir), "cameras.csv"), encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        assert reader.fieldnames == bench.CSV_FIELDS + bench.MIXED_FIELDS
+        assert all(row["camera_mix"] == "per_view" for row in reader)
+
+    plain_dir, _ = run_benchmark(tmp_path, monkeypatch)
+    with open(os.path.join(str(plain_dir), "cameras.csv"), encoding="utf-8", newline="") as handle:
+        assert csv.DictReader(handle).fieldnames == bench.CSV_FIELDS
+
+
+def test_every_estimate_is_scored_on_its_own_view_and_not_on_the_mean_of_them(tmp_path, monkeypatch):
+    """The image scores of a mixed row are THAT view, which no other test could tell apart.
+
+    Averaging the image metrics over all rendered views and writing the same number into every
+    estimate of the sample passes every other test in this file: the field of view columns do not
+    move, the row assignment does not move, the counts do not move, and `cameras.csv` quietly
+    carries a psnr that belongs to the sample instead of to the camera of the row. So the per view
+    mse that `evaluate.image_metrics` really produced is captured and every row is checked against
+    the one view it is about, plus the control that those views do not all score the same.
+    """
+    seen = []
+    inner = evaluate.image_metrics
+
+    def recording(pred, target, mask):
+        metrics = inner(pred, target, mask)
+        seen.append(metrics["mse"].detach().clone())
+        return metrics
+
+    monkeypatch.setattr(evaluate, "image_metrics", recording)
+    out_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--mixed-cameras",))
+
+    # One scoring per estimate, all of them the same call on the same render: the records
+    # differ in which view they reduce over and in nothing else, see `image_scores`.
+    assert len(seen) == 4 and all(torch.equal(seen[0], other) for other in seen[1:])
+    per_view = seen[0][0].tolist()
+    assert len(set(f"{value:.8f}" for value in per_view)) == len(per_view), (
+        "the views of a mixed sample have to score differently, or the check below is vacuous"
+    )
+
+    names = [bench.camera_name(camera) for camera in bench.test_cameras()]
+    chosen = bench.mixed_assignment(len(names), 1, 4, DEFAULT_SEED)[0]
+    rows = {row["camera"]: row for row in read_rows(out_dir)}
+    assert len(rows) == 4
+    for view, index in enumerate(chosen):
+        row = rows[names[index]]
+        # The file carries eight decimals, so the comparison is to the digits it holds.
+        assert float(row["mse"]) == pytest.approx(per_view[view], abs=1e-8), names[index]
+        assert float(row["psnr"]) == pytest.approx(
+            -10.0 * math.log10(max(per_view[view], 1e-8)), abs=1e-3
+        )
 
 
 def test_the_mixed_option_is_passed_on_by_the_slurm_script():

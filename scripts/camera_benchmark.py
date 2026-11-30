@@ -154,7 +154,22 @@ They are the one deliberate break in the byte identity of a plain run, and it is
 `summary.txt` only. `cameras.csv` carries no new column without `--refine` and must not: every
 evaluation of this project hangs off that file. `summary.txt` is read by people, two header lines
 change no analysis, and their absence made one impossible. `tests` pins the break to exactly these
-two lines, see `test_a_plain_summary_differs_from_the_old_one_only_by_the_renderer_lines`.
+two lines and the one of `SPLIT_FIELDS`, see
+`test_a_plain_summary_differs_from_the_old_one_only_by_the_renderer_lines`.
+"""
+
+SPLIT_FIELDS = ("view_split",)
+"""Header line of EVERY `summary.txt` naming the seed the target views are drawn from.
+
+It is the second deliberate break in the byte identity of a plain run and, unlike the two lines
+above it, it reports a change to a NUMBER. `view_split_seed` has the full account: the target views
+used to be drawn from the global torch generator, which nothing seeded, so psnr, ssim and the pose
+metrics of a plain run moved between two runs of one checkpoint and two checkpoints were scored on
+different views. Seeding them fixes that, and the price is that the psnr of a plain run is no
+longer the psnr the same command printed before this change. Nothing REPRODUCIBLE changed: the
+frames, the test cameras and every field of view column were deterministic before and are
+unchanged, and the numbers that move are exactly the ones that were drawn at random. A reader of
+any run needs to know which of the two it is holding, which is what this line is for.
 """
 
 FOV_LIMIT_DEG = 5.0
@@ -636,8 +651,10 @@ def mixed_assignment(
 
     * every camera is used equally often, up to one, so no row of the table ends up resting on one
       estimate while another rests on ten,
-    * the views inside a sample are different cameras, except where a block straddles the end of a
-      permutation, which is what gives a per view camera head something to separate at all.
+    * the views inside a sample are different cameras, which is what gives a per view camera head
+      something to separate at all. Two exceptions and both are visible in the report: a block
+      that straddles the end of a permutation can repeat one camera, and a run with fewer cameras
+      than a sample has views must repeat, since the sample cannot hold that many distinct ones.
 
     Lengthening the run only appends: the assignment of sample `n` does not depend on `num_samples`,
     so a run with more samples contains the smaller run.
@@ -776,6 +793,34 @@ exception and cannot be made per view at all: a pose metric is a property of the
 estimate of a sample carries the pose metric of that whole sample and a row averages it over the
 scenes its estimates came from. It is the same number it always was, attributed differently, and it
 is the one column of a mixed row that is not about that row's camera alone.
+
+Two names are read wrong there if they are read by their docstring above. `fov_pred_std` and
+`alpha_pred_std` are the scatter over whatever a record is, so in a mixed run they are the scatter
+over the single view ESTIMATES of a camera and not over samples; a row with two estimates has a
+standard deviation of two numbers. And `n_samples` counts those estimates. The names are kept
+because moving a column of this schema breaks every reader of every run in the log, and the
+summary says what they count in that mode instead.
+"""
+
+MIXED_FIELDS = ["camera_mix"]
+"""The column that says a row came from `--mixed-cameras`, written only by such a run.
+
+Without it the mode is not recoverable from the file, and a row of a mixed run must not be
+compared against a row of a plain one. Two reasons, and the second is the one that bites quietly:
+
+* a plain row is one camera over whole SCENES, a mixed row is one camera over single VIEW
+  estimates of it, so `n_samples`, the two standard deviations and the spreads count different
+  things,
+* `psnr` is not even the same statistic. A plain row is `-10 log10` of the mse averaged over the
+  rendered views of a scene, a mixed row is the mean of the per view psnr, and by Jensen the
+  second is the larger of the two for the identical images. Differencing them reports a gain made
+  of the reduction. Measured on the stubbed benchmark: the very same prediction read up to 0.522
+  dB apart between the two modes.
+
+So `_baseline_index` refuses a `--baseline-csv` from the other mode outright rather than printing
+a difference table of two different quantities. A plain run carries no such column, which is
+right: a file written before this option existed and a plain file written after it are the same
+thing and have to compare.
 """
 
 REFINE_FIELDS = [
@@ -899,6 +944,37 @@ def _mean(values: Sequence[Optional[float]]) -> float:
     return float(np.mean(finite)) if finite else float("nan")
 
 
+def _weighted_mean(
+    values: Sequence[Optional[float]], weights: Optional[Sequence[float]] = None
+) -> float:
+    """The mean of the usable values, weighted, and literally `_mean` when there are no weights.
+
+    The head numbers of `summary.txt` are means over the ROWS of the table, and a row is a test
+    camera. That is right while every row rests on the same number of scored scenes, which is what
+    a run with one camera per sample has, and it is wrong as soon as the rows do not: with
+    `--mixed-cameras` a row can rest on two estimates and the next on five, and the field of view
+    error spans tens of degrees across the cameras, so an unweighted mean moves by more than the
+    five degree criterion depending on how the mixture happened to fall. Weighted by `n_samples`
+    the head number is the mean error over the ESTIMATES, which is the quantity the criterion is
+    about and the quantity that does not move when a camera gets one estimate more.
+
+    `weights` is None for a plain run and the call then goes through `_mean` unchanged, bit for
+    bit, which is what keeps that file the file it was. The two agree mathematically on equal
+    weights anyway; going through the same function means they agree on the last bit as well.
+    """
+    if weights is None:
+        return _mean(values)
+    pairs = [
+        (float(value), float(weight))
+        for value, weight in zip(values, weights)
+        if value is not None and math.isfinite(float(value)) and float(weight) > 0.0
+    ]
+    total = sum(weight for _, weight in pairs)
+    if total <= 0.0:
+        return float("nan")
+    return float(sum(value * weight for value, weight in pairs) / total)
+
+
 def _std(values: Sequence[Optional[float]]) -> float:
     finite = _finite(values)
     return float(np.std(finite)) if finite else float("nan")
@@ -985,9 +1061,16 @@ def summarise_camera(camera: AugCamera, name: str, records: List[Dict[str, float
 
 
 def csv_fields(rows: List[Dict[str, object]]) -> List[str]:
-    """The columns these rows are written with: the fixed schema, plus the refined pair if present."""
+    """The columns these rows are written with: the fixed schema, plus whichever block is present.
+
+    The two optional blocks cannot occur together, `--refine` and `--mixed-cameras` refuse one
+    another, so the order between them never comes up; what matters is that both sit behind
+    `CSV_FIELDS` and that a run with neither writes `CSV_FIELDS` and nothing else.
+    """
     if rows and all(field in rows[0] for field in REFINE_FIELDS):
         return CSV_FIELDS + REFINE_FIELDS
+    if rows and all(field in rows[0] for field in MIXED_FIELDS):
+        return CSV_FIELDS + MIXED_FIELDS
     return CSV_FIELDS
 
 
@@ -1022,13 +1105,31 @@ def write_csv(path: str, rows: List[Dict[str, object]], fields: Optional[Sequenc
             )
 
 
-def _baseline_index(path: Optional[str]) -> Dict[str, Dict[str, str]]:
+def _baseline_index(path: Optional[str], mixed: bool = False) -> Dict[str, Dict[str, str]]:
+    """The baseline rows by camera name, refusing a baseline from the other camera mode."""
     if not path:
         return {}
     if not os.path.isfile(path):
         raise FileNotFoundError(f"--baseline-csv not found: {path}")
     with open(path, "r", encoding="utf-8", newline="") as handle:
-        return {row["camera"]: row for row in csv.DictReader(handle) if row.get("camera")}
+        reader = csv.DictReader(handle)
+        index = {row["camera"]: row for row in reader if row.get("camera")}
+        columns = list(reader.fieldnames or [])
+    # The two camera modes are not one measurement, see MIXED_FIELDS, and the difference is not
+    # visible in any number of the file. Refused rather than warned about: a difference table is
+    # read as a verdict, and the workflow that produces this pair is the obvious one, a mixed run
+    # against the plain baseline that is already in the log.
+    baseline_mixed = all(field in columns for field in MIXED_FIELDS)
+    if baseline_mixed != bool(mixed):
+        kinds = ("one camera per sample", "one camera per view")
+        raise ValueError(
+            f"--baseline-csv is a {kinds[baseline_mixed]} run and this is a "
+            f"{kinds[bool(mixed)]} run. A row of the one is a camera over whole scenes and a row "
+            "of the other is a camera over single view estimates, and psnr is not even the same "
+            "statistic in the two (see MIXED_FIELDS), so the difference table would compare two "
+            "different quantities. Compare against a baseline from the same mode"
+        )
+    return index
 
 
 def summary_text(
@@ -1045,7 +1146,7 @@ def summary_text(
     otherwise, see the block it feeds: how often each camera was drawn, how many estimates each row
     really rests on, and what a row means once the views of a sample no longer share a camera.
     """
-    baseline = _baseline_index(baseline_csv)
+    baseline = _baseline_index(baseline_csv, mixed is not None)
     lines = ["camera benchmark"]
     for key, value in header.items():
         lines.append(f"  {key} {value}")
@@ -1067,8 +1168,14 @@ def summary_text(
         )
 
     lines.append("")
+    # The weights of the head numbers. None for a plain run, where every row rests on the same
+    # number of scenes and the means go through `_mean` exactly as they always did; the estimates
+    # behind each row for a mixed one, where they do not, see `_weighted_mean`.
+    def weights_of(selected: Sequence[Dict[str, object]]) -> Optional[List[float]]:
+        return None if mixed is None else [float(int(row["n_samples"])) for row in selected]
+
     fov_errors = [float(row["fov_err"]) for row in rows]
-    mean_err = _mean(fov_errors)
+    mean_err = _weighted_mean(fov_errors, weights_of(rows))
     failed = [str(row["camera"]) for row in rows if not row["fov_pass"]]
     lines.append(
         f"mean field of view error over {len(rows)} cameras {mean_err:.2f} deg, limit "
@@ -1078,13 +1185,29 @@ def summary_text(
         f"cameras above the limit {len(failed)} of {len(rows)}"
         + (f" ({', '.join(failed)})" if failed else "")
     )
+    # A head number over an incomplete camera set is not the head number of a full run, and the
+    # span of the field of view error across these cameras is tens of degrees, so a missing camera
+    # moves it by more than the criterion it is compared against. Said loudly and next to the
+    # number rather than only in the block at the bottom, because this is the line people quote.
+    missing = list(mixed.get("uncovered", [])) if mixed is not None else []
+    if missing:
+        lines.append(
+            f"WARNING: {len(missing)} of {len(rows) + len(missing)} test cameras got no estimate "
+            f"at all ({', '.join(missing)}), so the numbers above are over {len(rows)} cameras and "
+            "NOT comparable against a run that covered the whole set. Raise --samples"
+        )
     wide = [row for row in rows if float(row["fov_true"]) > WIDE_LIMIT_DEG]
     lines.append(
         f"mean alpha error above {WIDE_LIMIT_DEG:.0f} deg "
-        f"{_mean([float(row['alpha_err']) for row in wide]):.4f} over {len(wide)} cameras"
+        f"{_weighted_mean([float(row['alpha_err']) for row in wide], weights_of(wide)):.4f} "
+        f"over {len(wide)} cameras"
     )
-    lines.append(f"mean psnr {_mean([float(row['psnr']) for row in rows]):.3f}")
-    lines.append(f"mean ssim {_mean([float(row['ssim']) for row in rows]):.4f}")
+    lines.append(
+        f"mean psnr {_weighted_mean([float(row['psnr']) for row in rows], weights_of(rows)):.3f}"
+    )
+    lines.append(
+        f"mean ssim {_weighted_mean([float(row['ssim']) for row in rows], weights_of(rows)):.4f}"
+    )
 
     # The two readings of the predicted field of view next to each other, because the gap between
     # them is a property of the reduction and a reader comparing two checkpoints has to be able to
@@ -1113,8 +1236,9 @@ def summary_text(
             )
         lines.append(
             f"mean field of view error per view over {len(per_view)} cameras "
-            f"{_mean([float(row['fov_err_per_view']) for row in per_view]):.2f} deg, "
-            f"parameters averaged first {_mean([float(row['fov_err']) for row in per_view]):.2f} deg"
+            f"{_weighted_mean([float(row['fov_err_per_view']) for row in per_view], weights_of(per_view)):.2f} deg, "
+            f"parameters averaged first "
+            f"{_weighted_mean([float(row['fov_err']) for row in per_view], weights_of(per_view)):.2f} deg"
         )
         # The spread is the reason the two columns can differ at all, so the sentence that says a
         # zero spread means the two columns are one measurement belongs in the file, not only here.
@@ -1131,8 +1255,9 @@ def summary_text(
             lines.append(
                 "with mixed cameras a record is ONE view, so the two columns are the same number "
                 "for a second reason as well, both of them read off a single view. The spread next "
-                "to them is still the spread of the SCENE that view came from, which is why it is "
-                "not zero"
+                "to them is still the spread of the SCENE that view came from, so it says how far "
+                "the model pulled the views of that scene apart and is zero for a checkpoint that "
+                "predicts one camera per scene, however far apart the true cameras were"
             )
 
     if mixed is not None:
@@ -1151,6 +1276,14 @@ def summary_text(
             "the rows no longer see the same scenes, so two rows of one run are less comparable "
             "than in a plain run. Two runs of one checkpoint and two checkpoints still see the "
             "identical mixture, which is what the table is read for"
+        )
+        lines.append(
+            "fov_pred_std and alpha_pred_std are the scatter over those estimates here and not "
+            "over samples, and the means at the head of this file are weighted by n for the same "
+            "reason, since the rows do not rest on the same number of estimates. psnr is the mean "
+            "of the per view psnr, where a plain run takes -10 log10 of the mean mse, so the psnr "
+            "of this file must not be differenced against the psnr of a plain one, and "
+            "--baseline-csv refuses that pair"
         )
         counts = dict(mixed.get("counts", {}))  # type: ignore[arg-type]
         lines.append(f"{'camera':<18}{'views drawn':>13}{'estimates':>11}")
@@ -1473,8 +1606,36 @@ def front_batch(
     return stacked.to(device), intr_px, c2w.to(device), idx.to(device)
 
 
+VIEW_SPLIT_SALT = 11_939
+"""Third word of the seed, the one the target view split is drawn from, see `view_split_seed`."""
+
+
+def view_split_seed(seed: int, sample_number: int) -> int:
+    """The torch seed one SAMPLE is run at, so its target views are a function of `--seed` alone.
+
+    `ERayZer._split_indices` draws the input views of a scene with `torch.randperm` whenever
+    `training.random_split` is on, which the shipped config has, and it draws them from the global
+    torch generator. Nothing in this benchmark seeded it, so the split was different in every run
+    and different for every test camera inside a run. Three things followed and all three are
+    wrong for a benchmark whose whole purpose is to compare one checkpoint against another:
+
+    * two runs of ONE checkpoint scored different views, so psnr, ssim and the pose metrics moved
+      between them,
+    * two checkpoints were scored on different views, which is the comparison this file exists for,
+    * with `--mixed-cameras` the split decides which CAMERA each estimate belongs to, so two runs
+      of one checkpoint produced different rows and different field of view numbers.
+
+    Per sample and not once per run, deliberately: the seed of a sample then does not depend on how
+    much of the generator anything before it consumed, so every test camera of a sample is scored
+    on the same views, the second forward pass of `rebuild_with_refined` draws the same split as
+    the first by construction rather than by luck, and a run with `--cameras` set scores the views
+    a full run scored.
+    """
+    return (int(seed) * 1_000_003 + VIEW_SPLIT_SALT * (int(sample_number) + 1)) % (2 ** 31 - 1)
+
+
 def run_model(model, images, c2w, index, data_mask, device, amp_dtype, amp_enabled,
-              fxfycxcy_override=None):
+              fxfycxcy_override=None, seed=None):
     """One forward pass on a single sample, batch of one.
 
     The batch deliberately carries no `fxfycxcy`: the whole question is what the model reads off the
@@ -1486,7 +1647,13 @@ def run_model(model, images, c2w, index, data_mask, device, amp_dtype, amp_enabl
     `fxfycxcy_override` is passed straight to `ERayZer.forward` and is None for every pass but the
     rebuilt one (`rebuild_with_refined`). Both passes go through this one function so that they differ
     in the camera and in nothing else, down to the autocast context they run in.
+
+    `seed` is the torch seed of the SAMPLE, see `view_split_seed`, and it is set here because this
+    is the one line every forward pass of this benchmark goes through. Without it the target views
+    are drawn from whatever state the global generator happened to be in.
     """
+    if seed is not None:
+        torch.manual_seed(int(seed))
     batch = {
         "image": images[None],
         "c2w": c2w[None],
@@ -1711,7 +1878,7 @@ def rescore_refined(
 
 def rebuild_with_refined(
     model, result, outcome: RefineResult, mask, images, gt_c2w, index, data_mask,
-    device, amp_dtype, amp_enabled,
+    device, amp_dtype, amp_enabled, seed=None,
 ) -> Dict[str, float]:
     """PSNR and SSIM of a reconstruction BUILT with the refined camera, not just rendered with it.
 
@@ -1729,7 +1896,9 @@ def rebuild_with_refined(
     `rescore_refined` spells out at length: a mask that followed the rendering camera would let a
     wider camera win by scoring fewer pixels. The predicted POSES are not carried over, they are
     predicted again, and they come out of the same deterministic pass over the same images, which
-    the target image check below pins.
+    the target image check below pins. `seed` is the sample's own torch seed and is what makes the
+    view split of this pass the view split of the first one (`view_split_seed`); the check below
+    then holds by construction rather than by whatever state the generator was left in.
 
     What this does NOT do is refine again on the rebuilt scene. One pass of refinement is what the
     refined columns report, and the rebuilt column has to be the product of exactly that one pass or
@@ -1743,7 +1912,7 @@ def rebuild_with_refined(
     # the rebuilt scene and the refined columns cannot drift apart.
     override = refined_intrinsics(result.fxfycxcy, outcome)
     rebuilt = run_model(model, images, gt_c2w, index, data_mask, device, amp_dtype, amp_enabled,
-                        fxfycxcy_override=override)
+                        fxfycxcy_override=override, seed=seed)
     rebuilt_target = rebuilt.get("target_image", None)
     if rebuilt_target is None or not torch.equal(rebuilt_target, target):
         # The two passes have to draw the same view split, or `psnr` and `psnr_rebuilt` would be
@@ -1938,6 +2107,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 device,
                 amp_dtype,
                 amp_enabled,
+                seed=view_split_seed(args.seed, sample_number),
             )
             mask = target_views_mask(view_masks, result.target_idx)
             # What this pass contributes, and it is the one place the two modes part. One camera for
@@ -2007,6 +2177,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                             model, result, outcome, mask, images, gt_c2w, index,
                             None if (args.no_data_mask or valid is None) else valid,
                             device, amp_dtype, amp_enabled,
+                            seed=view_split_seed(args.seed, sample_number),
                         )
                     )
                     rebuild_seconds.append(time.perf_counter() - started)
@@ -2033,6 +2204,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         # where every camera is scored on every sample.
         uncovered = [str(row["camera"]) for row in rows if int(row["n_samples"]) == 0]
         rows = [row for row in rows if int(row["n_samples"]) > 0]
+        # The mode, written into the data file and not only into the report, see MIXED_FIELDS: a
+        # row of this run must never be differenced against a row of a plain one, and nothing else
+        # in the file says which it is.
+        for row in rows:
+            row[MIXED_FIELDS[0]] = "per_view"
         if not rows:
             raise RuntimeError(
                 "no test camera landed on a rendered view, so there is nothing to score. Raise "
@@ -2057,10 +2233,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "beyond_90_deg": (
             "yes, the camera model's own range" if beyond_90 else "no, cut at 90 degrees off axis"
         ),
+        # Which views were scored, in every run, see SPLIT_FIELDS. Named rather than assumed
+        # because it is the one header line that reports a change to a number.
+        "view_split": (
+            f"target views drawn per sample from torch seeded with {args.seed}, identical for "
+            f"every test camera, every checkpoint and every run"
+        ),
     }
-    assert tuple(list(header)[-len(RENDERER_FIELDS):]) == RENDERER_FIELDS, (
-        "RENDERER_FIELDS names the lines a plain summary.txt gained, and the test that pins the "
-        "difference to exactly those lines reads it, so the two have to stay in step"
+    added = RENDERER_FIELDS + SPLIT_FIELDS
+    assert tuple(list(header)[-len(added):]) == added, (
+        "RENDERER_FIELDS and SPLIT_FIELDS name the lines a plain summary.txt gained, and the test "
+        "that pins the difference to exactly those lines reads them, so they have to stay in step"
     )
     if mixture is not None:
         # Added behind the assertion above and only when the mode ran, for the reason the refine
