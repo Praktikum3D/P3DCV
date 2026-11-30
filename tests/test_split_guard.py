@@ -19,13 +19,25 @@ from pathlib import Path
 from typing import List, Optional, Set
 
 import pytest
+import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from training.tartanair_dataset import HELD_OUT_ENVIRONMENTS, TartanAirDataset
+from training.tartanair_dataset import (
+    HELD_OUT_ENVIRONMENTS,
+    TartanAirDataset,
+    _TrajectoryRecord,
+    _assert_no_held_out_environments,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CAMERA = "lcam_fish"
+TRAIN_CONFIG = REPO_ROOT / "config" / "erayzer_train_tartanair.yaml"
+
+# Reserved on 2026-11-29 as an untouched measurement set for the camera criterion. They are held
+# out like the test split, but unlike it they must not be read by evaluation either, because every
+# look at them spends them.
+RESERVED_FOR_MEASUREMENT = ("JapaneseAlley", "Restaurant")
 
 
 def _make_trajectory(root: Path, environment: str, difficulty: str = "Data_hard", traj: str = "P000") -> Path:
@@ -343,3 +355,58 @@ def test_train_script_keeps_a_data_path_from_the_environment(tmp_path: Path) -> 
     resolved = _resolved_train_path(tmp_path, data_path="/somewhere/else/my_envs.txt")
 
     assert resolved == "/somewhere/else/my_envs.txt"
+
+
+# --- the paths of the training config ----------------------------------------------------------
+
+
+def _config_dataset_section() -> dict:
+    """The `dataset` section of `config/erayzer_train_tartanair.yaml`."""
+    with TRAIN_CONFIG.open("r", encoding="utf-8") as handle:
+        return dict(yaml.safe_load(handle)["dataset"])
+
+
+def test_config_train_path_is_a_manifest_and_not_a_directory() -> None:
+    """A bare `python train.py --config ...` must aim at the manifest, not at the data root.
+
+    The suffix is what `_discover_trajectories` goes by when it decides whether a path is a
+    manifest, so it is the property that actually decides, not the file name.
+    """
+    train_path = Path(str(_config_dataset_section()["train_path"]))
+
+    assert train_path.suffix == ".txt", train_path
+
+
+def test_config_train_path_agrees_with_the_default_of_the_training_launcher(tmp_path: Path) -> None:
+    """Config and launcher must name the same manifest, otherwise one of them drifts off unseen."""
+    launcher_default = Path(_resolved_train_path(tmp_path))
+    train_path = Path(str(_config_dataset_section()["train_path"]))
+
+    assert train_path.name == launcher_default.name
+
+
+def test_config_eval_path_names_a_held_out_environment() -> None:
+    """Evaluation must not measure on an environment that training reads.
+
+    The repository has exactly one definition of held out, the guard itself, so the sharpest check
+    is to hand the configured eval path to the guard as if it were a training trajectory and
+    require it to be refused. That inherits the whole component comparison, so a training
+    environment such as `HongKongStreet` would not satisfy it, and it keeps following
+    `HELD_OUT_ENVIRONMENTS` if that list ever changes.
+    """
+    eval_path = str(_config_dataset_section()["eval_path"])
+    record = _TrajectoryRecord(name="eval", archive_path=eval_path, frame_entries=(), pose_entry=None)
+
+    with pytest.raises(ValueError) as excinfo:
+        _assert_no_held_out_environments([record], eval_path)
+
+    assert any(env in token for env in HELD_OUT_ENVIRONMENTS for token in _non_path_tokens(str(excinfo.value)))
+
+
+def test_config_eval_path_spares_the_environments_reserved_for_measurement() -> None:
+    """The holdout reserved on 2026-11-29 stays unused, so it can still measure the camera."""
+    eval_path = Path(str(_config_dataset_section()["eval_path"]))
+
+    spent = sorted(set(eval_path.parts) & set(RESERVED_FOR_MEASUREMENT))
+
+    assert not spent, f"the reserved measurement environments must not be evaluated on: {spent}"
