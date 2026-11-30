@@ -383,7 +383,13 @@ def masked_image_loss(
 
 @dataclass
 class RefineResult:
-    """What a refinement did. `history` has one row per step, step 0 being the starting point."""
+    """What a refinement did. `history` has one row per step, step 0 being the starting point.
+
+    An `image_loss` of NaN means that step did not measure the photometric term. That is what a
+    refinement with `image_weight=0` does for every step but the first and the last, because the
+    term is then a diagnostic and rendering the input views for it costs more than the rest of the
+    step together; `summary()` quotes those two measured values and is unaffected.
+    """
 
     fxfycxcy: torch.Tensor
     initial_fxfycxcy: torch.Tensor
@@ -497,12 +503,17 @@ def refine_camera(
 
     photometric = float(image_weight) != 0.0
 
-    def terms(fxfycxcy: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        # With a zero image weight the rendering is still done, but only to report the number; not
-        # asking for its gradient is what makes a line only refinement the cheap one.
-        with torch.enable_grad() if photometric else torch.no_grad():
-            render = render_views(scene, renderer, fxfycxcy, height, width)
-            image = masked_image_loss(render, target, mask)
+    def terms(fxfycxcy: torch.Tensor, measure_image: bool) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+        # With a zero image weight the photometric term is a diagnostic and nothing else, so it is
+        # measured at the first and the last step and skipped in between. That matters: rendering
+        # the input views is by far the most expensive thing in a step, and a line only refinement
+        # that renders them anyway pays the whole price of a term it does not use. The steps that
+        # skip it report an image_loss of NaN rather than a stale number, see `RefineResult`.
+        image = None
+        if photometric or measure_image:
+            with torch.enable_grad() if photometric else torch.no_grad():
+                render = render_views(scene, renderer, fxfycxcy, height, width)
+                image = masked_image_loss(render, target, mask)
         if not has_lines:
             return image, fxfycxcy.new_zeros(())
         # Belt and braces: a caller that wraps this in an autocast context would otherwise get the
@@ -519,15 +530,17 @@ def refine_camera(
     weight = float(line_weight)
     for step in range(int(steps) + 1):
         fxfycxcy = offsets()
-        image, residual = terms(fxfycxcy)
+        image, residual = terms(fxfycxcy, measure_image=step == 0 or step == int(steps))
         if step == 0 and auto_lambda and has_lines:
             # Both terms the same size at the start, which is what makes the two parts comparable
             # instead of one of them being decoration.
             weight = float(image.detach()) / max(float(residual.detach()), 1e-12)
-        total = float(image_weight) * image + weight * residual
+        total = weight * residual
+        if photometric:
+            total = total + float(image_weight) * image
         row = {
             "step": float(step),
-            "image_loss": float(image.detach()),
+            "image_loss": float("nan") if image is None else float(image.detach()),
             "residual": float(residual.detach()),
             "total": float(total.detach()),
             "fx": float(fxfycxcy[..., 0].detach().mean()),

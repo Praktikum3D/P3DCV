@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 cv2 = pytest.importorskip("cv2")
 
 import train  # noqa: E402
+import training.camera_refine as camera_refine  # noqa: E402
 from test_line_infra import FISHEYE, UCM, synthetic_line_pixels  # noqa: E402
 from training.camera_refine import (  # noqa: E402
     CameraOffsets,
@@ -722,6 +723,46 @@ def test_too_few_lines_freeze_alpha_and_say_so():
     loose = refine_camera(scene, line_pixels=one_line, steps=5, image_weight=0.0,
                           line_weight=1.0, learn_alpha=True, min_lines_for_alpha=0)
     assert not loose.alpha_frozen_by_gate
+
+
+@needs_cuda
+def test_a_line_only_refinement_renders_twice_and_not_once_per_step(monkeypatch):
+    """At image weight zero the photometric term is a diagnostic, so it is measured at the ends only.
+
+    Rendering the input views is by far the most expensive thing in a step, and a refinement that
+    does not use the term it renders for pays the whole price of it. The number itself must not
+    disappear without anyone noticing, which is why the two ends are still measured and the steps
+    in between report NaN rather than a stale value.
+    """
+    scene = tiny_scene(views=2, size=32)
+    lines = torch.stack([
+        padded(synthetic_line_pixels(scene.fxfycxcy[0].double().cpu(), "fisheye"))
+        for _ in range(scene.c2w.shape[0])
+    ]).to(scene.device)
+    start = perturbed(scene, 1.2)
+
+    calls = []
+    original = camera_refine.render_views
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(camera_refine, "render_views", counting)
+    result = refine_camera(start, line_pixels=lines, steps=8, lr=0.02, image_weight=0.0,
+                           line_weight=1.0)
+    assert len(calls) == 2, "step 0 and the last step, and nothing in between"
+    assert math.isfinite(result.first["image_loss"]) and math.isfinite(result.last["image_loss"])
+    assert all(math.isnan(row["image_loss"]) for row in result.history[1:-1])
+    assert all(math.isfinite(row["total"]) for row in result.history), "NaN must not reach the loss"
+    assert result.last["residual"] < result.first["residual"], "and it still refines"
+
+    # With the term switched on it is what it always was: one rendering per step, all of them real.
+    calls.clear()
+    full = refine_camera(start, line_pixels=lines, steps=3, lr=0.02, image_weight=1.0,
+                         line_weight=1.0)
+    assert len(calls) == 4
+    assert all(math.isfinite(row["image_loss"]) for row in full.history)
 
 
 @needs_cuda

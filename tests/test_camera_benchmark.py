@@ -403,6 +403,9 @@ class FakeModel:
             target_image=images,
             fxfycxcy=torch.tensor([row] * (b * v), dtype=torch.float32, device=images.device),
             c2w=batch["c2w"].clone(),
+            # Every view is an input view here. The real model draws a subset and the harness reads
+            # this field to gather the lines of a refinement onto it.
+            input_idx=torch.arange(v, device=images.device)[None],
         )
 
 
@@ -626,6 +629,90 @@ def test_a_refined_run_adds_the_two_columns_and_touches_nothing_else(tmp_path, m
     assert "after the refinement" in summary and "refine 200 steps" in summary
 
 
+def test_the_refinement_lines_are_the_source_pixels_mapped_into_the_test_camera(tmp_path, monkeypatch):
+    """The lines come from the sharp source frame, placed in the view by the analytic map.
+
+    This is the whole worth of the measurement: lines read off the 256 pixel views the model sees
+    carry an endpoint noise that is larger in angle than the signal, and
+    `DEFAULT_LINE_NATIVE_SIZE` records that the residual then points AWAY from the true camera. A
+    refinement fed from there would report that refinement does not help, whatever the truth is.
+    So what is pinned here is that `source_lines` returns `map_fisheye_pixels` of real source
+    pixels, and not something detected on a render.
+    """
+    from training.camera_augmentation import map_fisheye_pixels
+
+    size = 32
+    data = write_tartanair_tree(tmp_path / "data_lcam_fish", "lcam_fish", 6, FISH_SIZE)
+    config = evaluate.load_config(CONFIG, [["training.num_views", "2"]])
+    dataset = bench.build_frame_source(config, data, "lcam_fish", 45)
+    sample = bench.Sample(0, (0, 2))
+    frames = [dataset._load_native_image(dataset.trajectories[0], i) for i in sample.frames]
+    camera = AugCamera("fisheye", 150.0)
+    images, valid, _, _ = remap_views(frames, camera, size, supersample=1)
+
+    # A known chain in SOURCE pixels, so that what comes back can be compared with the map itself
+    # rather than with whatever the detector happens to find on a synthetic frame.
+    chain = np.array([[[480.0, 500.0], [500.0, 500.0], [520.0, 500.0]]], dtype=np.float32)
+    monkeypatch.setattr(dataset, "_source_lines", lambda record, idx, frame, cache: (chain, FISH_SIZE))
+    dataset.line_samples = chain.shape[1]
+    dataset.line_min_length = 0.0
+
+    got = bench.source_lines(dataset, sample, frames, camera, images, valid[:1], torch.tensor([0, 1]))
+    expected, imaged = map_fisheye_pixels(chain, camera, size)
+    assert imaged.all(), "the constructed chain has to be inside this test camera"
+    assert got.shape == (2, dataset.line_max_count, chain.shape[1], 2)
+    for view in range(2):
+        assert torch.allclose(got[view, 0], torch.from_numpy(expected[0]), atol=1e-5)
+    # And the gather really is a gather: one input view in, one set of lines out.
+    assert bench.source_lines(
+        dataset, sample, frames, camera, images, valid[:1], torch.tensor([1])
+    ).shape[0] == 1
+
+
+def test_the_source_detection_runs_once_per_frame_and_not_once_per_camera():
+    """Fifteen test cameras see the same frames, and the detection does not depend on the camera."""
+    seen = []
+
+    def inner(record, frame_idx, frame, cache):
+        seen.append(frame_idx)
+        return np.zeros((1, 8, 2), dtype=np.float32), 1000
+
+    record = SimpleNamespace(archive_path="a.zip", name="P000")
+    cached = bench.SourceLineCache(inner)
+    for _ in range(15):
+        cached(record, 3, None, None)
+        cached(record, 7, None, None)
+    assert seen == [3, 7], "one detection per frame, whatever the camera"
+    # A frame the cache cannot key on is passed through rather than silently shared.
+    cached(record, None, None, None)
+    cached(record, None, None, None)
+    assert seen == [3, 7, None, None]
+
+
+def test_samples_without_a_single_line_are_counted_and_not_hidden():
+    """A refinement with no lines did not run, and an unchanged number must not read as a result."""
+    camera = AugCamera("fisheye", 195.0)
+    records = [
+        dict(sample_record(190.0), fov_refined=193.0, refine_lines=11),
+        dict(sample_record(190.0), fov_refined=190.0, refine_lines=0),
+    ]
+    row = bench.summarise_camera(camera, "fisheye_195", records)
+    assert row["n_refine_lined"] == 1
+    assert row["n_samples"] == 2
+    assert bench.csv_fields([row]) == bench.CSV_FIELDS + bench.REFINE_FIELDS, "still two columns"
+    assert "n_refine_lined" not in bench.CSV_FIELDS + bench.REFINE_FIELDS
+    text = bench.summary_text([row], {"checkpoint": "none"}, None)
+    assert "samples the refinement had lines on 1 of 2" in text
+    assert "left at the prediction" in text
+    assert "1 of 2" in text, "and per camera as well, not only as a total"
+
+
+def test_a_refinement_without_cuda_says_why_instead_of_failing_inside_the_renderer():
+    result = edict(fxfycxcy=torch.zeros(4, 4), image=torch.zeros(1, 4, 3, 8, 8))
+    with pytest.raises(RuntimeError, match="CUDA only"):
+        bench.refine_prediction(result, "pinhole", edict(), steps=0, image_weight=0.0)
+
+
 def refine_config(scene):
     """The handful of config keys `refine_scene` reads, as the run that produced a scene had them."""
     return edict(
@@ -673,14 +760,21 @@ def test_a_refinement_of_zero_steps_reports_the_prediction_unchanged():
     decimals. It does because the refinement is applied as a factor on the predicted focal length,
     and that factor is exactly one when nothing moved.
     """
-    from test_line_opt import tiny_scene
+    from test_line_infra import synthetic_line_pixels
+    from test_line_opt import padded, tiny_scene
 
     scene = tiny_scene(views=2, size=32, camera_model="fisheye")
     result = fake_result(scene, factor=1.3)
+    # The lines of the views, handed in as `source_lines` hands them in on a real run.
+    lines = torch.stack([
+        padded(synthetic_line_pixels(scene.fxfycxcy[0].double().cpu(), "fisheye"))
+        for _ in range(scene.c2w.shape[0])
+    ])
     before, _ = bench.predicted_camera(result.fxfycxcy, "fisheye")
     after, outcome = bench.refine_prediction(
-        result, "fisheye", refine_config(scene), steps=0, image_weight=0.0, detect_size=0
+        result, "fisheye", refine_config(scene), steps=0, image_weight=0.0, line_pixels=lines
     )
+    assert outcome.num_lines > 0, "the lines handed in have to be the ones it used"
     assert after == before, "a refinement of zero steps may not move the reported camera at all"
     assert len(outcome.history) == 1
 

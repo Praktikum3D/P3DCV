@@ -26,8 +26,11 @@ Output in `--out-dir`:
 `--refine` adds an optional stage between the forward pass and the scoring: the camera of every
 single sample is handed to the per scene refinement of `training/camera_refine.py` before it is
 measured, and the refined field of view is reported next to the predicted one (`REFINE_FIELDS`).
-With the option off nothing about this file runs and its output is unchanged, byte for byte, which
-matters because every number in the log of this project was produced by it.
+Its plumb lines come from the sharp source frames and are mapped into the test camera analytically
+(`source_lines`), because lines read off the 256 pixel views would measure the blur of the
+reconstruction rather than the camera. With the option off nothing about this stage runs and the
+output is unchanged, byte for byte, which matters because every number in the log of this project
+was produced by it.
 
 Example:
 
@@ -222,6 +225,51 @@ def refine_scene(result, camera_model: str, config, height: int, width: int, nam
     )
 
 
+class SourceLineCache:
+    """`TartanAirDataset._source_lines`, memoised per source frame for the whole run.
+
+    The detection on a sharp frame costs about a second and does not depend on the camera, which is
+    the seam `training/line_cache.py` is built on; the benchmark asks for the very same frames once
+    per test camera, so without this the fifteen cameras would pay fifteen times for one detection.
+    Installed over the bound method of the dataset instance and only when `--refine` is on.
+    """
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.store: Dict[Tuple[object, object, object], Tuple[np.ndarray, int]] = {}
+
+    def __call__(self, record, frame_idx, frame, cache):
+        if record is None or frame_idx is None:
+            return self.inner(record, frame_idx, frame, cache)
+        key = (record.archive_path, record.name, int(frame_idx))
+        if key not in self.store:
+            self.store[key] = self.inner(record, frame_idx, frame, cache)
+        return self.store[key]
+
+
+def source_lines(dataset, sample: Sample, frames, camera: AugCamera, images, valid, input_idx):
+    """The lines of the input views, found on the source frames and mapped into the test camera.
+
+    This is the loader's own default path, `TartanAirDataset._detect_lines_on_source`, called rather
+    than copied: the detector runs on the sharp `lcam_fish` frame the benchmark holds anyway and
+    `camera_augmentation.map_fisheye_pixels` places the pixels it found in the drawn camera
+    analytically, by unprojecting with the known equidistant source law and reprojecting with the
+    test camera's own.
+
+    Detecting on the images the model sees instead would not be a smaller version of this, it would
+    be a different measurement. `DEFAULT_LINE_NATIVE_SIZE` has the table: at 256 pixels the
+    detector's endpoint noise is larger in angle than the signal, the residual at the operating
+    point this model sits at is LOWER than at the true camera, and its gradient pushes the field of
+    view away from the truth. A refinement fed from there would measure the blur of a
+    reconstruction and not the camera, and would most likely report that refinement does not help.
+    """
+    record = dataset.trajectories[sample.trajectory]
+    views = int(images.shape[0])
+    data_mask = None if valid is None else valid.expand(views, -1, -1, -1).cpu()
+    found = dataset._detect_lines_on_source(images, data_mask, frames, camera, record, sample.frames)
+    return found["line_pixels"][input_idx.detach().cpu()]
+
+
 def refine_prediction(
     result,
     camera_model: str,
@@ -229,6 +277,7 @@ def refine_prediction(
     *,
     steps: int,
     image_weight: float,
+    line_pixels: Optional[torch.Tensor] = None,
     detect_size: int = DEFAULT_DETECT_SIZE,
     name: str = "",
 ) -> Tuple[float, RefineResult]:
@@ -244,19 +293,25 @@ def refine_prediction(
     * the refined and the unrefined field of view are read with one formula on one set of views, so
       the difference between the two columns is the refinement and nothing else.
 
-    The lines are the ones `scripts/refine_camera.py` uses: the loader's, gathered to the input views,
-    when the dataset detected any, and otherwise the ones detected on renders of the input views at
-    `detect_size`. The benchmark builds its own frames and leaves `dataset.detect_lines` off, so in
-    practice it is the second case.
+    `line_pixels` [v_input, n, K, 2] are the lines of the input views, and on the remap camera set
+    they come from `source_lines`, that is from the real source frames. Without them the fallbacks
+    are the loader's own lines when the dataset detected any and a detection on renders of the input
+    views otherwise, which is what the `front` camera set gets because it has no sharp source frame
+    to map from. The difference is not cosmetic, see `source_lines`.
     """
+    if result.fxfycxcy.device.type != "cuda":
+        raise RuntimeError(
+            "--refine renders the input views through 3DGEER, which runs on CUDA only, but this run "
+            f"is on {result.fxfycxcy.device.type}. Run the benchmark on a GPU or leave --refine off."
+        )
     scene = refine_scene(result, camera_model, config, int(result.image.shape[-2]),
                          int(result.image.shape[-1]), name)
-    lines = result.get("input_line_pixels", None)
-    line_pixels = (
-        lines[0].detach().float().to(scene.device)
-        if lines is not None
-        else detect_scene_lines(scene, detect_size=detect_size)
-    )
+    if line_pixels is None:
+        lines = result.get("input_line_pixels", None)
+        line_pixels = (
+            lines[0] if lines is not None else detect_scene_lines(scene, detect_size=detect_size)
+        )
+    line_pixels = line_pixels.detach().float().to(scene.device)
     outcome = refine_camera(
         scene,
         line_pixels=line_pixels,
@@ -473,6 +528,9 @@ def summarise_camera(camera: AugCamera, name: str, records: List[Dict[str, float
     if any(value is not None for value in fov_refined):
         row["fov_pred_refined"] = _mean(fov_refined)
         row["fov_err_refined"] = _mean([abs(value - fov_true) for value in _finite(fov_refined)])
+        # Not a CSV column, a number `summary_text` needs: how many samples the refinement had any
+        # line to work with. On the rest it could not move the camera and did not try.
+        row["n_refine_lined"] = sum(1 for r in records if int(r.get("refine_lines", 0)) > 0)
     return row
 
 
@@ -566,17 +624,29 @@ def summary_text(
         # Written only by a --refine run, so an ordinary summary.txt is exactly what it always was.
         lines.append("")
         lines.append("after the refinement, gain positive means the refinement helped")
-        lines.append(f"{'camera':<18}{'fov_err':>9}{'fov_err_refined':>17}{'gain':>9}")
+        lines.append(
+            f"{'camera':<18}{'fov_err':>9}{'fov_err_refined':>17}{'gain':>9}{'with lines':>12}"
+        )
         for row in refined:
+            counted = f"{int(row.get('n_refine_lined', row['n_samples']))} of {int(row['n_samples'])}"
             lines.append(
                 f"{row['camera']:<18}{float(row['fov_err']):>9.2f}"
                 f"{float(row['fov_err_refined']):>17.2f}"
                 f"{float(row['fov_err']) - float(row['fov_err_refined']):>9.2f}"
+                f"{counted:>12}"
             )
         mean_refined = _mean([float(row["fov_err_refined"]) for row in refined])
         lines.append(
             f"mean field of view error after the refinement over {len(refined)} cameras "
             f"{mean_refined:.2f} deg, before {_mean([float(row['fov_err']) for row in refined]):.2f} deg"
+        )
+        # The honest reading of the line above: a refinement with no lines did not run, and a row of
+        # unchanged numbers means "never started" and not "tried and failed".
+        lined = sum(int(row.get("n_refine_lined", row["n_samples"])) for row in refined)
+        total_samples = sum(int(row["n_samples"]) for row in refined)
+        lines.append(
+            f"samples the refinement had lines on {lined} of {total_samples}"
+            + ("" if lined == total_samples else ", the rest were left at the prediction")
         )
 
     unstable = unstable_rows(rows)
@@ -860,6 +930,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     records: Dict[str, List[Dict[str, float]]] = {name: [] for name in names}
     panels: Dict[str, List[Tuple[str, torch.Tensor, torch.Tensor]]] = {}
     refine_seconds: List[float] = []
+    if args.refine and remap:
+        # The sharpest detection there is, which is what DEFAULT_LINE_NATIVE_SIZE names as the right
+        # setting for a per scene refinement: it runs on a handful of frames and can afford it,
+        # unlike a training step. The memo below is what keeps that affordable across 15 cameras.
+        dataset.line_native_size = 0
+        dataset._source_lines = SourceLineCache(dataset._source_lines)
 
     for sample_number, sample in enumerate(samples):
         if remap:
@@ -901,9 +977,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     config,
                     steps=args.refine_steps,
                     image_weight=args.refine_image_weight,
+                    line_pixels=(
+                        source_lines(dataset, sample, frames, camera, images, valid,
+                                     result.input_idx[0])
+                        if remap else None
+                    ),
                     name=f"{name} #{sample_number}",
                 )
                 records[name][-1]["fov_refined"] = fov_refined
+                # Counted, not only printed: a sample with no lines was not refined at all, and a
+                # table of unchanged cameras would otherwise read as "refinement does not help".
+                records[name][-1]["refine_lines"] = outcome.num_lines
                 refine_seconds.append(time.perf_counter() - started)
                 extra = (
                     f" refined {fov_refined:7.2f} ({outcome.num_lines} lines, "
@@ -932,7 +1016,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     }
     if args.refine:
         header["refine"] = (
-            f"{args.refine_steps} steps, image weight {args.refine_image_weight}, "
+            f"{args.refine_steps} steps, image weight {args.refine_image_weight}, lines from "
+            f"{'the source frames' if remap else 'renders of the input views'}, "
             f"{float(np.mean(refine_seconds)) if refine_seconds else float('nan'):.1f} s per sample"
         )
     text = summary_text(
