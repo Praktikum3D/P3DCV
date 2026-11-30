@@ -206,24 +206,47 @@ def test_both_scale_bounds_move_with_u(u):
     assert upsampler.opacity_bias == cfg.model.get("opacity_bias", -2.0), "opacity is untouched"
 
 
-@needs_gpu
-def test_the_predicted_gaussians_really_are_smaller(monkeypatch):
-    """Through to_gs and the clamp, not just the two attributes."""
-    cfg = config(2)
+SCALING_CHANNELS = slice(3 + (3 + 1) ** 2 * 3, 3 + (3 + 1) ** 2 * 3 + 3)
+"""Where the three scaling channels sit in the head output, the split [3, 48, 3, 4, 1] of to_gs.
+
+Derived rather than written as 51:54 by hand: an index that silently lands on the rotation instead
+makes the test below pass while measuring nothing, which is exactly what happened once.
+"""
+
+
+def to_gs_scaling(u, raw, monkeypatch):
+    """The scaling `to_gs` predicts for this raw head output, with bias -3.0 and cap -2.0."""
+    cfg = config(u)
     cfg.model.scaling_bias = -3.0
     cfg.model.scaling_max = -2.0
-    fine = eucm_tests.build_model(cfg, monkeypatch)
+    model = eucm_tests.build_model(cfg, monkeypatch)
+    return model.upsampler.to_gs(raw)[2]
 
-    coarse_cfg = config(1)
-    coarse_cfg.model.scaling_bias = -3.0
-    coarse_cfg.model.scaling_max = -2.0
-    coarse = eucm_tests.build_model(coarse_cfg, monkeypatch)
 
+@needs_gpu
+@pytest.mark.parametrize(
+    "raw_scaling,decided_by",
+    [(5.0, "the cap"), (-4.0, "the bias")],
+)
+def test_the_predicted_gaussians_really_are_smaller(raw_scaling, decided_by, monkeypatch):
+    """Through to_gs, in both regimes: a prediction the cap decides and one the bias decides.
+
+    The cap case is the one that matters for a trained checkpoint and the one a test that only moves
+    the bias cannot see. With bias -3.0 and cap -2.0, a raw 5.0 lands at 2.0 before the clamp and is
+    cut to the cap, so only a cap that moved by log(u) can produce the factor of a half; a raw -4.0
+    lands at -7.0 and is never clamped, so there only the bias can.
+    """
     raw = torch.zeros(1, 4, CHANNELS, device="cuda")
-    raw[..., 55:58] = 5.0  # scaling well above the cap, so the clamp decides
-    _, _, scaling_fine, _, _ = fine.upsampler.to_gs(raw)
-    _, _, scaling_coarse, _, _ = coarse.upsampler.to_gs(raw)
-    ratio = torch.exp(scaling_fine - scaling_coarse)
+    raw[..., SCALING_CHANNELS] = raw_scaling
+
+    fine = to_gs_scaling(2, raw, monkeypatch)
+    coarse = to_gs_scaling(1, raw, monkeypatch)
+    if decided_by == "the cap":
+        assert torch.allclose(coarse, torch.full_like(coarse, -2.0)), "the cap has to be what decides"
+    else:
+        assert torch.allclose(coarse, torch.full_like(coarse, -7.0)), "the bias has to be what decides"
+
+    ratio = torch.exp(fine - coarse)
     assert torch.allclose(ratio, torch.full_like(ratio, 0.5), atol=1e-6)
 
 
@@ -489,6 +512,14 @@ def test_the_loss_refuses_a_target_it_would_have_to_interpolate():
     # the same mismatch is still interpolated for a one Gaussian per pixel run, unchanged
     metrics = train.compute_loss(result, {"image": small}, loss_config(1), edict())
     assert torch.isfinite(metrics.loss)
+
+
+def test_the_evaluation_refuses_the_same_interpolation():
+    """evaluate.py scores on its own copy of that branch, and it is the number the run is judged by."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "evaluate.py")).read()
+    guard = source.index('config.model.get("gs_per_pixel_sqrt", 1)) > 1')
+    assert guard < source.index("target = F.interpolate("), "the guard has to come first"
 
 
 @needs_gpu

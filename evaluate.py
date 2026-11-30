@@ -173,6 +173,16 @@ def main() -> None:
             pred = result.render.clamp(0, 1)
             target = result.get("target_image", batch["image"])
             if pred.shape[-2:] != target.shape[-2:]:
+                # Same rule as train.compute_loss: with more than one Gaussian per pixel the score
+                # is taken against the real high resolution frames the loader provides, never
+                # against a blown up low resolution one, which would report a sharpness that was
+                # never in the data.
+                if int(config.model.get("gs_per_pixel_sqrt", 1)) > 1:
+                    raise ValueError(
+                        f"the rendering is {tuple(pred.shape[-2:])} and the target "
+                        f"{tuple(target.shape[-2:])}; with model.gs_per_pixel_sqrt > 1 the target has "
+                        "to be the high resolution image the loader provides as 'image_hr'"
+                    )
                 b, v = target.shape[:2]
                 target = F.interpolate(
                     target.reshape(b * v, *target.shape[2:]),
