@@ -23,6 +23,12 @@ Output in `--out-dir`:
 * `summary.txt`, the same numbers as a table plus the pass or fail of the five degree criterion,
 * `panel_<family>.png`, ground truth next to the rendering for every camera of one model family.
 
+`--refine` adds an optional stage between the forward pass and the scoring: the camera of every
+single sample is handed to the per scene refinement of `training/camera_refine.py` before it is
+measured, and the refined field of view is reported next to the predicted one (`REFINE_FIELDS`).
+With the option off nothing about this file runs and its output is unchanged, byte for byte, which
+matters because every number in the log of this project was produced by it.
+
 Example:
 
     python scripts/camera_benchmark.py \
@@ -39,6 +45,7 @@ import csv
 import math
 import os
 import sys
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -59,6 +66,14 @@ from training.camera_augmentation import (  # noqa: E402
     remap_views,
     true_alpha,
     ucm_theta_max,
+)
+from training.camera_refine import (  # noqa: E402
+    DEFAULT_DETECT_SIZE,
+    DEFAULT_STEPS,
+    RefineResult,
+    RefineScene,
+    detect_scene_lines,
+    refine_camera,
 )
 from training.datasets import build_dataset as build_config_dataset  # noqa: E402
 
@@ -159,6 +174,110 @@ def predicted_camera(fxfycxcy: torch.Tensor, camera_model: str) -> Tuple[float, 
     fov = fov_from_fx(fx[None], camera_model, None if alpha is None else alpha[None],
                       None if beta is None else beta[None])
     return float(fov.item()), (None if alpha is None else float(alpha.item()))
+
+
+# --- the optional refinement of the predicted camera ----------------------------------------------
+
+REFINE_IMAGE_WEIGHT = 0.0
+"""Default weight of the photometric term in the benchmark's refinement, and it is zero on purpose.
+
+`scripts/refine_camera.py` states the trap in full: the Gaussians are pixel aligned to the input
+views under the PREDICTED camera, so re-rendering those views reproduces the input images however
+wrong that camera is. The photometric term is therefore not a measurement of the camera here but an
+anchor to wherever the network left it, and a refinement that is meant to MOVE the camera has to run
+without it. `--refine-image-weight` can switch it back on for a control run.
+"""
+
+
+def refine_scene(result, camera_model: str, config, height: int, width: int, name: str) -> RefineScene:
+    """The frozen scene of one forward pass, in the form `training/camera_refine.py` works on.
+
+    The same conversion `scripts/refine_camera.py` does for a checkpoint: the model predicts
+    intrinsics normalised by the image size, the refinement and its residual live in pixels. Only the
+    INPUT views are taken, because they are the ones the Gaussians were built from and the ones whose
+    images the refinement compares against.
+    """
+    fxfycxcy = result.fxfycxcy_input[0].detach().float().clone()
+    fxfycxcy[:, 0] *= width
+    fxfycxcy[:, 1] *= height
+    fxfycxcy[:, 2] *= width
+    fxfycxcy[:, 3] *= height
+    pc = result.gaussians[0]
+    batch_idx = torch.zeros(1, 1, dtype=torch.long, device=result.input_idx.device)
+    images = result.image[batch_idx, result.input_idx][0].detach().float()
+    return RefineScene(
+        xyz=pc._xyz.detach().float(),
+        features=pc.get_features.detach().float(),
+        scaling=pc._scaling.detach().float(),
+        rotation=pc._rotation.detach().float(),
+        opacity=pc._opacity.detach().float(),
+        sh_degree=int(config.model.gaussians.sh_degree),
+        c2w=result.c2w_input[0].detach().float(),
+        fxfycxcy=fxfycxcy,
+        images=images.clamp(0, 1),
+        camera_model=camera_model,
+        near_plane=float(config.model.get("near_plane", 0.2)),
+        tile_mode=str(config.model.get("geer_tile_mode", "pbf")),
+        name=name,
+    )
+
+
+def refine_prediction(
+    result,
+    camera_model: str,
+    config,
+    *,
+    steps: int,
+    image_weight: float,
+    detect_size: int = DEFAULT_DETECT_SIZE,
+    name: str = "",
+) -> Tuple[float, RefineResult]:
+    """The field of view of one sample after the camera of its scene has been refined.
+
+    The refinement moves one scalar, the focal length of the scene (alpha stays frozen, see
+    `refine_camera`), so what it returns is a FACTOR on the predicted focal length. That factor is
+    applied to the very intrinsics `predicted_camera` reads, and the field of view is then computed by
+    that same function. Two things follow, and both are deliberate:
+
+    * a refinement of zero steps reproduces the predicted number exactly, bit for bit, because the
+      factor is exactly one and multiplying by it changes no float,
+    * the refined and the unrefined field of view are read with one formula on one set of views, so
+      the difference between the two columns is the refinement and nothing else.
+
+    The lines are the ones `scripts/refine_camera.py` uses: the loader's, gathered to the input views,
+    when the dataset detected any, and otherwise the ones detected on renders of the input views at
+    `detect_size`. The benchmark builds its own frames and leaves `dataset.detect_lines` off, so in
+    practice it is the second case.
+    """
+    scene = refine_scene(result, camera_model, config, int(result.image.shape[-2]),
+                         int(result.image.shape[-1]), name)
+    lines = result.get("input_line_pixels", None)
+    line_pixels = (
+        lines[0].detach().float().to(scene.device)
+        if lines is not None
+        else detect_scene_lines(scene, detect_size=detect_size)
+    )
+    outcome = refine_camera(
+        scene,
+        line_pixels=line_pixels,
+        steps=int(steps),
+        image_weight=float(image_weight),
+        progress=None,
+    )
+
+    initial = outcome.initial_fxfycxcy[..., 0].float().mean()
+    factor = outcome.fxfycxcy[..., 0].float().mean() / initial.clamp_min(1e-12)
+    refined = result.fxfycxcy.detach().float().clone()
+    refined[..., 0] = refined[..., 0] * factor
+    refined[..., 1] = refined[..., 1] * factor
+    # alpha is frozen by default; writing it back only when it really moved keeps the zero step case
+    # exact, since a mean over the views is not guaranteed to return the value it averaged.
+    if refined.shape[-1] > 4 and outcome.fxfycxcy.shape[-1] > 4 and not torch.equal(
+        outcome.fxfycxcy[..., 4], outcome.initial_fxfycxcy[..., 4]
+    ):
+        refined[..., 4] = outcome.fxfycxcy[..., 4].float().mean()
+    fov, _ = predicted_camera(refined, camera_model)
+    return fov, outcome
 
 
 # --- the scoring mask ---------------------------------------------------------------------------
@@ -264,6 +383,14 @@ CSV_FIELDS = [
 ]
 """Columns of `cameras.csv`, in this order. Appending is allowed, reordering breaks every reader."""
 
+REFINE_FIELDS = ["fov_pred_refined", "fov_err_refined"]
+"""The two extra columns of a `--refine` run, appended after `CSV_FIELDS`.
+
+They are written ONLY when the refinement ran. An empty column written always would already be a
+change of the file, header included, and the whole point of the option being opt in is that a run
+without it produces the same bytes it produced before the option existed.
+"""
+
 FLOAT_FORMAT = {
     "fov_true": "{:.4f}",
     "fov_pred_mean": "{:.4f}",
@@ -280,6 +407,8 @@ FLOAT_FORMAT = {
     "RPA@5": "{:.6f}",
     "RPA@15": "{:.6f}",
     "RPA@30": "{:.6f}",
+    "fov_pred_refined": "{:.4f}",
+    "fov_err_refined": "{:.4f}",
 }
 
 
@@ -339,7 +468,19 @@ def summarise_camera(camera: AugCamera, name: str, records: List[Dict[str, float
         "n_finite_fov": len(_finite(fov_pred)),
         "n_finite_psnr": len(_finite(psnr)),
     }
+    # Only a refined run carries these, and only then do they reach the file, see REFINE_FIELDS.
+    fov_refined = [r.get("fov_refined") for r in records]
+    if any(value is not None for value in fov_refined):
+        row["fov_pred_refined"] = _mean(fov_refined)
+        row["fov_err_refined"] = _mean([abs(value - fov_true) for value in _finite(fov_refined)])
     return row
+
+
+def csv_fields(rows: List[Dict[str, object]]) -> List[str]:
+    """The columns these rows are written with: the fixed schema, plus the refined pair if present."""
+    if rows and all(field in rows[0] for field in REFINE_FIELDS):
+        return CSV_FIELDS + REFINE_FIELDS
+    return CSV_FIELDS
 
 
 def unstable_rows(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
@@ -352,13 +493,14 @@ def unstable_rows(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
     ]
 
 
-def write_csv(path: str, rows: List[Dict[str, object]]) -> None:
+def write_csv(path: str, rows: List[Dict[str, object]], fields: Optional[Sequence[str]] = None) -> None:
+    columns = list(CSV_FIELDS if fields is None else fields)
     with open(path, "w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+        writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         for row in rows:
             writer.writerow(
-                {key: FLOAT_FORMAT.get(key, "{}").format(row[key]) for key in CSV_FIELDS}
+                {key: FLOAT_FORMAT.get(key, "{}").format(row[key]) for key in columns}
             )
 
 
@@ -418,6 +560,24 @@ def summary_text(
     )
     lines.append(f"mean psnr {_mean([float(row['psnr']) for row in rows]):.3f}")
     lines.append(f"mean ssim {_mean([float(row['ssim']) for row in rows]):.4f}")
+
+    refined = [row for row in rows if "fov_err_refined" in row]
+    if refined:
+        # Written only by a --refine run, so an ordinary summary.txt is exactly what it always was.
+        lines.append("")
+        lines.append("after the refinement, gain positive means the refinement helped")
+        lines.append(f"{'camera':<18}{'fov_err':>9}{'fov_err_refined':>17}{'gain':>9}")
+        for row in refined:
+            lines.append(
+                f"{row['camera']:<18}{float(row['fov_err']):>9.2f}"
+                f"{float(row['fov_err_refined']):>17.2f}"
+                f"{float(row['fov_err']) - float(row['fov_err_refined']):>9.2f}"
+            )
+        mean_refined = _mean([float(row["fov_err_refined"]) for row in refined])
+        lines.append(
+            f"mean field of view error after the refinement over {len(refined)} cameras "
+            f"{mean_refined:.2f} deg, before {_mean([float(row['fov_err']) for row in refined]):.2f} deg"
+        )
 
     unstable = unstable_rows(rows)
     if unstable:
@@ -641,6 +801,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--cameras", default="", help="comma separated row names, empty means all")
     parser.add_argument("--no-data-mask", action="store_true", help="hide the test camera validity from the model")
     parser.add_argument("--baseline-csv", default="", help="a cameras.csv to report the difference against")
+    parser.add_argument("--refine", action="store_true",
+                        help="refine the camera of every sample before scoring it and report the "
+                             "field of view before and after; off by default, and with it off this "
+                             "script writes exactly the bytes it wrote without the option")
+    parser.add_argument("--refine-steps", type=int, default=DEFAULT_STEPS,
+                        help="Adam steps of the refinement, 0 for the null operation")
+    parser.add_argument("--refine-image-weight", type=float, default=REFINE_IMAGE_WEIGHT,
+                        help="weight of the photometric term, see REFINE_IMAGE_WEIGHT")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--set", "-s", action="append", nargs=2, default=[], metavar=("KEY", "VALUE"))
     return parser.parse_args(argv)
@@ -691,6 +859,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     records: Dict[str, List[Dict[str, float]]] = {name: [] for name in names}
     panels: Dict[str, List[Tuple[str, torch.Tensor, torch.Tensor]]] = {}
+    refine_seconds: List[float] = []
 
     for sample_number, sample in enumerate(samples):
         if remap:
@@ -723,15 +892,32 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 panels.setdefault(camera.model, []).append(
                     (name, result.target_image[0, 0].float(), result.render[0, 0].float())
                 )
+            extra = ""
+            if args.refine:
+                started = time.perf_counter()
+                fov_refined, outcome = refine_prediction(
+                    result,
+                    camera_model,
+                    config,
+                    steps=args.refine_steps,
+                    image_weight=args.refine_image_weight,
+                    name=f"{name} #{sample_number}",
+                )
+                records[name][-1]["fov_refined"] = fov_refined
+                refine_seconds.append(time.perf_counter() - started)
+                extra = (
+                    f" refined {fov_refined:7.2f} ({outcome.num_lines} lines, "
+                    f"{refine_seconds[-1]:.1f} s)"
+                )
             print(
                 f"[{sample_number + 1}/{len(samples)}] {name:<18} "
                 f"fov {records[name][-1]['fov_pred']:7.2f} true {camera.fov_deg:7.2f} "
-                f"psnr {records[name][-1]['psnr']:6.2f}",
+                f"psnr {records[name][-1]['psnr']:6.2f}{extra}",
                 flush=True,
             )
 
     rows = [summarise_camera(camera, name, records[name]) for camera, name in zip(cameras, names)]
-    write_csv(os.path.join(out_dir, "cameras.csv"), rows)
+    write_csv(os.path.join(out_dir, "cameras.csv"), rows, csv_fields(rows))
     header = {
         "checkpoint": args.checkpoint,
         "config": args.config,
@@ -744,6 +930,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "image_size": size,
         "source": f"{source_camera} at {FISH_FOV_DEG} deg" if remap else source_camera,
     }
+    if args.refine:
+        header["refine"] = (
+            f"{args.refine_steps} steps, image weight {args.refine_image_weight}, "
+            f"{float(np.mean(refine_seconds)) if refine_seconds else float('nan'):.1f} s per sample"
+        )
     text = summary_text(
         rows,
         header,

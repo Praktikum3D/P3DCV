@@ -14,6 +14,10 @@ harness that produced it is trustworthy:
 Plus the thing that makes a comparison a comparison at all: two runs of the harness have to feed the
 model the same frames, which is why the frame selection hangs off a seed and nothing else.
 
+The optional `--refine` stage is measured by the same standard, from the other side: it may add
+columns and it may not touch anything that was there before, because the numbers already in the log
+were produced without it.
+
 The model forward cannot run on a GTX 1660 (xformers wants compute capability 8.0), so these tests
 replace the model with a stub that predicts a fixed camera. That is enough to pin everything the
 harness itself computes; what the real network predicts is the subject of the cluster run.
@@ -26,6 +30,7 @@ import csv
 import math
 import os
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -33,6 +38,7 @@ import torch
 from easydict import EasyDict as edict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 cv2 = pytest.importorskip("cv2")
 
@@ -539,6 +545,164 @@ def test_the_front_fov_can_be_overridden(tmp_path, monkeypatch):
 def test_a_subset_of_cameras_can_be_selected(tmp_path, monkeypatch):
     out_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--cameras", "pinhole_090,ucm_190_a062"))
     assert [row["camera"] for row in read_rows(out_dir)] == ["pinhole_090", "ucm_190_a062"]
+
+
+# --- the optional refinement --------------------------------------------------------------------
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA renderer")
+
+
+def test_the_refined_columns_exist_only_when_the_refinement_ran(tmp_path):
+    """The schema of an ordinary run must not gain a column, not even an empty one.
+
+    An always present pair of columns would already change the header line of every `cameras.csv`
+    this project has, and with it every reader that was written against the old schema.
+    """
+    camera = AugCamera("fisheye", 195.0)
+    plain = bench.summarise_camera(camera, "fisheye_195", [sample_record(180.0)])
+    assert list(plain) == bench.CSV_FIELDS, "an unrefined row carries exactly the old fields"
+    assert bench.csv_fields([plain]) == bench.CSV_FIELDS
+
+    refined_record = dict(sample_record(180.0), fov_refined=193.0)
+    refined = bench.summarise_camera(camera, "fisheye_195", [refined_record])
+    assert bench.csv_fields([refined]) == bench.CSV_FIELDS + bench.REFINE_FIELDS
+    assert refined["fov_pred_refined"] == pytest.approx(193.0)
+    assert refined["fov_err_refined"] == pytest.approx(2.0)
+    assert refined["fov_err"] == pytest.approx(15.0), "the unrefined error stays what it was"
+
+    path = str(tmp_path / "cameras.csv")
+    bench.write_csv(path, [refined], bench.csv_fields([refined]))
+    with open(path, encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        assert reader.fieldnames == bench.CSV_FIELDS + bench.REFINE_FIELDS
+        assert float(list(reader)[0]["fov_err_refined"]) == pytest.approx(2.0)
+
+    # And the summary only grows the refinement block when there is one to report.
+    assert "after the refinement" not in bench.summary_text([plain], {"checkpoint": "none"}, None)
+    text = bench.summary_text([refined], {"checkpoint": "none"}, None)
+    assert "after the refinement" in text and "fov_err_refined" in text
+
+
+def test_a_refined_run_adds_the_two_columns_and_touches_nothing_else(tmp_path, monkeypatch):
+    """The headline property, measured through the whole harness: everything else is identical.
+
+    The refinement itself is replaced by a fixed answer here, because the real one needs a CUDA
+    renderer and because what is under test is the harness around it: that switching it on adds two
+    columns and leaves every other character of the table exactly as it was.
+    """
+    plain_dir, _ = run_benchmark(tmp_path, monkeypatch)
+
+    def fake_refine(result, camera_model, config, *, steps, image_weight, name="", **kwargs):
+        fov, _ = bench.predicted_camera(result.fxfycxcy, camera_model)
+        return fov + 3.0, bench.RefineResult(
+            fxfycxcy=torch.zeros(1, 4), initial_fxfycxcy=torch.zeros(1, 4),
+            camera_model=camera_model, history=[], num_lines=7,
+        )
+
+    monkeypatch.setattr(bench, "refine_prediction", fake_refine)
+    refined_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--refine",))
+
+    plain_rows = read_rows(plain_dir)
+    refined_rows = read_rows(refined_dir)
+    assert len(plain_rows) == len(refined_rows) == 15
+    for before, after in zip(plain_rows, refined_rows):
+        assert set(after) - set(before) == set(bench.REFINE_FIELDS)
+        for field in bench.CSV_FIELDS:
+            assert after[field] == before[field], field  # the strings, not the rounded values
+        expected = float(before["fov_pred_mean"]) + 3.0
+        assert float(after["fov_pred_refined"]) == pytest.approx(expected, abs=1e-3)
+        assert float(after["fov_err_refined"]) == pytest.approx(
+            abs(expected - float(after["fov_true"])), abs=1e-3
+        )
+
+    header = open(os.path.join(str(refined_dir), "cameras.csv"), encoding="utf-8").readline()
+    assert header.strip().split(",") == bench.CSV_FIELDS + bench.REFINE_FIELDS
+    # The negative control of the byte identity: with the refinement on, the file is NOT the same.
+    assert (
+        open(os.path.join(str(refined_dir), "cameras.csv"), encoding="utf-8").read()
+        != open(os.path.join(str(plain_dir), "cameras.csv"), encoding="utf-8").read()
+    )
+    summary = open(os.path.join(str(refined_dir), "summary.txt"), encoding="utf-8").read()
+    assert "after the refinement" in summary and "refine 200 steps" in summary
+
+
+def refine_config(scene):
+    """The handful of config keys `refine_scene` reads, as the run that produced a scene had them."""
+    return edict(
+        model=edict(
+            gaussians=edict(sh_degree=int(scene.sh_degree)),
+            near_plane=float(scene.near_plane),
+            geer_tile_mode=str(scene.tile_mode),
+        )
+    )
+
+
+def fake_result(scene, factor=1.0):
+    """One forward pass, as the benchmark receives it, predicting `scene`'s camera times `factor`.
+
+    The intrinsics are normalised by the image size, which is the form the model predicts them in and
+    which `refine_scene` has to scale back to pixels.
+    """
+    height, width = scene.image_hw
+    views = scene.c2w.shape[0]
+    normalised = scene.fxfycxcy.clone()
+    normalised[:, 0] = normalised[:, 0] * factor / width
+    normalised[:, 1] = normalised[:, 1] * factor / height
+    normalised[:, 2] = normalised[:, 2] / width
+    normalised[:, 3] = normalised[:, 3] / height
+    cloud = SimpleNamespace(
+        _xyz=scene.xyz, get_features=scene.features, _scaling=scene.scaling,
+        _rotation=scene.rotation, _opacity=scene.opacity,
+    )
+    return edict(
+        gaussians=[cloud],
+        image=scene.images[None],
+        c2w_input=scene.c2w[None],
+        fxfycxcy_input=normalised[None],
+        fxfycxcy=normalised.clone(),
+        input_idx=torch.arange(views, device=scene.device)[None],
+    )
+
+
+@needs_cuda
+def test_a_refinement_of_zero_steps_reports_the_prediction_unchanged():
+    """The null operation, and it has to be exact rather than close.
+
+    `--refine-steps 0` is the control a measurement of the refinement is read against, so the refined
+    column has to carry the very float the unrefined one carries, not a number that agrees to four
+    decimals. It does because the refinement is applied as a factor on the predicted focal length,
+    and that factor is exactly one when nothing moved.
+    """
+    from test_line_opt import tiny_scene
+
+    scene = tiny_scene(views=2, size=32, camera_model="fisheye")
+    result = fake_result(scene, factor=1.3)
+    before, _ = bench.predicted_camera(result.fxfycxcy, "fisheye")
+    after, outcome = bench.refine_prediction(
+        result, "fisheye", refine_config(scene), steps=0, image_weight=0.0, detect_size=0
+    )
+    assert after == before, "a refinement of zero steps may not move the reported camera at all"
+    assert len(outcome.history) == 1
+
+
+@needs_cuda
+def test_the_refinement_pulls_a_deliberately_wrong_camera_back():
+    """A constructed scene whose predicted camera is far off gets measurably closer to the truth.
+
+    The images are rendered at the true camera and the prediction is a focal length twenty percent
+    too long, so nothing here is pixel aligned and the photometric term really does pin the camera
+    down. That is the regime `scripts/refine_camera.py` reports as the one refinement is good at.
+    """
+    from test_line_opt import tiny_scene
+
+    scene = tiny_scene(views=3, size=64, fov_deg=150.0, camera_model="fisheye")
+    result = fake_result(scene, factor=1.2)
+    before, _ = bench.predicted_camera(result.fxfycxcy, "fisheye")
+    after, _ = bench.refine_prediction(
+        result, "fisheye", refine_config(scene), steps=150, image_weight=1.0, detect_size=0
+    )
+    assert abs(before - 150.0) > 10.0, "the starting point has to be wrong for this to measure anything"
+    assert abs(after - 150.0) < abs(before - 150.0) / 2.0, f"{before} -> {after}, true 150"
 
 
 # --- the command line refuses to do something meaningless --------------------------------------------
