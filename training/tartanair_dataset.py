@@ -3,7 +3,9 @@ from __future__ import annotations
 import io
 import os
 import random
+import sys
 import zipfile
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +25,33 @@ from training.camera_augmentation import (
     remap_views,
     sample_camera,
 )
+
+READ_ERRORS = (OSError, zipfile.BadZipFile, zlib.error, ValueError)
+"""What a damaged read of one frame looks like from here.
+
+`OSError` is the one actually seen, "broken data stream when reading image file" out of PIL when a
+zip member arrives short. The others are the neighbouring ways the same torn read can surface: the
+zip layer noticing the damage first (`BadZipFile`), the decompressor noticing it (`zlib.error`), or
+PIL rejecting the header of a stream that lost its beginning (`ValueError`). Deliberately a closed
+list and not `Exception`: a bug in this file has to keep crashing the run instead of quietly
+turning into a substituted frame.
+"""
+
+READ_ATTEMPTS = 3
+"""Reads of ONE frame before its neighbours are tried. Each one reopens the archive, see _drop_zip."""
+
+NEIGHBOUR_FRAMES = 2
+"""How far to look on each side for a stand in. Two frames of TartanAir are a fraction of a second."""
+
+
+class _FrameReadError(RuntimeError):
+    """One frame and its neighbours stayed unreadable. Raised so __getitem__ can draw another sample."""
+
+    def __init__(self, trajectory: str, frame_idx: int) -> None:
+        super().__init__(f"could not read frame {frame_idx} of {trajectory}")
+        self.trajectory = trajectory
+        self.frame_idx = frame_idx
+
 
 # TartanAir NED body axes (x forward, y right, z down) -> OpenCV camera axes (x right, y down, z forward).
 _R_CV_FROM_NED = np.array(
@@ -247,6 +276,10 @@ class TartanAirDataset(Dataset):
         # Open ZipFile handles lazily per worker process (ZipFile is not fork/pickle safe).
         self._zip_cache: Dict[Tuple[int, str], zipfile.ZipFile] = {}
         self._pose_cache: Dict[int, np.ndarray] = {}
+        # Damaged frame reads seen in THIS process, see _report_read_problem. Per worker, because a
+        # data loader worker has no way back to the main process; the count goes into every message
+        # so the job log carries the total.
+        self._read_problems = 0
 
     def __len__(self) -> int:
         return len(self.trajectories) * self.data_repeat
@@ -261,6 +294,38 @@ class TartanAirDataset(Dataset):
             zf = zipfile.ZipFile(archive_path, "r")
             self._zip_cache[key] = zf
         return zf
+
+    def _drop_zip(self, archive_path: Optional[str]) -> None:
+        """Forget the cached archive handle, so the next read reopens the file.
+
+        This is the half of the retry that can actually help. A frame read over a network file
+        system can come back short, and then the bytes in hand are damaged while the file is fine;
+        decoding the same bytes again would fail the same way for ever. Reopening the archive makes
+        the retry a fresh read all the way down to the file system.
+        """
+        if archive_path is None:
+            return
+        zf = self._zip_cache.pop((os.getpid(), archive_path), None)
+        if zf is not None:
+            try:
+                zf.close()
+            except OSError:
+                pass  # the handle is being thrown away either way
+
+    def _report_read_problem(self, message: str) -> None:
+        """Count a damaged read and say so on stderr, once per occurrence.
+
+        Loud and countable on purpose. A worker that silently swapped frames would turn a genuinely
+        broken archive into a slow drip of wrong data that no metric would ever point at, so every
+        occurrence is printed with its path and its frame, and the running count per worker process
+        goes with it: `grep -c` on the job log is then the number of events.
+        """
+        self._read_problems += 1
+        print(
+            f"[tartanair] damaged read #{self._read_problems} in worker {os.getpid()}: {message}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def _load_poses(self, traj_idx: int) -> np.ndarray:
         cached = self._pose_cache.get(traj_idx)
@@ -283,26 +348,93 @@ class TartanAirDataset(Dataset):
         self._pose_cache[traj_idx] = c2w
         return c2w
 
-    def _open_image(self, record: _TrajectoryRecord, frame_idx: int) -> Image.Image:
+    def _decode_image(self, record: _TrajectoryRecord, frame_idx: int) -> Image.Image:
+        """One frame, read and decoded once, with no safety net. Raises on a damaged read."""
         entry = record.frame_entries[frame_idx]
         if record.archive_path is not None:
             raw = self._get_zip(record.archive_path).read(entry)
             return Image.open(io.BytesIO(raw)).convert("RGB")
         return Image.open(entry).convert("RGB")
 
-    def _load_native_image(self, record: _TrajectoryRecord, frame_idx: int) -> np.ndarray:
-        """One frame at its stored resolution, H x W x 3 uint8.
+    def _candidate_frames(
+        self, record: _TrajectoryRecord, frame_idx: int, avoid: Sequence[int]
+    ) -> List[int]:
+        """The frame itself first, then its nearest neighbours in the same trajectory.
+
+        Neighbours are the substitution of last resort, and they are the right one: consecutive
+        TartanAir frames are a fraction of a second apart, so a neighbour sees nearly the same
+        scene, and its pose and intrinsics are its own and correct. Frames already chosen for this
+        sample are skipped so a substitution does not turn two views into one.
+        """
+        last = len(record.frame_entries) - 1
+        taken = {index for index in avoid if index != frame_idx}
+        candidates = [frame_idx]
+        for step in range(1, NEIGHBOUR_FRAMES + 1):
+            for neighbour in (frame_idx + step, frame_idx - step):
+                if 0 <= neighbour <= last and neighbour not in taken:
+                    candidates.append(neighbour)
+        return candidates
+
+    def _open_image(
+        self, record: _TrajectoryRecord, frame_idx: int, avoid: Sequence[int] = ()
+    ) -> Tuple[Image.Image, int]:
+        """One frame and the index it really came from, surviving a damaged read.
+
+        TartanAir lives on a network file system here, and a single frame read can come back torn:
+        a run of 9600 steps died on one `OSError: broken data stream` after roughly 190 000 frames
+        had been read from archives that are fine before and after. A training run must not end that
+        way, so a torn read is retried from a freshly opened archive, and only if the frame stays
+        unreadable does a neighbour stand in for it.
+
+        The caller gets the index that was actually loaded, and it is the caller's job to take the
+        pose and the intrinsics from THAT frame. Nothing here guesses: a substituted frame is a
+        different moment in the trajectory, and pairing it with the pose of the frame that failed
+        would be a silent geometry error, which is worse than the crash this is replacing.
+        """
+        problems: List[str] = []
+        for candidate in self._candidate_frames(record, frame_idx, avoid):
+            for attempt in range(1, READ_ATTEMPTS + 1):
+                try:
+                    image = self._decode_image(record, candidate)
+                except READ_ERRORS as error:
+                    problems.append(
+                        f"{record.name} frame {candidate} "
+                        f"({record.frame_entries[candidate]}), attempt {attempt}: {error!r}"
+                    )
+                    # Fresh handle, so the next attempt reads the bytes again instead of decoding
+                    # the same damaged ones.
+                    self._drop_zip(record.archive_path)
+                    continue
+                if problems:
+                    what = (
+                        "a retry of the same frame worked"
+                        if candidate == frame_idx
+                        else f"frame {candidate} STANDS IN for frame {frame_idx}"
+                    )
+                    self._report_read_problem(f"{what}; " + " | ".join(problems))
+                return image, candidate
+        self._report_read_problem(
+            f"frame {frame_idx} of {record.name} and {NEIGHBOUR_FRAMES} neighbours stayed "
+            f"unreadable after {READ_ATTEMPTS} attempts each; " + " | ".join(problems)
+        )
+        raise _FrameReadError(record.name, frame_idx)
+
+    def _load_native_image(
+        self, record: _TrajectoryRecord, frame_idx: int, avoid: Sequence[int] = ()
+    ) -> Tuple[np.ndarray, int]:
+        """One frame at its stored resolution, H x W x 3 uint8, and the index it came from.
 
         The camera augmentation resamples from the full 1000 x 1000 fisheye, so it must not go
         through the resize and crop of `_load_image_and_intrinsics`.
         """
-        array = np.asarray(self._open_image(record, frame_idx), dtype=np.uint8)
+        image, used = self._open_image(record, frame_idx, avoid)
+        array = np.asarray(image, dtype=np.uint8)
         if array.shape[:2] != (FISH_SIZE, FISH_SIZE):
             raise ValueError(
                 f"camera augmentation expects {FISH_SIZE} x {FISH_SIZE} lcam_fish frames, "
                 f"got {array.shape[:2]} from {record.name}"
             )
-        return array
+        return array, used
 
     def _resize_crop_geometry(self, width: int, height: int) -> Tuple[int, int, int, int, int]:
         """Resize size and crop box of one source frame, in pixels of the `image_size` output.
@@ -373,8 +505,8 @@ class TartanAirDataset(Dataset):
         return tensor, intr
 
     def _load_image_and_intrinsics(
-        self, record: _TrajectoryRecord, frame_idx: int
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        self, record: _TrajectoryRecord, frame_idx: int, avoid: Sequence[int] = ()
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], int]:
         """One frame at the configured size, and at u times it when the head asks for it.
 
         The high resolution frame is a genuine resample of the stored one, not an upsample of the
@@ -382,11 +514,11 @@ class TartanAirDataset(Dataset):
         fine resolution too. That matters because every holdout number of this project comes from
         this path, and measuring the finer head there means changing one thing and not two.
         """
-        image = self._open_image(record, frame_idx)
+        image, used = self._open_image(record, frame_idx, avoid)
         geometry = self._resize_crop_geometry(*image.size)
         tensor, intr = self._render_frame(image, geometry, 1)
         if self.gs_per_pixel_sqrt == 1:
-            return tensor, intr, None
+            return tensor, intr, None, used
 
         fine = self.image_size * self.gs_per_pixel_sqrt
         if fine > min(image.size):
@@ -400,7 +532,7 @@ class TartanAirDataset(Dataset):
             # Only reachable if the two resamplings stopped describing the same camera, which would
             # put the rendering and its target on different fields of view.
             raise RuntimeError(f"the two resolutions disagree about the camera: {intr} vs {intr_hr}")
-        return tensor, intr, tensor_hr
+        return tensor, intr, tensor_hr, used
 
     def _aug_truth(self, values: Sequence[Any], dtype: torch.dtype) -> torch.Tensor:
         """The true camera of a sample, as one value for the sample or one per view.
@@ -419,7 +551,7 @@ class TartanAirDataset(Dataset):
 
     def _augmented_views(
         self, record: _TrajectoryRecord, indices: Sequence[int]
-    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor], List[int]]:
         """Draw cameras and resample the views of this sample to them.
 
         With probability `camera_aug_per_view_fraction` every view of the sample gets its own camera,
@@ -449,7 +581,19 @@ class TartanAirDataset(Dataset):
             self.camera_aug_per_view_fraction > 0.0
             and float(rng.random()) < self.camera_aug_per_view_fraction
         )
-        frames = [self._load_native_image(record, frame_idx) for frame_idx in indices]
+        # The frames, and the indices they really came from: a damaged read can put a neighbour in
+        # the place of a frame, and the pose of the sample has to follow the picture, see _open_image.
+        # `used` grows as it goes, so a second substitution in one sample cannot land on a frame the
+        # first one already took.
+        frames: List[np.ndarray] = []
+        used: List[int] = []
+        for position, frame_idx in enumerate(indices):
+            array, actual = self._load_native_image(
+                record, frame_idx, avoid=list(indices[position + 1 :]) + used
+            )
+            frames.append(array)
+            used.append(actual)
+        indices = used
 
         # The size the remap is run at. fx and cx of `remap_views` both scale with it, so dividing by
         # it gives the SAME normalized intrinsics for every size: one camera, two resolutions.
@@ -498,7 +642,7 @@ class TartanAirDataset(Dataset):
             images = F.avg_pool2d(images, u)
             data_mask = (F.avg_pool2d(data_mask, u) > 0.999).to(data_mask.dtype)
             extra["data_mask"] = data_mask
-        return images, intrinsics, extra
+        return images, intrinsics, extra, list(indices)
 
     def _select_views(self, num_frames: int) -> List[int]:
         if num_frames < self.num_views:
@@ -568,30 +712,49 @@ class TartanAirDataset(Dataset):
             if len(indices) < self.num_views:
                 continue
 
+            # The images come FIRST, and the poses are read for the frames the images really came
+            # from. A damaged read can put a neighbouring frame in the place of one that will not
+            # load (see _open_image), and a pose taken from the frame that was asked for rather than
+            # the one that arrived would be a silent geometry error: the picture would be a moment
+            # the camera matrix does not describe, and nothing downstream could notice.
+            extra: Dict[str, torch.Tensor] = {}
+            try:
+                if self.camera_augmentation:
+                    stacked_images, stacked_intr, extra, indices = self._augmented_views(
+                        record, indices
+                    )
+                else:
+                    images: List[torch.Tensor] = []
+                    intrinsics: List[torch.Tensor] = []
+                    images_hr: List[torch.Tensor] = []
+                    used: List[int] = []
+                    for position, frame_idx in enumerate(indices):
+                        img, intr, img_hr, actual = self._load_image_and_intrinsics(
+                            record, frame_idx, avoid=list(indices[position + 1 :]) + used
+                        )
+                        images.append(img)
+                        intrinsics.append(intr)
+                        used.append(actual)
+                        if img_hr is not None:
+                            images_hr.append(img_hr)
+                    indices = used
+                    stacked_images = torch.stack(images, dim=0)
+                    stacked_intr = torch.stack(intrinsics, dim=0)
+                    if images_hr:
+                        # No data_mask on this path, so no data_mask_hr either: every pixel of a
+                        # stored frame is real image data and the corner masking has nothing to hide.
+                        extra["image_hr"] = torch.stack(images_hr, dim=0)
+            except _FrameReadError as error:
+                # A frame and its neighbours all unreadable. _open_image has already said so on
+                # stderr; drawing another sample beats killing a training run, and if the archive is
+                # really broken then max_resample_tries of these end in the RuntimeError below.
+                self._report_read_problem(f"giving up on this sample and drawing another: {error}")
+                continue
+
             poses = self._load_poses(traj_idx)
             c2ws = [torch.from_numpy(poses[frame_idx]).float() for frame_idx in indices]
             image_indices = torch.tensor(indices, dtype=torch.long).unsqueeze(-1)
             scene_indices = torch.full_like(image_indices, traj_idx)
-
-            extra: Dict[str, torch.Tensor] = {}
-            if self.camera_augmentation:
-                stacked_images, stacked_intr, extra = self._augmented_views(record, indices)
-            else:
-                images: List[torch.Tensor] = []
-                intrinsics: List[torch.Tensor] = []
-                images_hr: List[torch.Tensor] = []
-                for frame_idx in indices:
-                    img, intr, img_hr = self._load_image_and_intrinsics(record, frame_idx)
-                    images.append(img)
-                    intrinsics.append(intr)
-                    if img_hr is not None:
-                        images_hr.append(img_hr)
-                stacked_images = torch.stack(images, dim=0)
-                stacked_intr = torch.stack(intrinsics, dim=0)
-                if images_hr:
-                    # No data_mask on this path, so no data_mask_hr either: every pixel of a stored
-                    # frame is real image data and the model's corner masking has nothing to hide.
-                    extra["image_hr"] = torch.stack(images_hr, dim=0)
 
             return {
                 "image": stacked_images,

@@ -26,6 +26,7 @@ Run from the repository root:
     pytest tests/test_hires_head.py
 """
 
+import io
 import math
 import os
 import random as pyrandom
@@ -854,6 +855,186 @@ def test_the_gaussian_objects_are_there_for_everybody_who_reads_them(mode, monke
     assert result.gaussians[0].get_xyz.shape[0] == result.pixelalign_xyz[0, 0, 0].numel() * (
         result.pixelalign_xyz.shape[1]
     )
+
+
+# ---------------------------------------------------------------------------------------------------
+# 7c. a torn frame read must not kill a training run
+#
+# A run of 9600 steps died after roughly 190 000 frames on one `OSError: broken data stream when
+# reading image file` out of an archive that reads fine before and after. The data sits on a network
+# file system, so a single read coming back short is a thing that happens; a twenty hour training
+# run ending that way must not be.
+
+
+def truncated_archive(tmp_path, broken=(1,), frames=6):
+    """A zip of lcam_fish frames where the members in `broken` are cut off halfway.
+
+    A truncated PNG is the closest reproduction of the failure available without a network file
+    system: the zip member decompresses to a prefix of a real image, and PIL raises while decoding
+    it, which is exactly where the run died. Unlike the real fault it is permanent, so it exercises
+    the substitution rather than the retry; the retry is pinned separately below.
+    """
+    import zipfile
+
+    from PIL import Image as PILImage
+
+    archive = tmp_path / "Scene" / "Data_hard" / "image_lcam_fish.zip"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive, "w") as zf:
+        for index in range(frames):
+            buffer = io.BytesIO()
+            PILImage.fromarray(aug_tests.synthetic_fisheye(seed=index)).save(buffer, format="PNG")
+            data = buffer.getvalue()
+            if index in broken:
+                data = data[: len(data) // 2]
+            zf.writestr(f"Scene/Data_hard/P000/image_lcam_fish/{index:06d}_lcam_fish_image.png", data)
+        poses = np.zeros((frames, 7), dtype=np.float64)
+        poses[:, 0] = np.arange(frames)  # a different translation per frame, so a swap is visible
+        poses[:, 6] = 1.0
+        text = "\n".join(" ".join(f"{value!r}" for value in row) for row in poses)
+        zf.writestr("Scene/Data_hard/P000/pose_lcam_fish.txt", text)
+    return archive
+
+
+def archive_dataset(archive, **kwargs):
+    from training.tartanair_dataset import TartanAirDataset
+
+    options = dict(
+        image_size=32,
+        patch_size=16,
+        num_views=2,
+        num_input_views=1,
+        view_selector={"type": "uniform"},
+        camera_name="lcam_fish",
+        normalize_intrinsics=True,
+    )
+    options.update(kwargs)
+    return TartanAirDataset(str(archive), **options)
+
+
+def test_a_healthy_archive_still_reads_every_frame_it_was_asked_for(tmp_path):
+    """The control: with nothing broken, no frame is substituted and nothing is reported."""
+    data = archive_dataset(truncated_archive(tmp_path / "ok", broken=()))
+    pyrandom.seed(3)
+    sample = data[0]
+
+    assert sample["index"][:, 0].tolist() == [0, 5], "uniform over six frames"
+    assert data._read_problems == 0
+
+
+@pytest.mark.parametrize("augmentation", [False, True])
+def test_a_torn_frame_is_replaced_by_a_neighbour_with_its_own_pose(tmp_path, capsys, augmentation):
+    """The frame that cannot be read is swapped for a neighbour, and the pose follows the picture.
+
+    This is the property the whole guard stands on. A substituted frame is a different moment in
+    the trajectory; pairing it with the pose of the frame that failed would be a silent geometry
+    error, which is worse than the crash it replaces. The poses here carry the frame number in
+    their translation, so the test can say which frame the pose belongs to.
+    """
+    archive = truncated_archive(tmp_path / f"aug{augmentation}", broken=(5,))
+    data = archive_dataset(
+        archive,
+        camera_augmentation=augmentation,
+        camera_aug_per_view_fraction=0.0,
+    )
+    pyrandom.seed(3)
+    sample = data[0]
+
+    frames = sample["index"][:, 0].tolist()
+    assert frames[0] == 0, "the readable frame is untouched"
+    assert frames[1] == 4, "frame 5 is unreadable, its nearest readable neighbour stands in"
+    assert data._read_problems >= 1
+
+    # the pose really is the substitute's, not the one that was asked for
+    translations = sample["c2w"][:, :3, 3]
+    assert translations[1].abs().sum().item() == pytest.approx(4.0)
+    assert sample["image"].shape[0] == 2
+
+    reported = capsys.readouterr().err
+    assert "damaged read" in reported and "STANDS IN" in reported
+    assert "frame 5" in reported and "P000" in reported
+
+
+def test_a_transient_read_is_retried_with_a_fresh_archive_handle(tmp_path, capsys, monkeypatch):
+    """The real fault is transient, so the retry has to read the bytes again, not decode them again.
+
+    `_drop_zip` is what makes the retry a fresh read down to the file system; a retry that kept the
+    cached handle would be the same bytes a second time, which cannot recover a short read. The
+    frame asked for is the frame delivered, so nothing about the sample changes.
+    """
+    from training.tartanair_dataset import TartanAirDataset
+
+    data = archive_dataset(truncated_archive(tmp_path / "flaky", broken=()))
+    dropped = []
+    original_drop = data._drop_zip
+    monkeypatch.setattr(
+        data, "_drop_zip", lambda path: (dropped.append(path), original_drop(path))[1]
+    )
+
+    calls = []
+    original_decode = TartanAirDataset._decode_image
+
+    def flaky(self, record, frame_idx):
+        calls.append(frame_idx)
+        if calls.count(frame_idx) == 1 and frame_idx == 5:
+            raise OSError("broken data stream when reading image file")
+        return original_decode(self, record, frame_idx)
+
+    monkeypatch.setattr(TartanAirDataset, "_decode_image", flaky)
+
+    pyrandom.seed(3)
+    sample = data[0]
+
+    assert sample["index"][:, 0].tolist() == [0, 5], "the retry got the frame that was asked for"
+    assert calls.count(5) == 2, "one failure, one successful retry"
+    assert dropped == [str(data.trajectories[0].archive_path)], "the handle was reopened in between"
+    reported = capsys.readouterr().err
+    assert "a retry of the same frame worked" in reported
+
+
+def test_an_archive_that_is_broken_through_fails_loudly(tmp_path, capsys):
+    """A real fault has to stay a failure. Quietly substituting for ever would hide a dead archive."""
+    archive = truncated_archive(tmp_path / "dead", broken=tuple(range(6)))
+    data = archive_dataset(archive, max_resample_tries=3)
+
+    pyrandom.seed(3)
+    with pytest.raises(RuntimeError, match="Could not sample"):
+        data[0]
+
+    reported = capsys.readouterr().err
+    assert reported.count("giving up on this sample") == 3, "one per resample try"
+    assert "stayed unreadable" in reported
+
+
+def test_a_substitute_never_duplicates_a_frame_the_sample_already_has(tmp_path):
+    """Two views of one frame would be two views with nothing between them to reconstruct from."""
+    from training.tartanair_dataset import TartanAirDataset
+
+    data = archive_dataset(truncated_archive(tmp_path / "dup", broken=()), num_views=3)
+    record = data.trajectories[0]
+
+    # frame 3 is wanted, 2 and 4 are already in the sample, so the search has to go further out
+    candidates = data._candidate_frames(record, 3, avoid=[1, 2, 3, 4])
+    assert candidates[0] == 3
+    assert 2 not in candidates and 4 not in candidates
+    assert 5 in candidates
+    assert all(0 <= frame < len(record.frame_entries) for frame in candidates)
+
+    # at the end of a trajectory the search cannot run off it
+    assert all(f < len(record.frame_entries) for f in data._candidate_frames(record, 5, avoid=[]))
+    assert all(f >= 0 for f in data._candidate_frames(record, 0, avoid=[]))
+    assert isinstance(TartanAirDataset._candidate_frames(data, record, 0, []), list)
+
+
+def test_the_error_list_stays_a_closed_list():
+    """A bug in this file has to keep crashing the run instead of becoming a substituted frame."""
+    from training import tartanair_dataset
+
+    assert OSError in tartanair_dataset.READ_ERRORS
+    assert Exception not in tartanair_dataset.READ_ERRORS
+    assert not any(kind is BaseException for kind in tartanair_dataset.READ_ERRORS)
+    for noisy in (KeyError, TypeError, AttributeError, IndexError, RuntimeError):
+        assert not issubclass(noisy, tuple(tartanair_dataset.READ_ERRORS)), noisy
 
 
 # ---------------------------------------------------------------------------------------------------
