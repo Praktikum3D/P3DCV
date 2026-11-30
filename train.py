@@ -481,11 +481,21 @@ def aug_stats(
     The errors are reported overall and per drawn model, because a pinhole and a 195 degree fisheye
     are very different jobs and a single mean would hide which one fails.
 
+    Both readings are always logged, under keys that say which one they are, and that matters more
+    than it looks. `aug/fov_err_deg` averages the predicted focal length over the views of a sample
+    before scoring it once, and `aug/fov_err_deg_per_view` scores every view against its own camera.
+    The two are not the same number even when every view really does share one camera, because
+    averaging the prediction first cancels the scatter between the views: three percent of scatter
+    reads as 0.7 degrees averaged and as 2.6 degrees per view. If the shape of the true fields alone
+    decided which reduction is logged, a run at `camera_aug_per_view_fraction` zero and a run above
+    it would write different quantities under one name, and comparing them would measure the
+    reduction instead of the model. Hence both, always, whatever shape the truth arrives in.
+
     The true fields come in two shapes, see `TartanAirDataset._aug_truth`: one value per sample as
     long as every view of a sample shares a camera, one value per view once the loader draws a camera
-    per view. Per sample the prediction is averaged over the views as before and scored once per
-    sample; per view every view is scored against its own camera, which is the only comparison that
-    can show a per view head doing its job.
+    per view. A scalar field stands for all views of its sample, so both readings are defined either
+    way; the per view reading of a one camera sample simply scores every view against the one camera
+    the whole sample got.
     """
     if "aug_fov_true" not in batch:
         return {}
@@ -503,46 +513,84 @@ def aug_stats(
         views = min(int(truth.shape[1]), int(fxfycxcy.shape[1]))
         fxfycxcy = fxfycxcy[:, :views]
     else:
-        views = None
+        views = fxfycxcy.shape[1]
 
-    def true_field(name: str) -> torch.Tensor:
-        """One drawn value per scored prediction, flattened the same way the predictions are."""
-        value = batch[name].detach()
-        return (value[:, :views] if per_view else value).reshape(-1).cpu()
+    def spread_over_views(name: str) -> torch.Tensor:
+        """[b, v] of a drawn value, a scalar field repeated over the views of its sample."""
+        value = batch[name].detach().cpu()
+        return value[:, :views] if per_view else value.reshape(b, 1).expand(b, views)
 
-    # Per sample the views are averaged, as this always did; per view every view stands alone.
-    reduce = (lambda t: t.reshape(-1)) if per_view else (lambda t: t.mean(dim=1))
-    fov_true = true_field("aug_fov_true").float()
-    fx = reduce(fxfycxcy[..., 0])
+    def one_per_sample(name: str) -> torch.Tensor:
+        """[b] of a drawn value. A scalar field is passed through untouched, so a run without per
+        view cameras reports exactly the number it reported before they existed."""
+        value = batch[name].detach().cpu()
+        return value[:, :views].float().mean(dim=1) if per_view else value.reshape(-1)
+
+    usable = fxfycxcy.shape[-1] >= {"ucm": 5, "eucm": 6}.get(camera_model, 4)
     # Without its extra intrinsics there is no (E)UCM camera to speak of, so the FOV falls back to the
     # pinhole one instead of asking camera_theta for an alpha and a beta that are not in the vector.
-    usable = fxfycxcy.shape[-1] >= {"ucm": 5, "eucm": 6}.get(camera_model, 4)
-    alpha = reduce(fxfycxcy[..., 4]) if usable and camera_model in UCM_MODELS else None
-    beta = reduce(fxfycxcy[..., 5]) if usable and camera_model == "eucm" else None
     model_for_fov = camera_model if usable else "pinhole"
-    fov_pred = torch.rad2deg(2.0 * camera_theta(0.5 / fx.clamp_min(1e-6), model_for_fov, alpha, beta))
-    fov_err = (fov_pred.cpu() - fov_true).abs()
 
-    stats = {"aug/fov_err_deg": fov_err.mean().item()}
-    alpha_err = None
-    if alpha is not None and "aug_alpha_true" in batch:
-        alpha_true = true_field("aug_alpha_true").float()
-        alpha_err = (alpha.cpu() - alpha_true).abs()
-        finite = torch.isfinite(alpha_err)
-        if bool(finite.any()):
-            stats["aug/alpha_err"] = alpha_err[finite].mean().item()
-
-    if "aug_model" in batch:
-        codes = true_field("aug_model")
+    def errors(fx, alpha, beta, fov_true, alpha_true, codes, suffix):
+        """One block of statistics from flat tensors of matching length."""
+        fov_pred = torch.rad2deg(2.0 * camera_theta(0.5 / fx.clamp_min(1e-6), model_for_fov, alpha, beta))
+        fov_err = (fov_pred.cpu() - fov_true.float()).abs()
+        block = {f"aug/fov_err_deg{suffix}": fov_err.mean().item()}
+        alpha_err = None
+        if alpha is not None and alpha_true is not None:
+            alpha_err = (alpha.cpu() - alpha_true.float()).abs()
+            finite = torch.isfinite(alpha_err)
+            if bool(finite.any()):
+                block[f"aug/alpha_err{suffix}"] = alpha_err[finite].mean().item()
+        if codes is None:
+            return block
+        # The errors are reported per drawn model as well, because a pinhole and a 195 degree
+        # fisheye are very different jobs and a single mean would hide which one fails.
         for name, code in MODEL_CODES.items():
             picked = codes == code
             if not bool(picked.any()):
                 continue
-            stats[f"aug/fov_err_deg_{name}"] = fov_err[picked].mean().item()
+            block[f"aug/fov_err_deg{suffix}_{name}"] = fov_err[picked].mean().item()
             if alpha_err is not None:
                 chosen = picked & torch.isfinite(alpha_err)
                 if bool(chosen.any()):
-                    stats[f"aug/alpha_err_{name}"] = alpha_err[chosen].mean().item()
+                    block[f"aug/alpha_err{suffix}_{name}"] = alpha_err[chosen].mean().item()
+        return block
+
+    def column(index):
+        return fxfycxcy[..., index] if usable and index < fxfycxcy.shape[-1] else None
+
+    alpha_column = column(4) if camera_model in UCM_MODELS else None
+    beta_column = column(5) if camera_model == "eucm" else None
+    has_alpha_true = "aug_alpha_true" in batch
+    codes_per_view = spread_over_views("aug_model") if "aug_model" in batch else None
+
+    # One reading per sample, the views averaged first, which is what this always reported.
+    sample_codes = None
+    if codes_per_view is not None:
+        sample_codes = codes_per_view[:, 0].clone()
+        # A sample whose views were drawn from different models belongs to no single bucket, so it
+        # is dropped from the split rather than counted under the model of its first view.
+        sample_codes[(codes_per_view != codes_per_view[:, :1]).any(dim=1)] = -1
+    stats = errors(
+        fxfycxcy[..., 0].mean(dim=1),
+        None if alpha_column is None else alpha_column.mean(dim=1),
+        None if beta_column is None else beta_column.mean(dim=1),
+        one_per_sample("aug_fov_true"),
+        one_per_sample("aug_alpha_true") if has_alpha_true else None,
+        sample_codes,
+        "",
+    )
+    # And one reading per view, every view against the camera it was drawn for.
+    stats.update(errors(
+        fxfycxcy[..., 0].reshape(-1),
+        None if alpha_column is None else alpha_column.reshape(-1),
+        None if beta_column is None else beta_column.reshape(-1),
+        spread_over_views("aug_fov_true").reshape(-1),
+        spread_over_views("aug_alpha_true").reshape(-1) if has_alpha_true else None,
+        None if codes_per_view is None else codes_per_view.reshape(-1),
+        "_per_view",
+    ))
     return stats
 
 

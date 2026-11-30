@@ -116,6 +116,27 @@ def test_a_deviation_per_view_really_differs_between_views(monkeypatch):
 
 
 @needs_gpu
+@pytest.mark.parametrize("camera_model,tail", [("ucm", ["alpha_head_view"]),
+                                               ("eucm", ["alpha_head_view", "beta_head_view"])])
+def test_the_per_view_heads_are_the_last_modules_built(camera_model, tail, monkeypatch):
+    """Where in `__init__` they are created decides the weights of every module built after them.
+
+    `nn.Linear` draws from the global generator. Putting these heads next to `alpha_head`, where
+    they belong by subject, shifts the random initialisation of the whole encoder, decoder and
+    upsampler, so a run from scratch with a fixed seed quietly gets different weights everywhere.
+    Nothing else in the suite notices that, because every test either loads weights or only compares
+    one model against another built the same way. This is the pin, and it is why the construction
+    sits at the end of `__init__` with a comment saying so.
+    """
+    model = build(camera_model, monkeypatch, camera_per_view=True)
+    names = [name for name, _ in model.named_parameters()]
+    expected = [f"{head}.{part}" for head in tail for part in ("weight", "bias")]
+    assert names[-len(expected):] == expected, "a parameter is created after the per view heads"
+    modules = [name for name, _ in model.named_modules() if name]
+    assert modules[-len(tail):] == tail, "a module is created after the per view heads"
+
+
+@needs_gpu
 @pytest.mark.parametrize("camera_per_view", [True, False])
 def test_the_parameter_set_does_not_depend_on_the_switch(camera_per_view, monkeypatch):
     """Both arms carry the same keys, so one checkpoint serves the comparison run and the real run."""
@@ -246,6 +267,104 @@ def test_a_learnable_beta_varies_per_view(monkeypatch):
     weights = torch.linspace(-1.0, 1.0, beta.shape[0], device=beta.device)
     (beta * weights).sum().backward()
     assert model.beta_head_view.weight.grad.abs().sum().item() > 0
+
+
+# ---------------------------------------------------------------------------------------------------
+# 2b. the rendering really uses the alpha of the view it renders
+
+
+def wide_model(monkeypatch, views=10, inputs=5):
+    """A model with several target views, built without the padding up to ten views.
+
+    `forward` pads any sample of fewer than ten views by repeating the last one, and a padded view
+    carries no camera of its own. Ten real views avoid that, and five of them are targets, so a
+    collapse of the target cameras onto one view has somewhere to show.
+    """
+    config = eucm_tests.model_config("ucm", camera_per_view=True)
+    config.training.num_views = views
+    config.training.num_input_views = inputs
+    config.training.num_target_views = views - inputs
+    model = eucm_tests.build_model(config, monkeypatch)
+    with torch.no_grad():  # a deviation that actually differs between the views
+        model.alpha_head_view.weight.normal_(0.0, 0.5)
+    return model
+
+
+def alpha_sensitivity(model, views=10, seed=1, mutate=None):
+    """How strongly each rendered target view reacts to the alpha of each view.
+
+    A zero tensor is added to the per view alpha and differentiated against, which leaves every
+    number in the forward pass untouched and still gives one handle per view. Returns the matrix of
+    absolute gradients, one row per rendered target view, plus the view indices behind the rows.
+
+    `mutate` runs on the per view alpha after the probe, so a negative control can break the path
+    downstream of the handle rather than beside it.
+    """
+    device = next(model.parameters()).device
+    probe = torch.zeros(1, views, 1, device=device, requires_grad=True)
+    original = model.camera_parameter_per_view
+
+    def patched(*args):
+        out = original(*args) + probe
+        return out if mutate is None else mutate(out)
+
+    model.camera_parameter_per_view = patched
+
+    generator = torch.Generator().manual_seed(seed)
+    images = torch.rand(1, views, 3, 16, 16, generator=generator).to(device)
+    torch.manual_seed(seed)
+    result = model({"image": images})
+
+    rows = []
+    for slot in range(result.render.shape[1]):
+        grad = torch.autograd.grad(result.render[0, slot].square().sum(), probe, retain_graph=True)[0]
+        rows.append(grad[0, :, 0].abs().cpu())
+    return torch.stack(rows), result.input_idx[0].tolist(), result.target_idx[0].tolist()
+
+
+@needs_gpu
+def test_the_rendering_uses_the_alpha_of_the_view_it_renders(monkeypatch):
+    """Not that the head can produce two numbers, but that the renderer uses the right one.
+
+    The alpha of a target view may only reach that view's own image. It travels there through
+    `fxfycxcy_target` and the rays built from it; the input views reach every rendered image,
+    because their alpha shapes the Gaussians of the whole scene. Replacing the per view alpha by the
+    one of view 0 anywhere in `forward` breaks the diagonal below and leaves the suite otherwise
+    untouched, which is what this test exists for.
+    """
+    model = wide_model(monkeypatch)
+    sensitivity, input_idx, target_idx = alpha_sensitivity(model)
+    assert len(target_idx) >= 2, "one target view cannot show a collapse of the target cameras"
+
+    scale = sensitivity.max().item()
+    assert scale > 0, "no rendered view reacts to any alpha at all"
+    for slot, view in enumerate(target_idx):
+        own = sensitivity[slot, view].item()
+        assert own > 1e-6 * scale, f"rendered view {view} ignores its own alpha"
+        for other_slot, other in enumerate(target_idx):
+            if other_slot == slot:
+                continue
+            assert sensitivity[slot, other].item() == 0.0, \
+                f"rendered view {view} reacts to the alpha of target view {other}"
+        # the input views shape the scene, so they are allowed to reach every rendered image
+        assert any(sensitivity[slot, view_in].item() > 0 for view_in in input_idx), \
+            "the input cameras do not reach the rendering at all, the probe cannot be working"
+
+
+@needs_gpu
+def test_the_control_one_alpha_for_every_view_breaks_the_diagonal(monkeypatch):
+    """The negative control: pin every view to the alpha of view 0 and the test above must fail.
+
+    This is the mutation in one line. Giving every view the alpha of view 0 downstream of the head
+    is what a careless rewrite of the gathers in `forward` would amount to, and the sensitivity of a
+    rendered target view to its own alpha has to fall to zero for it.
+    """
+    model = wide_model(monkeypatch)
+    collapse = lambda alpha: alpha[:, :1].expand(-1, alpha.shape[1], -1)
+
+    sensitivity, _, target_idx = alpha_sensitivity(model, mutate=collapse)
+    collapsed = [view for slot, view in enumerate(target_idx) if sensitivity[slot, view].item() == 0.0]
+    assert collapsed, "the mutation did not change which alpha reaches which rendered view"
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -497,44 +616,83 @@ def per_view_batch(fov_true, alpha_true, codes):
     }
 
 
-def test_aug_stats_score_every_view_against_its_own_camera():
-    """Per view truth, per view prediction: right on average is not right any more."""
+def fx_for(fov, alpha=0.0):
+    """The focal length, normalized by the image width, of a UCM camera with this field of view."""
     from training.camera_augmentation import ucm_rho_norm
 
-    def fx_for(fov, alpha):
-        return 0.5 / float(ucm_rho_norm(math.radians(fov) / 2.0, alpha))
+    return 0.5 / float(ucm_rho_norm(math.radians(fov) / 2.0, alpha))
 
+
+def test_aug_stats_score_every_view_against_its_own_camera():
+    """Per view truth, per view prediction: right on average is not right per view."""
     fov_true = [[120.0, 180.0]]
     alpha_true = [[0.4, 0.4]]
     exact = torch.tensor([[fx_for(f, 0.4), 0.0, 0.0, 0.0, 0.4] for f in fov_true[0]])
     batch = per_view_batch(fov_true, alpha_true, [[MODEL_CODES["ucm"]] * 2])
 
     stats = train.aug_stats(edict(fxfycxcy=exact), batch, "ucm")
-    assert stats["aug/fov_err_deg"] == pytest.approx(0.0, abs=1e-3)
+    assert stats["aug/fov_err_deg_per_view"] == pytest.approx(0.0, abs=1e-3)
 
     # the two views swapped: the mean focal length is unchanged, every single view is wrong
     swapped = exact.flip(0).contiguous()
     wrong = train.aug_stats(edict(fxfycxcy=swapped), batch, "ucm")
-    assert wrong["aug/fov_err_deg"] > 20.0
+    assert wrong["aug/fov_err_deg_per_view"] > 20.0
+    # the per sample reading averages the views first and cannot see the swap, which is exactly why
+    # the two readings need two names
+    assert wrong["aug/fov_err_deg"] < 0.5 * wrong["aug/fov_err_deg_per_view"]
 
-    # and the per sample reading of the same numbers, which averages the views, misses that
+
+def test_aug_stats_keep_the_meaning_of_a_key_when_the_truth_changes_shape():
+    """The key that decides a sieve must mean the same at any `camera_aug_per_view_fraction`.
+
+    Same predictions, same cameras, every view of the sample drawn from one camera, once reported
+    as a scalar per sample and once as one value per view. A key whose reduction depended on that
+    shape would make a run at fraction zero and a run above it incomparable, and the plan aborts on
+    a difference of one degree.
+    """
+    fov, alpha = 150.0, 0.4
+    # the views scatter by three percent around a focal length that is right on average
+    scatter = torch.tensor([0.97, 1.0, 1.03])
+    k = torch.stack([fx_for(fov, alpha) * scatter, fx_for(fov, alpha) * scatter,
+                     torch.full((3,), 0.5), torch.full((3,), 0.5), torch.full((3,), alpha)], dim=1)
+
     per_sample = {
-        "aug_fov_true": torch.tensor([150.0]),
-        "aug_alpha_true": torch.tensor([0.4]),
+        "aug_fov_true": torch.tensor([fov]),
+        "aug_alpha_true": torch.tensor([alpha]),
         "aug_model": torch.tensor([MODEL_CODES["ucm"]]),
     }
-    assert train.aug_stats(edict(fxfycxcy=exact), per_sample, "ucm")["aug/fov_err_deg"] == \
-        pytest.approx(train.aug_stats(edict(fxfycxcy=swapped), per_sample, "ucm")["aug/fov_err_deg"])
+    per_view = per_view_batch([[fov] * 3], [[alpha] * 3], [[MODEL_CODES["ucm"]] * 3])
+
+    scalar_shape = train.aug_stats(edict(fxfycxcy=k), per_sample, "ucm")
+    view_shape = train.aug_stats(edict(fxfycxcy=k), per_view, "ucm")
+
+    assert sorted(scalar_shape) == sorted(view_shape), "both shapes have to log the same keys"
+    for key in scalar_shape:
+        assert scalar_shape[key] == pytest.approx(view_shape[key], abs=1e-4, rel=1e-4), key
+    # and the two readings really are two different numbers, so this is not a vacuous comparison
+    assert view_shape["aug/fov_err_deg_per_view"] > 2.0 * view_shape["aug/fov_err_deg"] + 1.0
+    assert view_shape["aug/alpha_err_per_view"] == pytest.approx(view_shape["aug/alpha_err"])
 
 
 def test_aug_stats_split_per_view_truth_by_the_drawn_model():
-    """A scene with a pinhole view and a fisheye view lands in both buckets."""
+    """A scene with a pinhole view and a fisheye view lands in both per view buckets.
+
+    The per sample split drops such a scene instead, because a sample drawn from two models belongs
+    to neither bucket and counting it under the model of its first view would be a quiet lie.
+    """
     k = torch.tensor([[0.5, 0.5, 0.5, 0.5, 0.0], [0.3, 0.3, 0.5, 0.5, 0.0]])
     batch = per_view_batch([[90.0, 160.0]], [[0.0, 0.0]],
                            [[MODEL_CODES["pinhole"], MODEL_CODES["fisheye"]]])
     stats = train.aug_stats(edict(fxfycxcy=k), batch, "ucm")
-    assert "aug/fov_err_deg_pinhole" in stats and "aug/fov_err_deg_fisheye" in stats
-    assert stats["aug/fov_err_deg_pinhole"] == pytest.approx(0.0, abs=1e-3)  # 0.5 is a 90 degree pinhole
+    assert "aug/fov_err_deg_per_view_pinhole" in stats
+    assert "aug/fov_err_deg_per_view_fisheye" in stats
+    # 0.5 is a 90 degree pinhole, which is what the first view was drawn from
+    assert stats["aug/fov_err_deg_per_view_pinhole"] == pytest.approx(0.0, abs=1e-3)
+    assert not [key for key in stats if key.startswith("aug/fov_err_deg_") and "per_view" not in key]
+
+    # a scene whose views agree on the model is still split per sample, as it always was
+    agreeing = per_view_batch([[90.0, 90.0]], [[0.0, 0.0]], [[MODEL_CODES["pinhole"]] * 2])
+    assert "aug/fov_err_deg_pinhole" in train.aug_stats(edict(fxfycxcy=k), agreeing, "ucm")
 
 
 def test_aug_stats_ignore_the_views_padded_up_to_ten():
@@ -543,6 +701,7 @@ def test_aug_stats_ignore_the_views_padded_up_to_ten():
     batch = per_view_batch([[90.0, 90.0]], [[0.0, 0.0]], [[MODEL_CODES["pinhole"]] * 2])
     stats = train.aug_stats(edict(fxfycxcy=k), batch, "ucm")
     assert stats["aug/fov_err_deg"] == pytest.approx(0.0, abs=1e-3)
+    assert stats["aug/fov_err_deg_per_view"] == pytest.approx(0.0, abs=1e-3)
 
 
 # ---------------------------------------------------------------------------------------------------
