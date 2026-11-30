@@ -434,7 +434,21 @@ class ERayZer(nn.Module):
             persistent=False,
         )
 
-        self.color_skip = None
+        # Colour skip from the input image to the DC term of the spherical harmonics, only once the
+        # head predicts more than one Gaussian per pixel. A token carries a whole patch through a
+        # 768 wide bottleneck, so the colour of a single sub pixel is exactly the detail that
+        # bottleneck cannot hold, while the image itself has it for free. The weight starts at zero,
+        # so the forward pass of a loaded checkpoint is unchanged at step 0 and the skip is something
+        # training adds rather than something it first has to undo.
+        #
+        # Built last on purpose, after the camera heads: nn.Linear draws from the global generator,
+        # so creating it earlier would shift the random initialisation of every module built after it
+        # and a run from scratch with a fixed seed would silently get different weights everywhere.
+        if self.gs_per_pixel_sqrt > 1:
+            self.color_skip = nn.Linear(3, 3, bias=False)
+            nn.init.zeros_(self.color_skip.weight)
+        else:
+            self.color_skip = None
 
         # config backup
         self.config_bk = copy.deepcopy(self.config)
@@ -707,6 +721,19 @@ class ERayZer(nn.Module):
             pw=self.gpw,
         )
         xyz, features, scaling, rotation, opacity = self.upsampler.to_gs(img_aligned_gaussians)
+        if self.color_skip is not None:
+            # The colour of the high resolution pixel this Gaussian is born on, in the (-1, 1) range
+            # the tokenizer sees, laid out in the Gaussian order 'b (v hh ww ph pw) c'. It is added
+            # to the DC term of the spherical harmonics, the constant part of the colour, and to
+            # nothing else; the view dependent terms stay the transformer's business.
+            pixel_color = rearrange(
+                image_hr_all[batch_idx, input_idx] * 2.0 - 1.0,
+                "b v c (hh ph) (ww pw) -> b (v hh ww ph pw) c",
+                ph=self.gph,
+                pw=self.gpw,
+            )
+            dc = features[:, :, :1, :] + self.color_skip(pixel_color.to(features.dtype))[:, :, None, :]
+            features = torch.cat([dc, features[:, :, 1:, :]], dim=2)
         if self.mask_input_corners:
             # right here, so every later user of opacity sees the same tensor: the renderer, the video
             # renderer and the usage and opacity statistics further down

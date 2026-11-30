@@ -384,6 +384,78 @@ def test_the_tiled_model_renders_what_the_model_it_came_from_rendered(monkeypatc
 
 
 # ---------------------------------------------------------------------------------------------------
+# 5b. the colour skip
+
+
+@needs_gpu
+def test_there_is_no_colour_skip_with_one_gaussian_per_pixel(monkeypatch):
+    """Otherwise it would be a parameter a u = 1 checkpoint does not have and cannot explain."""
+    model = build(1, monkeypatch)
+    assert model.color_skip is None
+    assert not any("color_skip" in name for name in dict(model.named_parameters()))
+
+
+@needs_gpu
+def test_the_colour_skip_starts_at_exactly_zero_and_then_learns(monkeypatch):
+    """Zero at step 0, so a resumed checkpoint renders what it rendered, and it gets gradient.
+
+    Both halves matter. A skip that started anywhere else would throw away the colours the
+    checkpoint already knows, and a skip that never receives gradient would be decoration.
+    """
+    model = build(2, monkeypatch)
+    assert torch.equal(model.color_skip.weight, torch.zeros_like(model.color_skip.weight))
+
+    blind = build(2, monkeypatch)
+    blind.load_state_dict(model.state_dict(), strict=True)
+    blind.color_skip = None  # the same model without the skip at all
+    data = batch(2)
+    with torch.no_grad():
+        assert torch.equal(model(data).render, blind(data).render)
+
+    result = model(data)
+    result.render.square().mean().backward()
+    grad = model.color_skip.weight.grad
+    assert grad is not None and grad.abs().sum().item() > 0
+
+    # and once it is not zero any more it really changes the picture
+    with torch.no_grad():
+        model.color_skip.weight.copy_(torch.eye(3, device=model.color_skip.weight.device) * 0.5)
+        moved = model(data).render
+    assert not torch.equal(moved, blind(data).render)
+
+
+@needs_gpu
+def test_the_colour_skip_reads_the_pixel_its_own_gaussian_sits_on(monkeypatch):
+    """A skip wired to the wrong sub pixel would learn, and learn the wrong thing.
+
+    One channel of one high resolution pixel is moved; exactly the Gaussian of that pixel, in the
+    Gaussian order 'b (v hh ww ph pw) c', may see a different DC colour.
+    """
+    model = build(2, monkeypatch)
+    with torch.no_grad():
+        model.color_skip.weight.copy_(torch.eye(3, device="cuda"))
+
+    data = batch(2)
+    hh, gph = model.hh, model.gph
+    y, x = 5, 11  # inside the first view, not on a block boundary
+    other = dict(data)
+    other["image_hr"] = data["image_hr"].clone()
+    other["image_hr"][0, 0, 1, y, x] += 0.5
+
+    def dc_colors(sample):
+        with torch.no_grad():
+            return model(sample).gaussians[0].get_features[:, 0, :].cpu()
+
+    model.config.inference = True  # so result.gaussians is built
+    before, after = dc_colors(data), dc_colors(other)
+    model.config.inference = False
+
+    changed = torch.nonzero((before - after).abs().sum(dim=1)).flatten().tolist()
+    expected = ((y // gph * model.ww + x // gph) * gph + y % gph) * gph + x % gph
+    assert changed == [expected], f"{changed} changed, expected only {expected}"
+
+
+# ---------------------------------------------------------------------------------------------------
 # 6. the loss never gets to interpolate the target
 
 
