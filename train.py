@@ -23,6 +23,7 @@ import erayzer_core  # noqa: F401  # registers model.* and utils.* aliases
 from erayzer_core.losses import PerceptualLoss
 from erayzer_core.model.utils_gaussian import UCM_MODELS, camera_theta, loss_render_mask
 from training.camera_augmentation import MODEL_CODES
+from training.correspondence_geometry import DEFAULT_TRIM, epipolar_residual_mean
 from training.datasets import build_dataset as build_config_dataset
 
 
@@ -300,6 +301,139 @@ def build_loss_modules(config: edict, device: torch.device) -> edict:
     return modules
 
 
+def correspondence_loss(result: edict, config: edict) -> Optional[torch.Tensor]:
+    """The epipolar residual of the input view correspondences under the PREDICTED camera, or None.
+
+    Two pixels that image the same 3D point give two viewing rays that have to meet, so those rays
+    and the baseline between the two projection centres are coplanar, and with the poses held fixed
+    whether they are is decided by the intrinsics alone (`training/correspondence_geometry.py`
+    derives it). So this term scores the predicted focal length, principal point, alpha and beta
+    against the matches the loader carries, with no ground truth camera and no reprojection
+    anywhere, and its gradient reaches the camera heads directly rather than through the rendering.
+
+    It exists next to `plumbline_loss` because that one has a hole this one fills: under a pinhole
+    camera a straight 3D line images straight at every focal length, so the plumb line residual is
+    identically zero in f and teaches nothing, which is exactly where the narrow cameras of the
+    benchmark live. The epipolar residual does depend on f for a general motion between the two
+    views; see the module docstring for the two motions where it does not.
+
+    Returns None, and costs nothing at all, unless `training.match_loss_weight` is positive AND the
+    batch carried matches; then the caller adds weight * residual to the loss.
+
+    What the term reads
+    -------------------
+    * `result.input_match_pixels` [b, p, n_max, 4], p view pairs with up to n_max matches each, the
+      columns being x_A, y_A, x_B, y_B in the pixel convention of the INPUT images. Unused rows are
+      `correspondence_geometry.PAD_VALUE`.
+    * `result.input_match_views` [b, p, 2] long, which two views each pair connects. The indices run
+      over the INPUT view axis, that is they are already mapped through the model's `input_idx`, the
+      same way `fxfycxcy_input` is. A gather that forgets that mapping is the classic way to build a
+      loss that looks plausible and teaches nothing, so the indices are range checked here.
+    * `result.input_match_weights` [b, p, n_max], optional, the matcher's confidence.
+    * `result.fxfycxcy_input` [b, v_input, d], before any detach, normalised by the image size
+      exactly as `cam_info_to_plucker` receives them, and PER VIEW on this branch.
+    * `result.c2w_input` [b, v_input, 4, 4], the predicted poses, detached by default.
+
+    The pose is detached, and that is a choice, not an oversight
+    ------------------------------------------------------------
+    The residual can be lowered two ways: by fixing the rays, which is the camera and the point of
+    the term, or by bending the pose until the wrong rays happen to be coplanar, which is cheaper
+    and teaches the model nothing about its camera. Detaching R and t leaves only the first route
+    open. `training.match_loss_detach_pose` switches it off so the other variant is measurable as a
+    sieve arm, and it defaults to detached.
+
+    Autocast has to be switched OFF, not just cast away
+    ---------------------------------------------------
+    `compute_loss` runs inside the training step's `torch.autocast`, and autocast is not a property
+    of the tensors, it is a property of the operation: it re-casts the inputs of every matmul and
+    einsum it sees back to bf16, so calling `.float()` on the arguments achieves nothing at all.
+    The residual is a triple product of three nearly coplanar unit vectors, a small difference of
+    large nearly equal numbers, and the rotation of each ray into the world frame is an einsum.
+    Measured on 72 synthetic correspondences over three view pairs of 256 pixel images, cpu:
+
+        residual at the camera that produced them    float32 6.7e-9    bf16 autocast 3.0e-4
+        focal length gradient at f times 0.99        float32 -1.06e-2  bf16 autocast +1.58e-3
+        focal length gradient at f times 1.25        float32 +5.85e-3  bf16 autocast +6.14e-3
+
+    Read the three rows in order. The noise floor is forty thousand times the float32 value, and in
+    absolute terms it is a fifth of the whole residual at f times 1.05, so a camera that is already
+    within a few percent of the truth would be scored against noise rather than against geometry.
+    The second row is what that costs: at f times 0.99 the gradient does not merely get noisy, it
+    CHANGES SIGN and pushes the focal length further away from the truth. On cuda the same point
+    keeps its sign but comes out at -4.1e-3, sixty percent off. Far from the truth, third row, the
+    signal is large enough to survive, which is exactly why this cannot be caught by watching a
+    training curve: the term would look like it works and then fight the model near convergence. So
+    the whole evaluation runs inside an explicit `torch.autocast(..., enabled=False)` block, and
+    `tests/test_correspondence_loss.py` pins it.
+
+    That guard covers the forward only. Autograd replays the recorded nodes under whatever autocast
+    context is active when `backward` is called, so a backward taken INSIDE an autocast block can
+    run these einsums in bf16 after all. For THIS term that turned out to be harmless, the gradient
+    moving by at most one percent on either device, where for the plumb line residual it flipped the
+    sign on the cpu. `main` takes its backward outside the `with autocast_ctx` block either way and
+    a test pins that placement, because it is the same block the line term depends on and a refactor
+    that moved it would be silent here and loud there.
+
+    Trimmed per sample, not per batch
+    ---------------------------------
+    `epipolar_residual_mean` trims the worst matches over all its leading dimensions at once, which
+    across a batch means the worst matches of the WORST sample go first. That is backwards: the
+    sample whose predicted camera is furthest off is the one whose matches score highest, so a
+    global trim silences precisely the gradient the term exists to deliver. Each sample is therefore
+    trimmed and averaged on its own and the scalars are averaged afterwards, which leaves every
+    sample with the same weight whatever its camera is doing. Within one sample the trim still does
+    its job of dropping the matches the matcher got wrong.
+    """
+    weight = float(config.training.get("match_loss_weight", 0.0))
+    if weight <= 0.0 or "input_match_pixels" not in result:
+        return None
+    matches = result.input_match_pixels                             # [b, p, n_max, 4]
+    views = result.input_match_views                                # [b, p, 2], long
+    intrinsics = result.fxfycxcy_input                              # [b, v_input, d]
+    poses = result.c2w_input                                        # [b, v_input, 4, 4]
+    match_weights = result.get("input_match_weights")               # [b, p, n_max] or None
+    h, w = result.image.shape[-2:]
+    camera_model = config.model.get("camera_model", "pinhole")
+    trim = float(config.training.get("match_loss_trim", DEFAULT_TRIM))
+
+    v_input = intrinsics.shape[1]
+    if views.shape[-1] != 2 or views.shape[:2] != matches.shape[:2]:
+        raise ValueError(
+            f"input_match_views {tuple(views.shape)} does not pair up with "
+            f"input_match_pixels {tuple(matches.shape)}"
+        )
+    if views.numel() and (int(views.min()) < 0 or int(views.max()) >= v_input):
+        raise ValueError(
+            f"input_match_views point outside the {v_input} input views; they have to be indices "
+            "into the input view axis, mapped through input_idx like fxfycxcy_input is"
+        )
+    if bool(config.training.get("match_loss_detach_pose", True)):
+        poses = poses.detach()
+
+    with torch.autocast(device_type=matches.device.type, enabled=False):
+        matches = matches.float()
+        intrinsics = intrinsics.float()
+        poses = poses.float()
+        per_sample = []
+        for i in range(matches.shape[0]):
+            index_a, index_b = views[i, :, 0], views[i, :, 1]        # [p] each
+            per_sample.append(
+                epipolar_residual_mean(
+                    intrinsics[i][index_a][:, None, :],              # [p, 1, d], one per pair
+                    intrinsics[i][index_b][:, None, :],
+                    camera_model,
+                    matches[i],                                      # [p, n_max, 4]
+                    poses[i][index_a][:, None],                      # [p, 1, 4, 4]
+                    poses[i][index_b][:, None],
+                    (int(h), int(w)),
+                    normalized_intrinsics=True,
+                    trim=trim,
+                    weights=None if match_weights is None else match_weights[i].float(),
+                )
+            )
+        return torch.stack(per_sample).mean()
+
+
 def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict) -> edict:
     pred = result.render.clamp(0.0, 1.0)
     target = result.get("target_image", batch["image"])
@@ -354,6 +488,12 @@ def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, l
     loss = float(config.training.get("l2_loss_weight", 1.0)) * mse
     loss = loss + float(config.training.get("l1_loss_weight", 0.0)) * l1
     loss = loss + float(config.training.get("perceptual_loss_weight", 0.0)) * perceptual
+    # Off by default, and then not even added: with match_loss_weight at 0 the loss tensor is the
+    # very same one the run produced before this term existed, down to the last bit.
+    residual = correspondence_loss(result, config)
+    match_residual = pred.new_tensor(0.0) if residual is None else residual.detach().to(pred.dtype)
+    if residual is not None:
+        loss = loss + float(config.training.match_loss_weight) * residual
     psnr = -10.0 * torch.log10(mse.clamp_min(1e-8))
     return edict(
         loss=loss,
@@ -362,6 +502,7 @@ def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, l
         perceptual=perceptual.detach(),
         psnr=psnr.detach(),
         mask_fraction=pred.new_tensor(inside),
+        match_residual=match_residual,
     )
 
 
@@ -821,6 +962,7 @@ def main() -> None:
                         "train/grad_norm": float(grad_norm),
                         "train/param_update_step": param_update_step,
                         "train/mask_fraction": metrics.mask_fraction.item(),
+                        "train/match_residual": metrics.match_residual.item(),
                         **camera_stats(result, config.model.get("camera_model", "pinhole")),
                         **aug_stats(result, batch, config.model.get("camera_model", "pinhole")),
                     }
