@@ -361,6 +361,33 @@ class ERayZer(nn.Module):
         self.range_func = get_point_range_func(self.config.model.gaussians)
         self.renderer = Renderer(self.config)
 
+        # One camera per view. fx, fy, cx, cy have always been predicted from the camera token of
+        # each view, so they are per view already; alpha and beta were the only parts built from the
+        # mean of the view tokens and broadcast. These heads add a deviation per view on top of that
+        # scene value, before the sigmoid respectively the exp, so the scene value keeps acting as
+        # the prior and the deviation only has to explain what sets one view apart.
+        #
+        # Both heads are initialised to zero, weight and bias, so the deviation is exactly 0.0 and
+        # the forward pass starts out bitwise identical to the one camera per scene model. They are
+        # created whenever their scene head exists, so the parameter set does not depend on
+        # model.camera_per_view and a checkpoint moves between the two arms of a comparison without
+        # a key mismatch. The switch only decides whether the deviation is used; off reproduces the
+        # old expression literally. The names contain "alpha_head" and "beta_head", which puts them
+        # in the camera parameter group of the optimizer, see train.CAMERA_HEAD_NAMES.
+        #
+        # Built last on purpose: nn.Linear draws from the global generator, so creating them next to
+        # alpha_head would shift the random initialisation of every module built after it and a run
+        # from scratch with a fixed seed would silently get different weights everywhere.
+        self.camera_per_view = bool(self.config.model.get("camera_per_view", True))
+        if hasattr(self, "alpha_head"):
+            self.alpha_head_view = nn.Linear(self.config.model.transformer.d, 1)
+            nn.init.zeros_(self.alpha_head_view.weight)
+            nn.init.zeros_(self.alpha_head_view.bias)
+        if hasattr(self, "beta_head"):
+            self.beta_head_view = nn.Linear(self.config.model.transformer.d, 1)
+            nn.init.zeros_(self.beta_head_view.weight)
+            nn.init.zeros_(self.beta_head_view.bias)
+
         # Gaussians born on the black corners of a fisheye input image are never supervised, see
         # corner_gaussian_mask. An explicit model.mask_input_corners always wins over the default.
         self.mask_input_corners = bool(
@@ -441,6 +468,25 @@ class ERayZer(nn.Module):
             input_idx.unsqueeze(0).repeat(batch_size, 1),
             target_idx.unsqueeze(0).repeat(batch_size, 1),
         )
+
+    def camera_parameter_per_view(self, scene_logit, view_head, view_tokens, activation, v_all):
+        """One camera parameter for every view: a scene value plus a deviation per view.
+
+        `scene_logit` is [b, 1] off the mean of the view tokens, `view_tokens` is [b, v_all, d], and
+        the result is [b, v_all, 1] after `activation` (sigmoid for alpha, exp for beta). The
+        deviation is added before the activation, so it moves the parameter in the unconstrained
+        coordinate and the activation still bounds the result.
+
+        With `model.camera_per_view` off this is literally the expression the one camera per scene
+        model used, which is what makes the comparison between the two arms a fair one. With it on
+        and the view head at its zero initialisation the deviation is exactly 0.0, so
+        `activation(x + 0.0)` returns the same bits as `activation(x)` and the start of training is
+        unchanged; `tests/test_camera_per_view.py` pins that.
+        """
+        if not self.camera_per_view:
+            return activation(scene_logit)[:, None].expand(-1, v_all, -1)
+        deviation = view_head(view_tokens).float()                                # [b, v_all, 1]
+        return activation(scene_logit[:, None] + deviation)
 
     def forward(self, data, iter=0, create_visual=False, render_video=False, fxfycxcy_override=None):
         """One reconstruction of one batch.
@@ -524,16 +570,23 @@ class ERayZer(nn.Module):
         pred_c2w, pred_fxfycxcy = get_cam_se3(cam_info) # [b*v_all, 4, 4], [b*v_all, 4]
         pred_c2w = rearrange(pred_c2w, '(b v) n d -> b v n d', b=b)
         pred_fxfycxcy = rearrange(pred_fxfycxcy, '(b v) d -> b v d', b=b)
-        if hasattr(self, "alpha_head"):  # (E)UCM alpha as a fifth intrinsic, shared by the views of a scene
-            scene_token = rearrange(cam_tokens, '(b v) d -> b v d', b=b).mean(1)                  # [b, d]
-            alpha = torch.sigmoid(self.alpha_head(scene_token).float())  # bf16 would saturate at 1
-            pred_fxfycxcy = torch.cat([pred_fxfycxcy, alpha[:, None].expand(-1, v_all, -1).to(pred_fxfycxcy)], dim=-1)
+        if hasattr(self, "alpha_head"):  # (E)UCM alpha as a fifth intrinsic, a scene value per view
+            view_tokens = rearrange(cam_tokens, '(b v) d -> b v d', b=b)                          # [b, v_all, d]
+            scene_token = view_tokens.mean(1)                                                     # [b, d]
+            alpha = self.camera_parameter_per_view(
+                self.alpha_head(scene_token).float(),  # bf16 would saturate at 1
+                self.alpha_head_view, view_tokens, torch.sigmoid, v_all,
+            )                                                                                     # [b, v_all, 1]
+            pred_fxfycxcy = torch.cat([pred_fxfycxcy, alpha.to(pred_fxfycxcy)], dim=-1)
             if hasattr(self, "beta_head"):  # EUCM beta as a sixth intrinsic, see __init__
-                beta = torch.exp(self.beta_head(scene_token).float())
+                beta = self.camera_parameter_per_view(
+                    self.beta_head(scene_token).float(),
+                    self.beta_head_view, view_tokens, torch.exp, v_all,
+                )
                 if not self.learn_beta:
-                    # Exactly 1.0 and detached from the head, which makes the camera the plain UCM.
+                    # Exactly 1.0 and detached from both heads, which makes the camera the plain UCM.
                     beta = torch.ones_like(beta)
-                pred_fxfycxcy = torch.cat([pred_fxfycxcy, beta[:, None].expand(-1, v_all, -1).to(pred_fxfycxcy)], dim=-1)
+                pred_fxfycxcy = torch.cat([pred_fxfycxcy, beta.to(pred_fxfycxcy)], dim=-1)
         if fxfycxcy_override is not None:
             # Build the scene with a camera that comes from outside instead of the predicted one.
             # Here and nowhere else, because this is the last line that writes pred_fxfycxcy and

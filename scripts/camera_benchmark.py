@@ -328,7 +328,12 @@ def source_lines(dataset, sample: Sample, frames, camera: AugCamera, images, val
     record = dataset.trajectories[sample.trajectory]
     views = int(images.shape[0])
     data_mask = None if valid is None else valid.expand(views, -1, -1, -1).cpu()
-    found = dataset._detect_lines_on_source(images, data_mask, frames, camera, record, sample.frames)
+    # One camera per view, repeated: the benchmark builds every view of a sample with the one test
+    # camera by construction, so the list is that camera `views` times. The loader is the one that
+    # can hand it genuinely different cameras per view, see `camera_aug_per_view_fraction`.
+    found = dataset._detect_lines_on_source(
+        images, data_mask, frames, [camera] * len(frames), record, sample.frames
+    )
     # The gather, and it has to be a gather: with `training.random_split` the input views are a
     # random, non contiguous subset, so a prefix slice would line up the lines of one view with the
     # images of another. That is the failure `tests/test_line_opt.py` calls the classic way to build

@@ -114,11 +114,28 @@ EXTRA_ARGS=(
     -s model.geer_tile_mode "$GEER_TILE_MODE"
     "$@"
 )
-# CAMERA_AUG=1 resamples every sample to its own randomly drawn camera (needs CAMERA=lcam_fish).
+# CAMERA_AUG=1 resamples every sample to a randomly drawn camera (needs CAMERA=lcam_fish).
 # Unset means the dataset behaves exactly as before.
 if [[ -n "${CAMERA_AUG:-}" ]]; then
     EXTRA_ARGS=(
         -s dataset.camera_augmentation true
+        "${EXTRA_ARGS[@]}"
+    )
+fi
+# PER_VIEW_FRACTION is the share of augmented samples whose views each get their own camera, a third
+# by default. 0 makes every sample a one camera scene, which is the loader as it was. A plain
+# number, because sbatch --export cannot carry a comma and -s cannot carry a dict.
+if [[ -n "${PER_VIEW_FRACTION:-}" ]]; then
+    EXTRA_ARGS=(
+        -s dataset.camera_aug_per_view_fraction "$PER_VIEW_FRACTION"
+        "${EXTRA_ARGS[@]}"
+    )
+fi
+# CAMERA_PER_VIEW=false drops the per view deviation of alpha and beta and predicts one of each per
+# scene, which is the reference arm a sieve compares the per view head against.
+if [[ -n "${CAMERA_PER_VIEW:-}" ]]; then
+    EXTRA_ARGS=(
+        -s model.camera_per_view "$CAMERA_PER_VIEW"
         "${EXTRA_ARGS[@]}"
     )
 fi

@@ -1,4 +1,4 @@
-"""Resample TartanAir `lcam_fish` frames to randomly drawn cameras, one camera per sample.
+"""Resample TartanAir `lcam_fish` frames to randomly drawn cameras, per sample or per view.
 
 `lcam_fish` is equidistant (r = f * theta) over 195 degrees at 1000 x 1000, so every camera that
 looks forward and covers at most 195 degrees can be computed from it exactly. Training on a fresh
@@ -44,6 +44,16 @@ MODEL_CODES: Dict[str, int] = {"pinhole": 0, "fisheye": 1, "ucm": 2}
 
 DEFAULT_MIX: Dict[str, float] = {"pinhole": 0.25, "fisheye": 0.25, "ucm": 0.5}
 """Default share of each model. UCM carries the most weight because it is the training target."""
+
+DEFAULT_PER_VIEW_FRACTION = 1.0 / 3.0
+"""Share of samples that get a separate camera for every view, the rest share one as before.
+
+One third, because the two cases pull in opposite directions. The one camera per scene case is the
+one the five degree criterion hangs on today and the one that must not get worse, so it keeps the
+majority. A third is still plenty of signal for a per view camera head: the earlier range experiment
+showed a measurable effect from 18.7 percent of its draws. `dataset.camera_aug_per_view_fraction`
+overrides it, a plain float so it survives `sbatch --export` and `-s`.
+"""
 
 DEFAULT_SUPERSAMPLE = 2
 """Render at twice the output size and shrink with INTER_AREA.

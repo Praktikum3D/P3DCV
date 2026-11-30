@@ -16,6 +16,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from training.camera_augmentation import (
+    DEFAULT_PER_VIEW_FRACTION,
     DEFAULT_SUPERSAMPLE,
     FISH_SIZE,
     IDENTITY_FISHEYE,
@@ -264,6 +265,7 @@ class TartanAirDataset(Dataset):
         camera_augmentation: bool = False,
         camera_aug_mix: Optional[Dict[str, float]] = None,
         camera_aug_supersample: int = DEFAULT_SUPERSAMPLE,
+        camera_aug_per_view_fraction: float = DEFAULT_PER_VIEW_FRACTION,
         detect_lines: bool = False,
         line_detector: str = "auto",
         line_min_length: float = DEFAULT_MIN_LENGTH,
@@ -277,13 +279,23 @@ class TartanAirDataset(Dataset):
         self.dataset_path = os.path.abspath(os.path.expanduser(dataset_path))
         self.camera_name = camera_name
 
-        # Camera augmentation: draw one camera per sample and resample every view of that sample to
-        # it. Only lcam_fish can feed it, because only its 195 degree equidistant projection covers
-        # every camera we want to draw. Checked before the trajectories are discovered, so a wrong
-        # camera_name fails with this message rather than with an empty dataset.
+        # Camera augmentation: draw a camera and resample the views of a sample to it. Only lcam_fish
+        # can feed it, because only its 195 degree equidistant projection covers every camera we want
+        # to draw. Checked before the trajectories are discovered, so a wrong camera_name fails with
+        # this message rather than with an empty dataset.
+        #
+        # camera_aug_per_view_fraction is the share of samples whose views each get their own camera
+        # instead of sharing one; zero reproduces the loader from before per view cameras existed,
+        # extras and random stream included, see _augmented_views.
         self.camera_augmentation = bool(camera_augmentation)
         self.camera_aug_supersample = max(1, int(camera_aug_supersample))
         self.camera_aug_mix = normalize_mix(camera_aug_mix) if self.camera_augmentation else None
+        self.camera_aug_per_view_fraction = float(camera_aug_per_view_fraction)
+        if not 0.0 <= self.camera_aug_per_view_fraction <= 1.0:
+            raise ValueError(
+                "dataset.camera_aug_per_view_fraction is a share between 0 and 1, got "
+                f"{camera_aug_per_view_fraction!r}"
+            )
         if self.camera_augmentation and "fish" not in str(self.camera_name or ""):
             raise ValueError(
                 "dataset.camera_augmentation needs a fisheye source, set dataset.camera_name to "
@@ -454,44 +466,89 @@ class TartanAirDataset(Dataset):
         tensor = torch.from_numpy(array).permute(2, 0, 1).contiguous()
         return tensor, intr, native
 
+    def _aug_truth(self, values: Sequence[Any], dtype: torch.dtype) -> torch.Tensor:
+        """The true camera of a sample, as one value for the sample or one per view.
+
+        Both shapes exist because `torch.utils.data.default_collate` stacks the samples of a batch
+        and refuses a batch whose samples disagree in shape. A mixed batch therefore cannot decide
+        per sample: the shape is a property of the run. While `camera_aug_per_view_fraction` is zero
+        every sample has one camera and the field stays the scalar it has always been, which is what
+        keeps that setting bit for bit the loader from before this feature; as soon as the fraction
+        is positive every sample reports one value per view, repeating the shared camera for the
+        samples that did not get one per view. `train.aug_stats` reads both.
+        """
+        if self.camera_aug_per_view_fraction > 0.0:
+            return torch.tensor(list(values), dtype=dtype)
+        return torch.tensor(values[0], dtype=dtype)
+
     def _augmented_views(
         self, record: _TrajectoryRecord, indices: Sequence[int]
-    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor], AugCamera, List[np.ndarray]]:
-        """Draw one camera and resample all views of this sample to it.
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor], List[AugCamera], List[np.ndarray]]:
+        """Draw cameras and resample the views of this sample to them.
 
-        One camera for the whole sample, never one per view: the views of a sample are meant to show
-        the same scene through the same lens, and the model predicts a single alpha per scene.
+        With probability `camera_aug_per_view_fraction` every view of the sample gets its own camera,
+        otherwise all views share one, which is the only thing this did before. The mixture is the
+        point: a scene whose views share a lens is the case that must not get worse, and a scene
+        whose views differ is the only case that gives a per view camera head anything to separate.
 
         The draw hangs off the `random` module, which the data loader seeds per worker and per epoch,
-        so a fixed global seed reproduces the cameras exactly.
+        so a fixed global seed reproduces the cameras exactly. The coin for the per view case is only
+        tossed when the fraction is positive, so a fraction of zero leaves the random stream, and
+        with it every drawn camera, exactly where it was before.
 
         Returns the images, the per view intrinsics, the extra batch fields `data_mask`,
-        `aug_fov_true`, `aug_alpha_true` and `aug_model`, and, for the line detection, the drawn
-        camera and the source frames it was drawn from.
+        `aug_fov_true`, `aug_alpha_true` and `aug_model`, the last three shaped as `_aug_truth`
+        says, and, for the line detection, ONE DRAWN CAMERA PER VIEW and the source frames they
+        were drawn from. Per view and not one camera for the sample even on the shared path, where
+        the list simply repeats the one camera: the line detection maps source pixels into the
+        image of the camera that view was resampled with, so a single camera would be a silent lie
+        the moment the views stop sharing one. See `_detect_lines_on_source`.
         """
         rng = np.random.default_rng(random.getrandbits(63))
-        camera = sample_camera(rng, self.camera_aug_mix)
-        frames = [self._load_native_image(record, frame_idx) for frame_idx in indices]
-        images, data_mask, intr_px, alpha_true = remap_views(
-            frames, camera, self.image_size, self.camera_aug_supersample
+        per_view = (
+            self.camera_aug_per_view_fraction > 0.0
+            and float(rng.random()) < self.camera_aug_per_view_fraction
         )
+        frames = [self._load_native_image(record, frame_idx) for frame_idx in indices]
 
-        intr = intr_px / self.image_size if self.normalize_intrinsics else intr_px
-        intrinsics = intr[None].expand(len(indices), -1).contiguous()
+        if per_view:
+            # One camera per view, so one remap per view. `remap_views` is reused per frame rather
+            # than generalised, which keeps the shared path byte for byte the tested one.
+            cameras = [sample_camera(rng, self.camera_aug_mix) for _ in indices]
+            remapped = [
+                remap_views([frame], camera, self.image_size, self.camera_aug_supersample)
+                for frame, camera in zip(frames, cameras)
+            ]
+            images = torch.cat([item[0] for item in remapped], dim=0)
+            data_mask = torch.cat([item[1] for item in remapped], dim=0)
+            intr_px = torch.stack([item[2] for item in remapped], dim=0)            # [v, 4]
+            intr = intr_px / self.image_size if self.normalize_intrinsics else intr_px
+            intrinsics = intr.contiguous()
+            alphas = [item[3] for item in remapped]
+        else:
+            camera = sample_camera(rng, self.camera_aug_mix)
+            cameras = [camera] * len(indices)
+            images, data_mask, intr_px, alpha_true = remap_views(
+                frames, camera, self.image_size, self.camera_aug_supersample
+            )
+            intr = intr_px / self.image_size if self.normalize_intrinsics else intr_px
+            intrinsics = intr[None].expand(len(indices), -1).contiguous()
+            alphas = [alpha_true] * len(indices)
+
         extra = {
             "data_mask": data_mask,
-            "aug_fov_true": torch.tensor(float(camera.fov_deg), dtype=torch.float32),
-            "aug_alpha_true": torch.tensor(float(alpha_true), dtype=torch.float32),
-            "aug_model": torch.tensor(camera.code, dtype=torch.long),
+            "aug_fov_true": self._aug_truth([float(c.fov_deg) for c in cameras], torch.float32),
+            "aug_alpha_true": self._aug_truth([float(a) for a in alphas], torch.float32),
+            "aug_model": self._aug_truth([c.code for c in cameras], torch.long),
         }
-        return images, intrinsics, extra, camera, frames
+        return images, intrinsics, extra, cameras, frames
 
     def _detect_lines(
         self,
         images: torch.Tensor,
         data_mask: Optional[torch.Tensor],
         native_frames: Optional[List[np.ndarray]],
-        camera: AugCamera,
+        cameras: Sequence[AugCamera],
         record: Optional[_TrajectoryRecord] = None,
         indices: Optional[Sequence[int]] = None,
     ) -> Dict[str, torch.Tensor]:
@@ -502,7 +559,10 @@ class TartanAirDataset(Dataset):
         With `native_frames` (the default where they can be loaded) the detector runs on the sharp
         `lcam_fish` source frame and the pixels it finds are mapped into the view analytically by
         `map_fisheye_pixels`: unproject with the known equidistant source law, reproject with the
-        drawn camera. The lines then sit in exactly the pixels of the image the model sees, which is
+        camera THAT view was drawn with, one entry of `cameras` per view, because with
+        `camera_aug_per_view_fraction` positive the views of a sample no longer share a lens and a
+        single camera would map the lines of every other view into the wrong pixels.
+        The lines then sit in exactly the pixels of the image the model sees, which is
         what the residual needs, but they carry the subpixel accuracy of the source rather than of a
         256 pixel thumbnail. Without them, the detector runs on the view itself, which is honest but
         so noisy at 256 pixels that the residual turns adversarial; see DEFAULT_LINE_NATIVE_SIZE for
@@ -523,7 +583,7 @@ class TartanAirDataset(Dataset):
         knob and not the largest count found, so that the default collate can stack samples.
         """
         if native_frames is not None:
-            return self._detect_lines_on_source(images, data_mask, native_frames, camera, record, indices)
+            return self._detect_lines_on_source(images, data_mask, native_frames, cameras, record, indices)
 
         views = [images[i] for i in range(images.shape[0])]
         if data_mask is not None:
@@ -633,7 +693,7 @@ class TartanAirDataset(Dataset):
         images: torch.Tensor,
         data_mask: Optional[torch.Tensor],
         native_frames: List[np.ndarray],
-        camera: AugCamera,
+        cameras: Sequence[AugCamera],
         record: Optional[_TrajectoryRecord] = None,
         indices: Optional[Sequence[int]] = None,
     ) -> Dict[str, torch.Tensor]:
@@ -643,8 +703,19 @@ class TartanAirDataset(Dataset):
         everything below the mapping is the per sample half and is what this is supposed to cost.
         `record` and `indices` identify the frames in the cache, and without them (or without
         `dataset.line_cache_dir`) every frame is detected here as it always was.
+
+        `cameras` carries ONE camera per view, matching `native_frames` one to one. The detection
+        above the mapping is camera independent and is shared, as it always was; only the mapping
+        below it is per view, which is exactly where the camera enters. When the views share a
+        camera every entry is the same object and this is the single camera path verbatim.
         """
         size = int(images.shape[-1])
+        if len(cameras) != len(native_frames):
+            raise ValueError(
+                f"the line detection got {len(cameras)} cameras for {len(native_frames)} views; it "
+                "maps each view's source pixels with the camera that view was resampled to, so "
+                "there has to be exactly one camera per view"
+            )
         cache = self._line_cache_for(record) if record is not None else None
         min_px = resolve_min_length(self.line_min_length, (size, size))
 
@@ -661,7 +732,7 @@ class TartanAirDataset(Dataset):
             if len(source_pixels) == 0:
                 continue
 
-            mapped, valid = map_fisheye_pixels(source_pixels, camera, size, source_size)
+            mapped, valid = map_fisheye_pixels(source_pixels, cameras[view], size, source_size)
             keep = valid.all(axis=-1)  # every sampled pixel of the line has to be imaged
             if data_mask is not None and keep.any():
                 mask = data_mask[view, 0] > 0.5
@@ -756,14 +827,16 @@ class TartanAirDataset(Dataset):
             scene_indices = torch.full_like(image_indices, traj_idx)
 
             extra: Dict[str, torch.Tensor] = {}
-            camera = IDENTITY_FISHEYE
+            # One camera per view, as `_detect_lines_on_source` wants them. Unaugmented samples all
+            # come through `lcam_fish` itself, so every view gets the identity camera.
+            cameras: List[AugCamera] = [IDENTITY_FISHEYE] * len(indices)
             native_frames: Optional[List[np.ndarray]] = None
             # The source frames are only worth keeping when the line detection will read them; see
             # `_detect_lines`. They are the full 1000 x 1000 images, so holding them otherwise would
             # cost every worker three megabytes a view for nothing.
             keep_native = self.detect_lines and self.line_detect_native and self._is_fisheye_source
             if self.camera_augmentation:
-                stacked_images, stacked_intr, extra, camera, frames = self._augmented_views(record, indices)
+                stacked_images, stacked_intr, extra, cameras, frames = self._augmented_views(record, indices)
                 native_frames = frames if keep_native else None
             else:
                 images: List[torch.Tensor] = []
@@ -781,7 +854,7 @@ class TartanAirDataset(Dataset):
 
             if self.detect_lines:
                 extra.update(self._detect_lines(stacked_images, extra.get("data_mask"),
-                                                native_frames, camera, record, indices))
+                                                native_frames, cameras, record, indices))
 
             return {
                 "image": stacked_images,

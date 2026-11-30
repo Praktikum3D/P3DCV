@@ -384,7 +384,12 @@ def test_a_whole_eucm_forward_pass_equals_the_ucm_one(monkeypatch):
     ucm = build_model(model_config("ucm"), monkeypatch)
     eucm = build_model(model_config("eucm"), monkeypatch)
     missing, unexpected = eucm.load_state_dict(ucm.state_dict(), strict=False)
-    assert sorted(missing) == ["beta_head.bias", "beta_head.weight"] and unexpected == []
+    # beta_head_view is the per view deviation of beta, created next to beta_head, see
+    # camera_parameter_per_view. Like beta_head it is zero initialised, so the views it is missing
+    # from in the ucm checkpoint contribute nothing and the rendering below is still the same.
+    assert sorted(missing) == ["beta_head.bias", "beta_head.weight",
+                               "beta_head_view.bias", "beta_head_view.weight"]
+    assert unexpected == []
 
     torch.manual_seed(1)
     out_ucm = ucm(sample_batch())

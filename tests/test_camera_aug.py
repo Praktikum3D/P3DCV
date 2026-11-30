@@ -790,10 +790,15 @@ def test_dataset_off_matches_the_previous_revision(tiny_root):
 
 
 def test_dataset_augmented_sample(tiny_root):
-    """With the flag on every view of a sample shares one camera and the extra fields are there."""
+    """One camera for the whole sample, which is what camera_aug_per_view_fraction zero means.
+
+    The fraction defaults to a third, so this test names it rather than relying on the default: it
+    is about the shared camera path and the scalar extras that belong to it. The other path lives in
+    tests/test_camera_per_view.py.
+    """
     import random as pyrandom
 
-    data = build_dataset(tiny_root, camera_augmentation=True)
+    data = build_dataset(tiny_root, camera_augmentation=True, camera_aug_per_view_fraction=0.0)
     pyrandom.seed(11)
     sample = data[0]
 
@@ -812,7 +817,7 @@ def test_dataset_augmented_sample(tiny_root):
 def test_dataset_augmentation_is_deterministic_for_a_seed(tiny_root):
     import random as pyrandom
 
-    data = build_dataset(tiny_root, camera_augmentation=True)
+    data = build_dataset(tiny_root, camera_augmentation=True, camera_aug_per_view_fraction=0.0)
     pyrandom.seed(99)
     a = data[0]
     pyrandom.seed(99)
@@ -825,7 +830,7 @@ def test_dataset_augmentation_is_deterministic_for_a_seed(tiny_root):
 def test_dataset_augmentation_draws_different_cameras(tiny_root):
     import random as pyrandom
 
-    data = build_dataset(tiny_root, camera_augmentation=True)
+    data = build_dataset(tiny_root, camera_augmentation=True, camera_aug_per_view_fraction=0.0)
     pyrandom.seed(5)
     fovs = {round(data[0]["aug_fov_true"].item(), 6) for _ in range(12)}
     assert len(fovs) > 8, f"the camera barely changes between samples: {fovs}"
@@ -839,7 +844,9 @@ def test_dataset_augmentation_needs_a_fisheye_camera(tiny_root):
 def test_dataset_collates_into_a_batch(tiny_root):
     from torch.utils.data import DataLoader
 
-    data = build_dataset(tiny_root, camera_augmentation=True, data_repeat=4)
+    data = build_dataset(
+        tiny_root, camera_augmentation=True, data_repeat=4, camera_aug_per_view_fraction=0.0
+    )
     batch = next(iter(DataLoader(data, batch_size=2)))
     assert batch["data_mask"].shape == (2, 2, 1, 32, 32)
     assert batch["aug_fov_true"].shape == (2,)

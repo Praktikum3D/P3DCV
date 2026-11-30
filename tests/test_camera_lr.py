@@ -79,6 +79,7 @@ class DummyModel(nn.Module):
         super().__init__()
         self.pose_predictor = DummyPosePredictor()
         self.alpha_head = nn.Linear(8, 1)
+        self.alpha_head_view = nn.Linear(8, 1)  # the per view deviation, see camera_parameter_per_view
         self.backbone = nn.Sequential(nn.Linear(8, 8), nn.LayerNorm(8))
         self.camera_token = nn.Parameter(torch.zeros(1, 1, 8))
         self.scale = nn.Parameter(torch.zeros(8))
@@ -142,8 +143,11 @@ def test_the_camera_heads_carry_the_names_the_partition_looks_for(camera_model):
         "pose_predictor.canonical_k_head.2.weight",
     ]
     if camera_model == "ucm":
-        # alpha_head only exists for UCM, it predicts the one alpha of the scene
-        expected += ["alpha_head.weight", "alpha_head.bias"]
+        # alpha_head only exists for UCM, it predicts the alpha of the scene, and alpha_head_view
+        # the deviation of each view from it. Both belong to the camera group, so the per view part
+        # follows the same learning rate and the same decay as the scene part.
+        expected += ["alpha_head.weight", "alpha_head.bias",
+                     "alpha_head_view.weight", "alpha_head_view.bias"]
     assert camera_parameter_names(model) == expected
     # and the heads are a small part of the model, the partition must not swallow anything else
     assert len(expected) < len(list(model.named_parameters()))
@@ -177,7 +181,8 @@ def test_the_camera_groups_hold_exactly_the_camera_head_parameters():
         for param in group["params"]
     }
     assert in_camera_groups == camera_ids
-    assert len(camera_ids) == 5  # three for canonical_k_head, two for alpha_head
+    # three for canonical_k_head, two for alpha_head, two for the per view deviation alpha_head_view
+    assert len(camera_ids) == 7
 
 
 def test_the_groups_are_a_partition_of_the_trainable_parameters():
