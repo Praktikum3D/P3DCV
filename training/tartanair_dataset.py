@@ -213,15 +213,11 @@ class TartanAirDataset(Dataset):
         self.camera_aug_mix = normalize_mix(camera_aug_mix) if self.camera_augmentation else None
         self.camera_aug_per_view_fraction = float(camera_aug_per_view_fraction)
         # model.gs_per_pixel_sqrt = u makes the model render and take its loss at u times the token
-        # resolution, so it needs a real image of that size next to the one the tokenizer reads. The
-        # augmentation resamples from the 1000 x 1000 source, so that image is genuine data and not
-        # an upsampled 256 one, which is the whole reason the sharper head can be measured at all.
+        # resolution, so it needs a real image of that size next to the one the tokenizer reads.
+        # Both paths resample it from the stored frame, the augmented one through its remap and the
+        # plain one through a second LANCZOS resize, so that image is genuine data and never an
+        # upsampled small one, which is the whole reason the sharper head can be measured at all.
         self.gs_per_pixel_sqrt = max(1, int(gs_per_pixel_sqrt))
-        if self.gs_per_pixel_sqrt > 1 and not self.camera_augmentation:
-            raise ValueError(
-                "model.gs_per_pixel_sqrt > 1 needs dataset.camera_augmentation, which is the only "
-                "path that resamples from the full resolution source and can deliver 'image_hr'"
-            )
         if not 0.0 <= self.camera_aug_per_view_fraction <= 1.0:
             raise ValueError(
                 "dataset.camera_aug_per_view_fraction is a share between 0 and 1, got "
@@ -308,19 +304,15 @@ class TartanAirDataset(Dataset):
             )
         return array
 
-    def _load_image_and_intrinsics(
-        self, record: _TrajectoryRecord, frame_idx: int
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        image = self._open_image(record, frame_idx)
+    def _resize_crop_geometry(self, width: int, height: int) -> Tuple[int, int, int, int, int]:
+        """Resize size and crop box of one source frame, in pixels of the `image_size` output.
 
-        width, height = image.size
-        # TartanAir-V2 pinhole (90 deg FoV): fx = fy = W/2, cx = W/2, cy = H/2.
-        # Kept as nominal values for fisheye until a non-pinhole camera head is introduced.
-        fx = width * 0.5
-        fy = height * 0.5
-        cx = width * 0.5
-        cy = height * 0.5
-
+        Pulled out of `_load_image_and_intrinsics` unchanged so the high resolution variant can be
+        built as an exact multiple of it. Scaling THIS geometry by u, rather than running the same
+        rounding again at u times the size, is what guarantees that the two outputs are the same
+        crop of the same picture: the two roundings here are floors, and a second floor at a larger
+        size does not always land on u times the first one.
+        """
         if height < width:
             resize_y = self.image_size
             resize_x = int(width * (self.image_size / height))
@@ -330,6 +322,33 @@ class TartanAirDataset(Dataset):
         resize_x = max(self.patch_size, (resize_x // self.patch_size) * self.patch_size)
         resize_y = max(self.patch_size, (resize_y // self.patch_size) * self.patch_size)
 
+        crop_size = min(resize_x, resize_y)
+        left = (resize_x - crop_size) // 2
+        top = (resize_y - crop_size) // 2
+        return resize_x, resize_y, crop_size, left, top
+
+    def _render_frame(
+        self, image: Image.Image, geometry: Tuple[int, int, int, int, int], scale: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """One source frame resampled to `scale` times the configured size, plus its intrinsics.
+
+        `scale` is 1 for the image the tokenizer reads and u for the high resolution one the
+        rendering and the loss live at. The geometry is the same crop either way, so the two differ
+        in sampling density and in nothing else, and the normalized intrinsics come out identical.
+        Each resolution is an independent LANCZOS resample of the source rather than a box average
+        of the finer one, which keeps the `scale = 1` image bit for bit the one every holdout number
+        of this project was measured on.
+        """
+        resize_x, resize_y, crop_size, left, top = geometry
+        resize_x, resize_y = resize_x * scale, resize_y * scale
+        crop_size, left, top = crop_size * scale, left * scale, top * scale
+
+        width, height = image.size
+        # TartanAir-V2 pinhole (90 deg FoV): fx = fy = W/2, cx = W/2, cy = H/2.
+        # Kept as nominal values for fisheye until a non-pinhole camera head is introduced.
+        fx, fy = width * 0.5, height * 0.5
+        cx, cy = width * 0.5, height * 0.5
+
         scale_x = resize_x / width
         scale_y = resize_y / height
         image = image.resize((resize_x, resize_y), Image.Resampling.LANCZOS)
@@ -337,27 +356,51 @@ class TartanAirDataset(Dataset):
         fy *= scale_y
         cx *= scale_x
         cy *= scale_y
-        width, height = image.size
 
-        if self.center_crop and width != height:
-            crop_size = min(width, height)
-            left = (width - crop_size) // 2
-            top = (height - crop_size) // 2
+        if self.center_crop and resize_x != resize_y:
             image = image.crop((left, top, left + crop_size, top + crop_size))
             cx -= left
             cy -= top
 
+        size = self.image_size * scale
         if self.normalize_intrinsics:
-            intr = torch.tensor(
-                [fx / self.image_size, fy / self.image_size, cx / self.image_size, cy / self.image_size],
-                dtype=torch.float32,
-            )
+            intr = torch.tensor([fx / size, fy / size, cx / size, cy / size], dtype=torch.float32)
         else:
             intr = torch.tensor([fx, fy, cx, cy], dtype=torch.float32)
 
         array = np.asarray(image, dtype=np.float32) / 255.0
         tensor = torch.from_numpy(array).permute(2, 0, 1).contiguous()
         return tensor, intr
+
+    def _load_image_and_intrinsics(
+        self, record: _TrajectoryRecord, frame_idx: int
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """One frame at the configured size, and at u times it when the head asks for it.
+
+        The high resolution frame is a genuine resample of the stored one, not an upsample of the
+        output above it, so a run without the camera augmentation can be rendered and scored at the
+        fine resolution too. That matters because every holdout number of this project comes from
+        this path, and measuring the finer head there means changing one thing and not two.
+        """
+        image = self._open_image(record, frame_idx)
+        geometry = self._resize_crop_geometry(*image.size)
+        tensor, intr = self._render_frame(image, geometry, 1)
+        if self.gs_per_pixel_sqrt == 1:
+            return tensor, intr, None
+
+        fine = self.image_size * self.gs_per_pixel_sqrt
+        if fine > min(image.size):
+            raise ValueError(
+                f"model.gs_per_pixel_sqrt = {self.gs_per_pixel_sqrt} wants {fine} pixel frames and "
+                f"{record.name} stores {image.size[0]} x {image.size[1]}; there is no real image at "
+                "that size, and upsampling one would measure sharpness the data never had"
+            )
+        tensor_hr, intr_hr = self._render_frame(image, geometry, self.gs_per_pixel_sqrt)
+        if self.normalize_intrinsics and not torch.allclose(intr, intr_hr, rtol=1e-6, atol=0.0):
+            # Only reachable if the two resamplings stopped describing the same camera, which would
+            # put the rendering and its target on different fields of view.
+            raise RuntimeError(f"the two resolutions disagree about the camera: {intr} vs {intr_hr}")
+        return tensor, intr, tensor_hr
 
     def _aug_truth(self, values: Sequence[Any], dtype: torch.dtype) -> torch.Tensor:
         """The true camera of a sample, as one value for the sample or one per view.
@@ -536,12 +579,19 @@ class TartanAirDataset(Dataset):
             else:
                 images: List[torch.Tensor] = []
                 intrinsics: List[torch.Tensor] = []
+                images_hr: List[torch.Tensor] = []
                 for frame_idx in indices:
-                    img, intr = self._load_image_and_intrinsics(record, frame_idx)
+                    img, intr, img_hr = self._load_image_and_intrinsics(record, frame_idx)
                     images.append(img)
                     intrinsics.append(intr)
+                    if img_hr is not None:
+                        images_hr.append(img_hr)
                 stacked_images = torch.stack(images, dim=0)
                 stacked_intr = torch.stack(intrinsics, dim=0)
+                if images_hr:
+                    # No data_mask on this path, so no data_mask_hr either: every pixel of a stored
+                    # frame is real image data and the model's corner masking has nothing to hide.
+                    extra["image_hr"] = torch.stack(images_hr, dim=0)
 
             return {
                 "image": stacked_images,

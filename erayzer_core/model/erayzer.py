@@ -884,6 +884,12 @@ class ERayZer(nn.Module):
             gaussians_opacity=gaussians_opacity,
         )
 
+        if u > 1:
+            # The same target views at the resolution the tokenizer reads, so a score taken at the
+            # fine resolution can be repeated at the coarse one against the real coarse frame rather
+            # than against a resampling of the fine one. Only the subset gather, no extra work.
+            result.target_image_lowres = image_data_all[batch_idx, target_idx]
+
         if data_mask_target is not None:
             # The target views are a random subset of all views, so the loss cannot use the batch
             # field directly; it needs the same subset the rendered images belong to.

@@ -5,7 +5,7 @@ import csv
 import importlib
 import os
 from contextlib import nullcontext
-from typing import Any, Dict, Iterable, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -125,6 +125,51 @@ def build_dataloader(config: edict, rank: int, world_size: int) -> DataLoader:
     )
 
 
+LOWRES_CAVEAT = (
+    "psnr_lowres renders at the fine resolution and averages the rendering down to the token "
+    "resolution before scoring, against the real frame at that resolution. It is the column to "
+    "compare with every number this project measured before the finer head existed, but it is not "
+    "the identical measurement, and the two differences point in opposite directions. Averaging a "
+    "rendering removes rendering noise, which flatters the fine model by a fraction of a dB. The "
+    "coarse frame and the fine frame are two resamplings of one source rather than one of the "
+    "other, so the target carries a resampling difference the coarse model never had to pay, which "
+    "costs the fine model a fraction of a dB. Both are small next to the difference a sharper head "
+    "is supposed to make; neither is zero."
+)
+"""Why psnr_lowres is comparable with the old numbers and in what way it is not.
+
+Written into metrics.txt and printed, not just recorded in a commit message: the number outlives
+the conversation it was asked for in, and whoever reads it next has to see this next to it.
+"""
+
+
+def score_views(
+    pred: torch.Tensor, target: torch.Tensor, mask: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """mse per rendered view, [b, v], over the masked pixels only.
+
+    One function for both resolutions, so the two columns of a run differ in the pixels they are
+    taken on and in nothing about the expression itself.
+    """
+    channels = pred.shape[2]
+    if mask is None:
+        return (pred - target).pow(2).flatten(2).mean(dim=2)
+    return ((pred - target).pow(2) * mask).flatten(2).sum(2) / (
+        mask.flatten(2).sum(2) * channels
+    ).clamp_min(1.0)
+
+
+def coarse_camera(fxfycxcy: torch.Tensor, factor: int) -> torch.Tensor:
+    """The same camera written in pixels of a `factor` times coarser image.
+
+    fx, fy, cx, cy are lengths in pixels and scale with the resolution; alpha and beta are shape
+    parameters of the projection and do not, which is why only the first four columns move.
+    """
+    coarse = fxfycxcy.clone()
+    coarse[:, :4] /= factor
+    return coarse
+
+
 def _save_tensor_image(tensor: torch.Tensor, path: str) -> None:
     array = tensor.detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
     array = (array * 255.0).round().astype(np.uint8)
@@ -158,8 +203,12 @@ def main() -> None:
     save_examples = int(config.evaluation.get("save_examples", 8))
 
     mse_sum = torch.tensor(0.0, device=device)
+    mse_lowres_sum = torch.tensor(0.0, device=device)
     image_count = torch.tensor(0.0, device=device)
     sample_rows: list[dict[str, Any]] = []
+    # How many Gaussians per axis the head predicts, and therefore by how much the rendering is
+    # finer than the images the tokenizer reads.
+    factor = int(config.model.get("gs_per_pixel_sqrt", 1))
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(dataloader):
@@ -197,17 +246,40 @@ def main() -> None:
                 ).reshape(b, v, target.shape[2], pred.shape[-2], pred.shape[-1])
 
             camera_model = config.model.get("camera_model", "pinhole")
+            b, v, c, h, w = pred.shape
+            fxfycxcy = result.fxfycxcy_target.float().reshape(b * v, -1)
+            mask = None
             if camera_model != "pinhole":  # same pixels as the training loss
-                b, v, c, h, w = pred.shape
-                fxfycxcy = result.fxfycxcy_target.float().reshape(b * v, -1)
                 # One mask for training and evaluation, as far out as the renderer in the config reaches.
                 mask = loss_render_mask(config, fxfycxcy, h, w).reshape(b, v, 1, h, w)
-                mse_per_image = ((pred - target).pow(2) * mask).flatten(2).sum(2) / (mask.flatten(2).sum(2) * c).clamp_min(1.0)
-            else:
-                mse_per_image = (pred - target).pow(2).flatten(2).mean(dim=2)
+            mse_per_image = score_views(pred, target, mask)
             mse_sum += mse_per_image.sum()
             image_count += mse_per_image.numel()
             psnr_per_image = -10.0 * torch.log10(mse_per_image.clamp_min(1e-8))
+
+            # The same score at the token resolution, which is where every number this project
+            # measured before the finer head existed was taken. The rendering is averaged down with
+            # the box filter the loader uses between its own two resolutions, and it is scored
+            # against the REAL coarse frame rather than against a resampling of the fine one, so the
+            # column means what the old one meant. See LOWRES_CAVEAT for the two ways it does not.
+            mse_lowres_per_image = None
+            lowres_target = result.get("target_image_lowres")
+            if factor > 1 and lowres_target is not None:
+                pred_lowres = F.avg_pool2d(pred.reshape(b * v, c, h, w), factor).reshape(
+                    b, v, c, h // factor, w // factor
+                )
+                mask_lowres = None
+                if mask is not None:
+                    low_h, low_w = h // factor, w // factor
+                    coarse = coarse_camera(fxfycxcy, factor)
+                    # The same function and the same config as above, so both columns of a run are
+                    # masked by one convention; only the camera and the size are written coarser.
+                    mask_lowres = loss_render_mask(config, coarse, low_h, low_w)
+                    mask_lowres = mask_lowres.reshape(b, v, 1, low_h, low_w)
+                mse_lowres_per_image = score_views(
+                    pred_lowres, lowres_target.to(pred_lowres).clamp(0, 1), mask_lowres
+                )
+                mse_lowres_sum += mse_lowres_per_image.sum()
 
             for sample_idx in range(pred.shape[0]):
                 scene_id = int(batch["index"][sample_idx, 0, 1].detach().cpu().item())
@@ -217,14 +289,19 @@ def main() -> None:
                     batch["c2w"][sample_idx].detach(),
                     result.c2w[sample_idx].detach(),
                 )
-                sample_rows.append(
-                    {
-                        "basename": f"{scene_id:06d}",
-                        "mse": sample_mse,
-                        "psnr": sample_psnr,
-                        **rpa,
-                    }
-                )
+                row = {
+                    "basename": f"{scene_id:06d}",
+                    "mse": sample_mse,
+                    "psnr": sample_psnr,
+                    **rpa,
+                }
+                if mse_lowres_per_image is not None:
+                    low = mse_lowres_per_image[sample_idx]
+                    row["mse_lowres"] = float(low.mean().detach().cpu().item())
+                    row["psnr_lowres"] = float(
+                        (-10.0 * torch.log10(low.clamp_min(1e-8))).mean().detach().cpu().item()
+                    )
+                sample_rows.append(row)
 
             if rank == 0 and batch_idx < save_examples:
                 sample_dir = os.path.join(out_dir, f"sample_{batch_idx:04d}")
@@ -238,6 +315,7 @@ def main() -> None:
 
     if world_size > 1:
         dist.all_reduce(mse_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(mse_lowres_sum, op=dist.ReduceOp.SUM)
         dist.all_reduce(image_count, op=dist.ReduceOp.SUM)
         gathered_rows: list[list[dict[str, Any]]] = [None for _ in range(world_size)]  # type: ignore[list-item]
         dist.all_gather_object(gathered_rows, sample_rows)
@@ -261,43 +339,77 @@ def main() -> None:
             key: float(np.mean([row[key] for row in sample_rows])) if sample_rows else 0.0
             for key in ["RPA@5", "RPA@15", "RPA@30"]
         }
+        has_lowres = bool(sample_rows) and "psnr_lowres" in sample_rows[0]
+        avg_sample_mse_lowres = (
+            float(np.mean([row["mse_lowres"] for row in sample_rows])) if has_lowres else 0.0
+        )
+        avg_sample_psnr_lowres = (
+            float(np.mean([row["psnr_lowres"] for row in sample_rows])) if has_lowres else 0.0
+        )
+        # Which resolution the plain psnr belongs to, so a table of several runs cannot silently mix
+        # a 256 pixel number with a 512 pixel one.
+        render_size = int(config.model.image_tokenizer.image_size) * factor
         summary_path = os.path.join(out_dir, "metrics.txt")
         with open(summary_path, "w", encoding="utf-8") as handle:
+            handle.write(f"gs_per_pixel_sqrt: {factor}\n")
+            handle.write(f"render_size: {render_size}\n")
             handle.write(f"mse: {mse:.8f}\n")
             handle.write(f"psnr: {psnr:.4f}\n")
+            if has_lowres:
+                handle.write(f"mse_lowres: {avg_sample_mse_lowres:.8f}\n")
+                handle.write(f"psnr_lowres: {avg_sample_psnr_lowres:.4f}\n")
+                handle.write(f"lowres_size: {render_size // factor}\n")
             handle.write(f"RPA@5: {avg_rpa['RPA@5']:.6f}\n")
             handle.write(f"RPA@15: {avg_rpa['RPA@15']:.6f}\n")
             handle.write(f"RPA@30: {avg_rpa['RPA@30']:.6f}\n")
             handle.write(f"num_images: {num_images}\n")
+            if has_lowres:
+                handle.write(f"\n# {LOWRES_CAVEAT}\n")
         csv_path = os.path.join(out_dir, "summary.csv")
         with open(csv_path, "w", encoding="utf-8", newline="") as handle:
             fieldnames = ["basename", "mse", "psnr", "RPA@5", "RPA@15", "RPA@30"]
+            if has_lowres:
+                fieldnames = fieldnames[:3] + ["mse_lowres", "psnr_lowres"] + fieldnames[3:]
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
+
+            def formatted(row: Dict[str, Any]) -> Dict[str, str]:
+                out = {
+                    "basename": row["basename"],
+                    "mse": f"{row['mse']:.8f}",
+                    "psnr": f"{row['psnr']:.4f}",
+                    "RPA@5": f"{row['RPA@5']:.6f}",
+                    "RPA@15": f"{row['RPA@15']:.6f}",
+                    "RPA@30": f"{row['RPA@30']:.6f}",
+                }
+                if has_lowres:
+                    out["mse_lowres"] = f"{row['mse_lowres']:.8f}"
+                    out["psnr_lowres"] = f"{row['psnr_lowres']:.4f}"
+                return out
+
             for row in sample_rows:
-                writer.writerow(
-                    {
-                        "basename": row["basename"],
-                        "mse": f"{row['mse']:.8f}",
-                        "psnr": f"{row['psnr']:.4f}",
-                        "RPA@5": f"{row['RPA@5']:.6f}",
-                        "RPA@15": f"{row['RPA@15']:.6f}",
-                        "RPA@30": f"{row['RPA@30']:.6f}",
-                    }
-                )
+                writer.writerow(formatted(row))
             handle.write("\n")
             writer.writerow(
-                {
-                    "basename": "average",
-                    "mse": f"{avg_sample_mse:.8f}",
-                    "psnr": f"{avg_sample_psnr:.4f}",
-                    "RPA@5": f"{avg_rpa['RPA@5']:.6f}",
-                    "RPA@15": f"{avg_rpa['RPA@15']:.6f}",
-                    "RPA@30": f"{avg_rpa['RPA@30']:.6f}",
-                }
+                formatted(
+                    {
+                        "basename": "average",
+                        "mse": avg_sample_mse,
+                        "psnr": avg_sample_psnr,
+                        "mse_lowres": avg_sample_mse_lowres,
+                        "psnr_lowres": avg_sample_psnr_lowres,
+                        **avg_rpa,
+                    }
+                )
             )
         print(f"Evaluation written to {out_dir}")
-        print(f"mse={mse:.8f}, psnr={psnr:.4f}, num_images={num_images}")
+        print(f"mse={mse:.8f}, psnr={psnr:.4f} at {render_size} px, num_images={num_images}")
+        if has_lowres:
+            print(
+                f"mse_lowres={avg_sample_mse_lowres:.8f}, psnr_lowres={avg_sample_psnr_lowres:.4f} "
+                f"at {render_size // factor} px"
+            )
+            print(f"note: {LOWRES_CAVEAT}")
 
     cleanup_distributed()
 

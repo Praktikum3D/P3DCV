@@ -540,6 +540,70 @@ def test_the_evaluation_rebuilds_the_head_the_same_way(monkeypatch):
     )
 
 
+def test_score_views_is_the_expression_the_evaluation_always_used():
+    """One scoring function for both resolutions, and it has to be the old one to the bit."""
+    import evaluate
+
+    g = torch.Generator().manual_seed(4)
+    pred = torch.rand(2, 3, 3, 8, 8, generator=g)
+    target = torch.rand(2, 3, 3, 8, 8, generator=g)
+    mask = (torch.rand(2, 3, 1, 8, 8, generator=g) > 0.3).float()
+
+    b, v, c, h, w = pred.shape
+    old_masked = ((pred - target).pow(2) * mask).flatten(2).sum(2) / (
+        mask.flatten(2).sum(2) * c
+    ).clamp_min(1.0)
+    old_plain = (pred - target).pow(2).flatten(2).mean(dim=2)
+
+    assert torch.equal(evaluate.score_views(pred, target, mask), old_masked)
+    assert torch.equal(evaluate.score_views(pred, target, None), old_plain)
+
+
+def test_the_coarse_camera_scales_only_the_lengths():
+    """fx, fy, cx, cy are pixels and halve with the image; alpha and beta are shape and do not."""
+    import evaluate
+
+    fine = torch.tensor([[200.0, 200.0, 256.0, 256.0, 0.62, 1.0]])
+    coarse = evaluate.coarse_camera(fine, 2)
+    assert torch.equal(coarse[0, :4], torch.tensor([100.0, 100.0, 128.0, 128.0]))
+    assert torch.equal(coarse[0, 4:], fine[0, 4:])
+    assert torch.equal(fine, torch.tensor([[200.0, 200.0, 256.0, 256.0, 0.62, 1.0]])), "no aliasing"
+
+
+def test_the_caveat_travels_with_the_number():
+    """Whoever reads psnr_lowres later never saw the conversation it was asked for in."""
+    import evaluate
+
+    assert "averag" in evaluate.LOWRES_CAVEAT and "resampling" in evaluate.LOWRES_CAVEAT
+    source = open(
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "evaluate.py")
+    ).read()
+    written = source.index("handle.write(f\"\\n# {LOWRES_CAVEAT}\\n\")")
+    printed = source.index('print(f"note: {LOWRES_CAVEAT}")')
+    assert written < printed, "metrics.txt and the console both carry it"
+
+
+@needs_gpu
+def test_the_model_hands_over_the_coarse_target_as_well(monkeypatch):
+    """The lowres column is scored against the real coarse frame, which only the model can gather.
+
+    The target views are a random subset, and the padding to ten views happens inside the forward
+    pass, so re-deriving the subset outside it would be a second implementation of the same gather.
+    """
+    coarse_model = build(1, monkeypatch)
+    model = build(2, monkeypatch)
+    data = batch(2)
+
+    assert "target_image_lowres" not in coarse_model(batch(1))
+    result = model(data)
+    assert result.target_image_lowres.shape[-2:] == (IMAGE, IMAGE)
+    assert result.target_image.shape[-2:] == (IMAGE * 2, IMAGE * 2)
+    assert result.target_image_lowres.shape[:2] == result.target_image.shape[:2]
+    # the very views the rendering covers, taken out of the low resolution batch field
+    expected = data["image"][torch.arange(1, device="cuda")[:, None], result.target_idx]
+    assert torch.equal(result.target_image_lowres, expected)
+
+
 def test_the_evaluation_refuses_the_same_interpolation():
     """evaluate.py scores on its own copy of that branch, and it is the number the run is judged by."""
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -661,10 +725,49 @@ def test_the_fine_mask_agrees_with_the_one_the_low_resolution_run_uses(tiny_root
     assert agreement > 0.998, f"only {agreement:.4f} of the mask agrees with the u = 1 loader"
 
 
-def test_the_loader_refuses_the_fine_mode_without_the_augmentation(tiny_root):
-    """Only the resampling path reads the full resolution source, so only it can deliver image_hr."""
-    with pytest.raises(ValueError, match="camera_augmentation"):
-        aug_tests.build_dataset(tiny_root, camera_augmentation=False, gs_per_pixel_sqrt=2)
+def plain_sample(root, u, seed=5, **kwargs):
+    """A sample from the path without the camera augmentation, the one the holdout is measured on."""
+    data = aug_tests.build_dataset(root, camera_augmentation=False, gs_per_pixel_sqrt=u, **kwargs)
+    pyrandom.seed(seed)
+    return data[0]
+
+
+def test_the_plain_path_delivers_the_high_resolution_frames_too(tiny_root):
+    """Every holdout number of this project comes from this path, so it has to work at u > 1.
+
+    The two resolutions are independent LANCZOS resamples of the same stored frame on the same crop.
+    The low resolution one therefore has to be bit for bit what a u = 1 run gets, which is the whole
+    point of resampling twice instead of averaging the fine one down: measuring the finer head on
+    the holdout then changes one thing and not two.
+    """
+    one = plain_sample(tiny_root, 1)
+    two = plain_sample(tiny_root, 2)
+
+    assert "image_hr" not in one, "a u = 1 run must not pay for a second resize"
+    assert two["image_hr"].shape == (2, 3, 64, 64)
+    assert two["image"].shape == one["image"].shape == (2, 3, 32, 32)
+    assert torch.equal(two["image"], one["image"]), "the tokenizer image has to be untouched"
+    assert torch.equal(two["fxfycxcy"], one["fxfycxcy"]), "one camera, two resolutions"
+    assert "data_mask" not in two and "data_mask_hr" not in two
+
+
+def test_the_plain_path_refuses_to_invent_pixels(tiny_root):
+    """A source smaller than image_size * u has no fine image, and upsampling one would be a lie."""
+    with pytest.raises(ValueError, match="no real image"):
+        plain_sample(tiny_root, 2, image_size=512)
+
+
+def test_the_fine_frame_is_a_resample_and_not_an_upsample(tiny_root):
+    """Averaging the fine frame down has to land near the low resolution one but not on it.
+
+    Equal to the bit would mean the fine frame was built from the coarse one, far away would mean
+    the two describe different crops. The distance is the difference between two sampling densities
+    of one LANCZOS resample, which is a rounding.
+    """
+    two = plain_sample(tiny_root, 2)
+    averaged = F.avg_pool2d(two["image_hr"], 2)
+    assert not torch.equal(averaged, two["image"])
+    assert psnr(averaged, two["image"]) > 30.0
 
 
 # ---------------------------------------------------------------------------------------------------

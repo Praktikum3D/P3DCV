@@ -125,9 +125,14 @@ def test_training_and_evaluation_mask_the_same_pixels(camera_model, tile_mode):
     config = config_of(camera_model, "geer", tile_mode)
     expected = loss_render_mask(config, fxfycxcy, H, W).mean().item()
     assert training_mask_fraction(config, fxfycxcy) == pytest.approx(expected)
+    # Every mask either of the two builds has to come out of loss_render_mask and has to be handed
+    # the config, which is what carries the renderer and its tile mode. The evaluation builds two of
+    # them once the head predicts more than one Gaussian per pixel, one per scored resolution; two
+    # calls of the one function are still one convention, a call of anything else would not be.
     for source in [inspect.getsource(train.compute_loss), inspect.getsource(evaluate.main)]:
         assert "loss_render_mask(config" in source
-        assert source.count("render_mask(") == 1, "a second mask would be a second convention"
+        assert source.count("render_mask(") == source.count("loss_render_mask(config"), \
+            "a mask from anywhere else would be a second convention"
 
 
 class FakeRasterization:
