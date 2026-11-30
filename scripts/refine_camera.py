@@ -64,6 +64,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 import os
 import sys
 from contextlib import nullcontext
@@ -90,6 +91,23 @@ from training.camera_refine import (  # noqa: E402
 )
 
 FALLBACK_CONFIG = "config/erayzer_train_tartanair.yaml"
+
+
+def jsonable(history: list) -> list:
+    """The step history with NaN written as null, because NaN is not JSON.
+
+    A refinement at `--image-weight 0` does not measure the photometric term in every step and
+    records NaN for the ones it skipped (see `RefineResult`). `json.dump` would write that out as a
+    bare `NaN`, which Python reads back and a strict parser refuses, so the file would be valid
+    only for the tool that wrote it.
+    """
+    return [
+        {
+            key: (None if isinstance(value, float) and math.isnan(value) else value)
+            for key, value in row.items()
+        }
+        for row in history
+    ]
 
 
 def to_edict(value: Any) -> Any:
@@ -359,10 +377,11 @@ def main() -> None:
                     "auto_lambda": bool(args.auto_lambda),
                     "alpha_frozen_by_gate": bool(result.alpha_frozen_by_gate),
                     "hit_focal_limit": bool(result.hit_focal_limit),
-                    "history": result.history,
+                    "history": jsonable(result.history),
                 },
                 handle,
                 indent=1,
+                allow_nan=False,
             )
         print(f"Wrote {args.json}", flush=True)
 

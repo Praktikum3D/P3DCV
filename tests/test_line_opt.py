@@ -765,6 +765,32 @@ def test_a_line_only_refinement_renders_twice_and_not_once_per_step(monkeypatch)
     assert all(math.isfinite(row["image_loss"]) for row in full.history)
 
 
+def test_the_step_history_is_written_as_real_json():
+    """An unmeasured photometric term is null in the file and never a bare NaN.
+
+    `json.dump` writes NaN out as the bare token `NaN`, which Python reads back and a strict parser
+    refuses, so a history written at `--image-weight 0` would be a file only its own writer can
+    read. `allow_nan=False` in the script is the second half of this: it fails loudly rather than
+    writing one.
+    """
+    import json
+
+    from scripts.refine_camera import jsonable
+
+    history = [
+        {"step": 0.0, "image_loss": 0.5, "residual": 1e-3},
+        {"step": 1.0, "image_loss": float("nan"), "residual": 9e-4},
+    ]
+    clean = jsonable(history)
+    assert clean[0]["image_loss"] == 0.5
+    assert clean[1]["image_loss"] is None
+    text = json.dumps(clean, allow_nan=False)
+    assert "NaN" not in text
+    assert json.loads(text)[1]["image_loss"] is None
+    with pytest.raises(ValueError):
+        json.dumps(history, allow_nan=False)
+
+
 @needs_cuda
 def test_detection_runs_on_the_scene_and_stays_in_the_working_resolution():
     """`detect_scene_lines` renders bigger, detects there and hands the pixels back at 1x."""

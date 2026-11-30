@@ -629,6 +629,32 @@ def test_a_refined_run_adds_the_two_columns_and_touches_nothing_else(tmp_path, m
     assert "after the refinement" in summary and "refine 200 steps" in summary
 
 
+HORIZONTAL_CHAIN = np.array([[[480.0, 500.0], [500.0, 500.0], [520.0, 500.0]]], dtype=np.float32)
+VERTICAL_CHAIN = np.array([[[500.0, 480.0], [500.0, 500.0], [500.0, 520.0]]], dtype=np.float32)
+"""Two chains in SOURCE pixels that cannot be mistaken for one another once mapped into a view."""
+
+
+def line_source_fixture(tmp_path, monkeypatch, size=32, frames_of_sample=(0, 2)):
+    """A real dataset whose source lines are known per frame, so a gather can be read off them."""
+    data = write_tartanair_tree(tmp_path / "data_lcam_fish", "lcam_fish", 6, FISH_SIZE)
+    config = evaluate.load_config(CONFIG, [["training.num_views", str(len(frames_of_sample))]])
+    dataset = bench.build_frame_source(config, data, "lcam_fish", 45)
+    dataset.line_native_size = 0
+    sample = bench.Sample(0, tuple(frames_of_sample))
+    frames = [dataset._load_native_image(dataset.trajectories[0], i) for i in sample.frames]
+    camera = AugCamera("fisheye", 150.0)
+    images, valid, _, _ = remap_views(frames, camera, size, supersample=1)
+
+    # A different chain per source frame, which is what makes a misaligned gather visible at all.
+    chains = {sample.frames[0]: HORIZONTAL_CHAIN, sample.frames[1]: VERTICAL_CHAIN}
+    monkeypatch.setattr(
+        dataset, "_source_lines", lambda record, idx, frame, cache: (chains[idx], FISH_SIZE)
+    )
+    dataset.line_samples = HORIZONTAL_CHAIN.shape[1]
+    dataset.line_min_length = 0.0
+    return dataset, sample, frames, camera, images, valid[:1], chains, size
+
+
 def test_the_refinement_lines_are_the_source_pixels_mapped_into_the_test_camera(tmp_path, monkeypatch):
     """The lines come from the sharp source frame, placed in the view by the analytic map.
 
@@ -641,32 +667,68 @@ def test_the_refinement_lines_are_the_source_pixels_mapped_into_the_test_camera(
     """
     from training.camera_augmentation import map_fisheye_pixels
 
-    size = 32
-    data = write_tartanair_tree(tmp_path / "data_lcam_fish", "lcam_fish", 6, FISH_SIZE)
-    config = evaluate.load_config(CONFIG, [["training.num_views", "2"]])
-    dataset = bench.build_frame_source(config, data, "lcam_fish", 45)
-    sample = bench.Sample(0, (0, 2))
-    frames = [dataset._load_native_image(dataset.trajectories[0], i) for i in sample.frames]
-    camera = AugCamera("fisheye", 150.0)
-    images, valid, _, _ = remap_views(frames, camera, size, supersample=1)
-
-    # A known chain in SOURCE pixels, so that what comes back can be compared with the map itself
-    # rather than with whatever the detector happens to find on a synthetic frame.
-    chain = np.array([[[480.0, 500.0], [500.0, 500.0], [520.0, 500.0]]], dtype=np.float32)
-    monkeypatch.setattr(dataset, "_source_lines", lambda record, idx, frame, cache: (chain, FISH_SIZE))
-    dataset.line_samples = chain.shape[1]
-    dataset.line_min_length = 0.0
-
-    got = bench.source_lines(dataset, sample, frames, camera, images, valid[:1], torch.tensor([0, 1]))
-    expected, imaged = map_fisheye_pixels(chain, camera, size)
-    assert imaged.all(), "the constructed chain has to be inside this test camera"
-    assert got.shape == (2, dataset.line_max_count, chain.shape[1], 2)
-    for view in range(2):
+    dataset, sample, frames, camera, images, valid, chains, size = line_source_fixture(
+        tmp_path, monkeypatch
+    )
+    got = bench.source_lines(dataset, sample, frames, camera, images, valid, torch.tensor([0, 1]))
+    assert got.shape == (2, dataset.line_max_count, HORIZONTAL_CHAIN.shape[1], 2)
+    for view, index in enumerate(sample.frames):
+        expected, imaged = map_fisheye_pixels(chains[index], camera, size)
+        assert imaged.all(), "the constructed chain has to be inside this test camera"
         assert torch.allclose(got[view, 0], torch.from_numpy(expected[0]), atol=1e-5)
-    # And the gather really is a gather: one input view in, one set of lines out.
-    assert bench.source_lines(
-        dataset, sample, frames, camera, images, valid[:1], torch.tensor([1])
-    ).shape[0] == 1
+
+
+def test_the_lines_are_gathered_onto_the_input_views_and_not_sliced(tmp_path, monkeypatch):
+    """A non contiguous input view set has to come back in ITS order, not in the frames' order.
+
+    `training.random_split` is on in the shipped config, so the input views are a random subset of
+    the sample. A prefix slice would pass every shape check and still hand the refinement the lines
+    of one view against the images of another, which `tests/test_line_opt.py` calls the classic way
+    to build a loss that looks plausible and teaches nothing. Hence a reversed index and a check on
+    the content rather than on the shape.
+    """
+    from training.camera_augmentation import map_fisheye_pixels
+
+    dataset, sample, frames, camera, images, valid, chains, size = line_source_fixture(
+        tmp_path, monkeypatch
+    )
+    straight = bench.source_lines(dataset, sample, frames, camera, images, valid, torch.tensor([0, 1]))
+    reversed_order = bench.source_lines(
+        dataset, sample, frames, camera, images, valid, torch.tensor([1, 0])
+    )
+    assert not torch.allclose(straight[0, 0], straight[1, 0]), "the two frames must differ at all"
+    assert torch.equal(reversed_order[0], straight[1])
+    assert torch.equal(reversed_order[1], straight[0])
+
+    # And against the map itself, so that the order is right and not merely self consistent.
+    expected, _ = map_fisheye_pixels(chains[sample.frames[1]], camera, size)
+    assert torch.allclose(reversed_order[0, 0], torch.from_numpy(expected[0]), atol=1e-5)
+
+    # A single input view, which is the shape a prefix slice reproduces and the content it does not.
+    only_second = bench.source_lines(
+        dataset, sample, frames, camera, images, valid, torch.tensor([1])
+    )
+    assert only_second.shape[0] == 1
+    assert torch.equal(only_second[0], straight[1])
+
+
+def test_the_sharp_detection_cannot_be_undone_without_being_noticed(tmp_path, monkeypatch):
+    """Both halves of "from the sharp source frames" are checked, not assumed.
+
+    Dropping either setting in `main` leaves a run that detects at the loader's 512 pixel training
+    compromise, or reads a cache built at one, while `summary.txt` goes on saying the lines came
+    from the source frames. That is a silent change of what is being measured, so it is refused.
+    """
+    dataset, sample, frames, camera, images, valid, _, _ = line_source_fixture(tmp_path, monkeypatch)
+
+    dataset.line_native_size = 512
+    with pytest.raises(RuntimeError, match="resize it to 512"):
+        bench.source_lines(dataset, sample, frames, camera, images, valid, torch.tensor([0, 1]))
+
+    dataset.line_native_size = 0
+    dataset.line_cache_dir = "/some/cache"
+    with pytest.raises(RuntimeError, match="line cache is configured"):
+        bench.source_lines(dataset, sample, frames, camera, images, valid, torch.tensor([0, 1]))
 
 
 def test_the_source_detection_runs_once_per_frame_and_not_once_per_camera():
@@ -693,8 +755,8 @@ def test_samples_without_a_single_line_are_counted_and_not_hidden():
     """A refinement with no lines did not run, and an unchanged number must not read as a result."""
     camera = AugCamera("fisheye", 195.0)
     records = [
-        dict(sample_record(190.0), fov_refined=193.0, refine_lines=11),
-        dict(sample_record(190.0), fov_refined=190.0, refine_lines=0),
+        dict(sample_record(190.0), fov_refined=193.0, refine_lines=11, refine_hit_limit=0),
+        dict(sample_record(190.0), fov_refined=190.0, refine_lines=0, refine_hit_limit=0),
     ]
     row = bench.summarise_camera(camera, "fisheye_195", records)
     assert row["n_refine_lined"] == 1
@@ -707,10 +769,113 @@ def test_samples_without_a_single_line_are_counted_and_not_hidden():
     assert "1 of 2" in text, "and per camera as well, not only as a total"
 
 
+def test_samples_pinned_at_the_focal_length_limit_are_counted_too():
+    """A focal length held at the trust region stopped there, it did not converge there.
+
+    `DEFAULT_LOG_F_LIMIT` lets the focal length move by a factor e at most, which a narrow pinhole
+    can run into. Without this count the table cannot tell a refinement that settled from one that
+    is sitting against the boundary, and the two mean opposite things.
+    """
+    camera = AugCamera("pinhole", 60.0)
+    records = [
+        dict(sample_record(70.0), fov_refined=66.0, refine_lines=9, refine_hit_limit=1),
+        dict(sample_record(70.0), fov_refined=61.0, refine_lines=9, refine_hit_limit=0),
+    ]
+    row = bench.summarise_camera(camera, "pinhole_060", records)
+    assert row["n_refine_limited"] == 1
+    text = bench.summary_text([row], {"checkpoint": "none"}, None)
+    assert "at the limit" in text
+    assert "samples that ended at the focal length trust region 1 of 2" in text
+
+
+def test_a_count_the_run_did_not_record_is_reported_as_unknown():
+    """The coverage block must never flatter itself by assuming the full sample count."""
+    camera = AugCamera("fisheye", 195.0)
+    row = bench.summarise_camera(camera, "fisheye_195", [dict(sample_record(190.0), fov_refined=193.0)])
+    row.pop("n_refine_lined")
+    row.pop("n_refine_limited")
+    assert bench._count(row, "n_refine_lined") == "?"
+    assert bench._total([row], "n_refine_limited") == "?"
+    text = bench.summary_text([row], {"checkpoint": "none"}, None)
+    assert "samples the refinement had lines on ? of 1" in text
+    assert "? of 1" in text and "1 of 1" not in text
+
+
 def test_a_refinement_without_cuda_says_why_instead_of_failing_inside_the_renderer():
     result = edict(fxfycxcy=torch.zeros(4, 4), image=torch.zeros(1, 4, 3, 8, 8))
     with pytest.raises(RuntimeError, match="CUDA only"):
         bench.refine_prediction(result, "pinhole", edict(), steps=0, image_weight=0.0)
+
+
+def test_the_refinement_settings_reach_the_refinement_and_the_report(tmp_path, monkeypatch):
+    """Every knob of `--refine` arrives, and the header states what was really done, not what was asked.
+
+    The detection resolution in particular is read back from the detections themselves: a report
+    that says "the source frames" while a setting quietly moved the detection to 512 pixels would
+    be the one sentence a reader of this table relies on and the one that is wrong.
+    """
+    seen = {}
+
+    def fake_refine(result, camera_model, config, **kwargs):
+        seen.update(kwargs)
+        fov, _ = bench.predicted_camera(result.fxfycxcy, camera_model)
+        return fov, bench.RefineResult(
+            fxfycxcy=torch.zeros(1, 4), initial_fxfycxcy=torch.zeros(1, 4),
+            camera_model=camera_model, history=[], num_lines=4, hit_focal_limit=True,
+        )
+
+    monkeypatch.setattr(bench, "refine_prediction", fake_refine)
+    out_dir, _ = run_benchmark(
+        tmp_path, monkeypatch,
+        extra=("--refine", "--refine-steps", "7", "--refine-image-weight", "0.25",
+               "--refine-log-f-limit", "0.5", "--cameras", "fisheye_150"),
+    )
+    assert seen["steps"] == 7
+    assert seen["image_weight"] == pytest.approx(0.25)
+    assert seen["log_f_limit"] == pytest.approx(0.5)
+    assert seen["line_pixels"] is not None, "the remap set feeds its own lines in"
+
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    assert "7 steps, image weight 0.25, focal length limit 0.5" in summary
+    assert f"lines from the source frames at {FISH_SIZE} px" in summary
+    assert "samples that ended at the focal length trust region 1 of 1" in summary
+
+
+def test_a_line_cache_from_training_does_not_reach_the_refinement(tmp_path, monkeypatch):
+    """A run config that carries a training line cache must not quietly supply the lines.
+
+    The cache holds what was detected at the training resolution, and reading it would undo the
+    full resolution detection without changing a word of the report. `main` therefore clears the
+    setting; if it stopped doing so, `source_lines` would refuse and this run would fail.
+    """
+    monkeypatch.setattr(bench, "refine_prediction", lambda *a, **k: (
+        180.0, bench.RefineResult(fxfycxcy=torch.zeros(1, 4), initial_fxfycxcy=torch.zeros(1, 4),
+                                  camera_model="ucm", history=[], num_lines=3)
+    ))
+    out_dir, _ = run_benchmark(
+        tmp_path, monkeypatch,
+        extra=("--refine", "--cameras", "fisheye_150", "-s", "dataset.line_cache_dir", "/no/such/cache"),
+    )
+    assert float(read_rows(out_dir)[0]["fov_pred_refined"]) == pytest.approx(180.0)
+
+
+def test_the_front_set_says_that_its_lines_are_not_the_real_ones(tmp_path, monkeypatch):
+    """There is no sharp source frame to map from there, so a result is not a verdict."""
+
+    def fake_refine(result, camera_model, config, **kwargs):
+        assert kwargs["line_pixels"] is None, "nothing to hand in without a source frame"
+        fov, _ = bench.predicted_camera(result.fxfycxcy, camera_model)
+        return fov, bench.RefineResult(
+            fxfycxcy=torch.zeros(1, 4), initial_fxfycxcy=torch.zeros(1, 4),
+            camera_model=camera_model, history=[], num_lines=2,
+        )
+
+    monkeypatch.setattr(bench, "refine_prediction", fake_refine)
+    out_dir, _ = run_benchmark(
+        tmp_path, monkeypatch, camera_model="pinhole", camera_set="front", extra=("--refine",)
+    )
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    assert "renders of the input views, so a result here is not a verdict" in summary
 
 
 def refine_config(scene):
@@ -777,6 +942,30 @@ def test_a_refinement_of_zero_steps_reports_the_prediction_unchanged():
     assert outcome.num_lines > 0, "the lines handed in have to be the ones it used"
     assert after == before, "a refinement of zero steps may not move the reported camera at all"
     assert len(outcome.history) == 1
+
+
+@needs_cuda
+def test_the_focal_length_trust_region_is_passed_on_and_reported():
+    """A refinement stopped at the boundary has to come back saying so.
+
+    With the limit left at its default this perturbation is nowhere near it, and with a tight one
+    the very same run ends pinned. The flag is the only thing that tells the two apart in the
+    report, so the benchmark has to hand the setting down and read the flag back.
+    """
+    from test_line_opt import tiny_scene
+
+    scene = tiny_scene(views=2, size=32, camera_model="fisheye")
+    result = fake_result(scene, factor=1.3)
+    _, loose = bench.refine_prediction(
+        result, "fisheye", refine_config(scene), steps=20, image_weight=1.0, detect_size=0
+    )
+    assert not loose.hit_focal_limit, "a factor 1.3 is far inside the default trust region"
+    _, tight = bench.refine_prediction(
+        result, "fisheye", refine_config(scene), steps=20, image_weight=1.0, detect_size=0,
+        log_f_limit=0.01,
+    )
+    assert tight.hit_focal_limit, "the tight limit has to be reached and reported"
+    assert "trust region" in tight.summary()
 
 
 @needs_cuda

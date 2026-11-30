@@ -19,8 +19,9 @@
 #   * front: the real image_lcam_front.zip of $ENV_NAME as it is, a 90 degree pinhole.
 #
 # REFINE=1 switches on the per scene camera refinement before the scoring, which adds the columns
-# fov_pred_refined and fov_err_refined to cameras.csv. REFINE_STEPS and REFINE_IMAGE_WEIGHT override
-# its two settings; without REFINE nothing about it runs and the output is the usual one.
+# fov_pred_refined and fov_err_refined to cameras.csv. REFINE_STEPS, REFINE_IMAGE_WEIGHT and
+# REFINE_LOG_F_LIMIT override its settings; without REFINE nothing about it runs and the output is
+# the usual one.
 #
 # IMAGE picks the container image and defaults to the shared one, see slurm/common.sh.
 # Everything after the script name is passed on to camera_benchmark.py.
@@ -91,6 +92,7 @@ if [[ -n "${REFINE:-}" && "$REFINE" != "0" ]]; then
     BENCH_ARGS+=(--refine)
     if [[ -n "${REFINE_STEPS:-}" ]]; then BENCH_ARGS+=(--refine-steps "$REFINE_STEPS"); fi
     if [[ -n "${REFINE_IMAGE_WEIGHT:-}" ]]; then BENCH_ARGS+=(--refine-image-weight "$REFINE_IMAGE_WEIGHT"); fi
+    if [[ -n "${REFINE_LOG_F_LIMIT:-}" ]]; then BENCH_ARGS+=(--refine-log-f-limit "$REFINE_LOG_F_LIMIT"); fi
 fi
 # Camera settings of the released checkpoint, which has no run config to read them from.
 if [[ -n "${CAMERA_MODEL:-}" ]]; then BENCH_ARGS+=(-s model.camera_model "$CAMERA_MODEL"); fi

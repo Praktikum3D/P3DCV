@@ -72,6 +72,7 @@ from training.camera_augmentation import (  # noqa: E402
 )
 from training.camera_refine import (  # noqa: E402
     DEFAULT_DETECT_SIZE,
+    DEFAULT_LOG_F_LIMIT,
     DEFAULT_STEPS,
     RefineResult,
     RefineScene,
@@ -237,13 +238,19 @@ class SourceLineCache:
     def __init__(self, inner) -> None:
         self.inner = inner
         self.store: Dict[Tuple[object, object, object], Tuple[np.ndarray, int]] = {}
+        # The resolutions the detections actually came back in, so the report can state the one
+        # thing that decides their worth instead of assuming it, see `source_lines`.
+        self.sizes: set = set()
 
     def __call__(self, record, frame_idx, frame, cache):
         if record is None or frame_idx is None:
-            return self.inner(record, frame_idx, frame, cache)
+            found = self.inner(record, frame_idx, frame, cache)
+            self.sizes.add(int(found[1]))
+            return found
         key = (record.archive_path, record.name, int(frame_idx))
         if key not in self.store:
             self.store[key] = self.inner(record, frame_idx, frame, cache)
+        self.sizes.add(int(self.store[key][1]))
         return self.store[key]
 
 
@@ -262,11 +269,31 @@ def source_lines(dataset, sample: Sample, frames, camera: AugCamera, images, val
     point this model sits at is LOWER than at the true camera, and its gradient pushes the field of
     view away from the truth. A refinement fed from there would measure the blur of a
     reconstruction and not the camera, and would most likely report that refinement does not help.
+
+    The two settings that make it the sharp path are checked rather than assumed, because deleting
+    either one leaves a run that still says "lines from the source frames" in its report while
+    quietly detecting at the loader's training compromise of 512 pixels or reading a cache built at
+    one. `main` sets both; this is what stops that from being silently undone.
     """
+    if int(getattr(dataset, "line_native_size", 0)) != 0:
+        raise RuntimeError(
+            f"the refinement detects on the full source frame, but the dataset is set to resize it "
+            f"to {dataset.line_native_size} px first. See DEFAULT_LINE_NATIVE_SIZE for why that "
+            "resolution decides whether the residual points towards the true camera or away."
+        )
+    if getattr(dataset, "line_cache_dir", None):
+        raise RuntimeError(
+            "a line cache is configured, and its lines carry the resolution the cache was built "
+            "with, which would undo the full resolution detection without changing the report."
+        )
     record = dataset.trajectories[sample.trajectory]
     views = int(images.shape[0])
     data_mask = None if valid is None else valid.expand(views, -1, -1, -1).cpu()
     found = dataset._detect_lines_on_source(images, data_mask, frames, camera, record, sample.frames)
+    # The gather, and it has to be a gather: with `training.random_split` the input views are a
+    # random, non contiguous subset, so a prefix slice would line up the lines of one view with the
+    # images of another. That is the failure `tests/test_line_opt.py` calls the classic way to build
+    # a loss that looks plausible and teaches nothing.
     return found["line_pixels"][input_idx.detach().cpu()]
 
 
@@ -277,6 +304,7 @@ def refine_prediction(
     *,
     steps: int,
     image_weight: float,
+    log_f_limit: float = DEFAULT_LOG_F_LIMIT,
     line_pixels: Optional[torch.Tensor] = None,
     detect_size: int = DEFAULT_DETECT_SIZE,
     name: str = "",
@@ -317,6 +345,7 @@ def refine_prediction(
         line_pixels=line_pixels,
         steps=int(steps),
         image_weight=float(image_weight),
+        log_f_limit=float(log_f_limit),
         progress=None,
     )
 
@@ -479,6 +508,22 @@ def _finite(values: Sequence[Optional[float]]) -> List[float]:
     return [float(v) for v in values if v is not None and math.isfinite(v)]
 
 
+def _count(row: Dict[str, object], key: str) -> str:
+    """A per camera count of a refinement, or a question mark when the run did not record it.
+
+    Never the sample count as a stand in. The block these feed is there to say how much of the
+    refinement really happened, so a missing number has to look missing.
+    """
+    value = row.get(key)
+    return "?" if value is None else str(int(value))
+
+
+def _total(rows: Sequence[Dict[str, object]], key: str) -> str:
+    """The same over every row, and unknown as soon as one row did not record it."""
+    values = [row.get(key) for row in rows]
+    return "?" if any(value is None for value in values) else str(sum(int(v) for v in values))
+
+
 def _mean(values: Sequence[Optional[float]]) -> float:
     finite = _finite(values)
     return float(np.mean(finite)) if finite else float("nan")
@@ -528,9 +573,11 @@ def summarise_camera(camera: AugCamera, name: str, records: List[Dict[str, float
     if any(value is not None for value in fov_refined):
         row["fov_pred_refined"] = _mean(fov_refined)
         row["fov_err_refined"] = _mean([abs(value - fov_true) for value in _finite(fov_refined)])
-        # Not a CSV column, a number `summary_text` needs: how many samples the refinement had any
-        # line to work with. On the rest it could not move the camera and did not try.
+        # Not CSV columns, numbers `summary_text` needs: how many samples the refinement had any
+        # line to work with (on the rest it could not move the camera and did not try), and how
+        # many ended up pinned at the focal length trust region instead of converging.
         row["n_refine_lined"] = sum(1 for r in records if int(r.get("refine_lines", 0)) > 0)
+        row["n_refine_limited"] = sum(1 for r in records if int(r.get("refine_hit_limit", 0)))
     return row
 
 
@@ -626,14 +673,18 @@ def summary_text(
         lines.append("after the refinement, gain positive means the refinement helped")
         lines.append(
             f"{'camera':<18}{'fov_err':>9}{'fov_err_refined':>17}{'gain':>9}{'with lines':>12}"
+            f"{'at the limit':>14}"
         )
         for row in refined:
-            counted = f"{int(row.get('n_refine_lined', row['n_samples']))} of {int(row['n_samples'])}"
+            # A missing count is reported as unknown and never as full coverage: this block exists
+            # to stop the refinement looking better supported than it was.
+            counted = f"{_count(row, 'n_refine_lined')} of {int(row['n_samples'])}"
+            limited = f"{_count(row, 'n_refine_limited')} of {int(row['n_samples'])}"
             lines.append(
                 f"{row['camera']:<18}{float(row['fov_err']):>9.2f}"
                 f"{float(row['fov_err_refined']):>17.2f}"
                 f"{float(row['fov_err']) - float(row['fov_err_refined']):>9.2f}"
-                f"{counted:>12}"
+                f"{counted:>12}{limited:>14}"
             )
         mean_refined = _mean([float(row["fov_err_refined"]) for row in refined])
         lines.append(
@@ -642,11 +693,16 @@ def summary_text(
         )
         # The honest reading of the line above: a refinement with no lines did not run, and a row of
         # unchanged numbers means "never started" and not "tried and failed".
-        lined = sum(int(row.get("n_refine_lined", row["n_samples"])) for row in refined)
         total_samples = sum(int(row["n_samples"]) for row in refined)
         lines.append(
-            f"samples the refinement had lines on {lined} of {total_samples}"
-            + ("" if lined == total_samples else ", the rest were left at the prediction")
+            f"samples the refinement had lines on {_total(refined, 'n_refine_lined')} "
+            f"of {total_samples}, left at the prediction otherwise"
+        )
+        # And the other way a number can be a boundary rather than an answer: a focal length held
+        # at the trust region did not converge there, it stopped there.
+        lines.append(
+            f"samples that ended at the focal length trust region "
+            f"{_total(refined, 'n_refine_limited')} of {total_samples}"
         )
 
     unstable = unstable_rows(rows)
@@ -879,6 +935,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="Adam steps of the refinement, 0 for the null operation")
     parser.add_argument("--refine-image-weight", type=float, default=REFINE_IMAGE_WEIGHT,
                         help="weight of the photometric term, see REFINE_IMAGE_WEIGHT")
+    parser.add_argument("--refine-log-f-limit", type=float, default=DEFAULT_LOG_F_LIMIT,
+                        help="trust region on the focal length in log units, 0 to switch it off; "
+                             "the summary counts the samples that ended up pinned at it, because a "
+                             "camera held at the boundary has not converged and must not be read "
+                             "as one that did")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--set", "-s", action="append", nargs=2, default=[], metavar=("KEY", "VALUE"))
     return parser.parse_args(argv)
@@ -935,6 +996,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         # setting for a per scene refinement: it runs on a handful of frames and can afford it,
         # unlike a training step. The memo below is what keeps that affordable across 15 cameras.
         dataset.line_native_size = 0
+        # A cache built during training holds lines at the training resolution, and reading them
+        # would undo the line above without changing a word of the report. Detecting again costs a
+        # few seconds per sample, which a benchmark can pay and a training step cannot.
+        dataset.line_cache_dir = None
         dataset._source_lines = SourceLineCache(dataset._source_lines)
 
     for sample_number, sample in enumerate(samples):
@@ -977,6 +1042,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     config,
                     steps=args.refine_steps,
                     image_weight=args.refine_image_weight,
+                    log_f_limit=args.refine_log_f_limit,
                     line_pixels=(
                         source_lines(dataset, sample, frames, camera, images, valid,
                                      result.input_idx[0])
@@ -987,11 +1053,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 records[name][-1]["fov_refined"] = fov_refined
                 # Counted, not only printed: a sample with no lines was not refined at all, and a
                 # table of unchanged cameras would otherwise read as "refinement does not help".
+                # The trust region is the same kind of trap from the other side, a camera stopped
+                # at the boundary rather than one that converged there, so it is carried too.
                 records[name][-1]["refine_lines"] = outcome.num_lines
+                records[name][-1]["refine_hit_limit"] = int(outcome.hit_focal_limit)
                 refine_seconds.append(time.perf_counter() - started)
                 extra = (
                     f" refined {fov_refined:7.2f} ({outcome.num_lines} lines, "
-                    f"{refine_seconds[-1]:.1f} s)"
+                    f"{refine_seconds[-1]:.1f} s"
+                    + (", at the focal length limit)" if outcome.hit_focal_limit else ")")
                 )
             print(
                 f"[{sample_number + 1}/{len(samples)}] {name:<18} "
@@ -1015,9 +1085,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "source": f"{source_camera} at {FISH_FOV_DEG} deg" if remap else source_camera,
     }
     if args.refine:
+        # The detection resolution is read back from what the detections actually came in at,
+        # rather than from the setting that was asked for, because it is the number that decides
+        # whether the plumb lines carry any signal at all.
+        sizes = sorted(getattr(dataset._source_lines, "sizes", set())) if remap else []
+        lines_from = (
+            f"the source frames at {', '.join(str(s) for s in sizes) or 'no'} px"
+            if remap
+            else "renders of the input views, so a result here is not a verdict on the refinement"
+        )
         header["refine"] = (
-            f"{args.refine_steps} steps, image weight {args.refine_image_weight}, lines from "
-            f"{'the source frames' if remap else 'renders of the input views'}, "
+            f"{args.refine_steps} steps, image weight {args.refine_image_weight}, "
+            f"focal length limit {args.refine_log_f_limit}, lines from {lines_from}, "
             f"{float(np.mean(refine_seconds)) if refine_seconds else float('nan'):.1f} s per sample"
         )
     text = summary_text(
