@@ -486,6 +486,10 @@ class ERayZer(nn.Module):
         # Put the children of a pixel on the local tangent plane of the surface rather than on a
         # sphere of their parent's range, see tangent_plane_depth_offset. Off by default: it changes
         # where every Gaussian of a fine model sits, so a run has to ask for it.
+        # Render the INPUT views as well as the target views, so an evaluation can score the two
+        # groups apart. Off by default: it is a second render of the whole scene and only a
+        # diagnosis wants it.
+        self.render_input_views = bool(self.config.model.get("render_input_views", False))
         self.tile_tangent_depth = bool(self.config.model.get("tile_tangent_depth", False))
         self.tile_tangent_max_step = float(
             self.config.model.get("tile_tangent_max_step", DEFAULT_TANGENT_MAX_STEP)
@@ -1021,6 +1025,40 @@ class ERayZer(nn.Module):
             # fine resolution can be repeated at the coarse one against the real coarse frame rather
             # than against a resampling of the fine one. Only the subset gather, no extra work.
             result.target_image_lowres = image_data_all[batch_idx, target_idx]
+
+        if self.render_input_views:
+            # The INPUT views, rendered from the frozen scene, which is the one measurement that
+            # separates the two reasons a reconstruction can be blurry. The Gaussians are pixel
+            # aligned to these very views, so this asks whether the model can reproduce what it was
+            # SHOWN. Blurry here means the blur is already in the representation, a matter of
+            # resolution or capacity; sharp here and blurry on the target views means the geometry
+            # does not carry it across, which is a different problem with a different fix.
+            #
+            # It is a second render of the whole scene, so it is off unless a run asks for it, and
+            # nothing in training does.
+            fxfycxcy_input_px = fxfycxcy_input.clone()
+            if normalized:
+                fxfycxcy_input_px[..., 0] *= width
+                fxfycxcy_input_px[..., 1] *= height
+                fxfycxcy_input_px[..., 2] *= width
+                fxfycxcy_input_px[..., 3] *= height
+            result.render_input = self.renderer(
+                xyz,
+                features,
+                scaling,
+                rotation,
+                opacity,
+                height,
+                width,
+                C2W=c2w_input,
+                fxfycxcy=fxfycxcy_input_px,
+            ).render
+            result.fxfycxcy_input_px = fxfycxcy_input_px
+            result.input_image = image_hr_all[batch_idx, input_idx]
+            if u > 1:
+                result.input_image_lowres = image_data_all[batch_idx, input_idx]
+            if data_mask_input is not None:
+                result.input_data_mask = data_mask_input
 
         if data_mask_target is not None:
             # The target views are a random subset of all views, so the loss cannot use the batch

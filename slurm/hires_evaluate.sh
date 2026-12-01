@@ -69,6 +69,12 @@ EVAL_ARGS=(
     -s training.resume_ckpt none
     -s training.num_workers "${NUM_WORKERS:-4}"
 )
+# RENDER_INPUT_VIEWS=1 also renders and scores the INPUT views, adding psnr_input, ssim_input and
+# the gap to psnr. It costs a second render of the whole scene and answers where the blur is: in the
+# representation, or in carrying it to a viewpoint the Gaussians were not built on.
+if [[ -n "${RENDER_INPUT_VIEWS:-}" && "$RENDER_INPUT_VIEWS" != "0" ]]; then
+    EVAL_ARGS+=(-s model.render_input_views true)
+fi
 # The fly through costs six times the frames that are scored and no metric reads it, so it is off.
 # RENDER_VIDEO=1 brings it back for a run that wants to look at one.
 if [[ -n "${RENDER_VIDEO:-}" && "$RENDER_VIDEO" != "0" ]]; then

@@ -146,6 +146,18 @@ LOWRES_CAVEAT_RESAMPLED_TARGET = (
 )
 
 
+INPUT_VIEW_NOTE = (
+    "psnr_input scores the INPUT views, the ones the Gaussians are pixel aligned to, so it asks "
+    "whether the model can reproduce what it was shown rather than predict what it was not. It is "
+    "an easier question by construction and its value alone means little; the gap to psnr is the "
+    "diagnosis. A small gap means both groups are equally blurry and the limit is the "
+    "representation, its resolution or its capacity. A large gap means the detail is in the scene "
+    "and the geometry does not carry it to a new viewpoint, which is a different problem with a "
+    "different fix."
+)
+"""Why psnr_input is only meaningful next to psnr, written where the number is read."""
+
+
 def lowres_caveat(config: edict) -> str:
     """How psnr_lowres differs from an old number, for THIS run's data path.
 
@@ -363,6 +375,43 @@ def main() -> None:
                 ssim_lowres_per_image = score_ssim(pred_lowres, coarse_target, mask_lowres)
                 mse_lowres_sum += mse_lowres_per_image.sum()
 
+            # The INPUT views, scored the same way on their own cameras. This is the number that
+            # says WHERE the blur is: the Gaussians are pixel aligned to these views, so a blurry
+            # input view means the representation itself cannot hold the detail, while a sharp
+            # input view next to a blurry target view means the detail exists and the geometry
+            # does not carry it to a new viewpoint. See model.render_input_views.
+            input_scores = None
+            if result.get("render_input") is not None:
+                input_pred = result.render_input.clamp(0, 1)
+                ib, iv = input_pred.shape[:2]
+                input_target = result.input_image.to(input_pred).clamp(0, 1)
+                input_mask = None
+                if camera_model != "pinhole":
+                    input_camera = result.fxfycxcy_input_px.float().reshape(ib * iv, -1)
+                    input_mask = loss_render_mask(config, input_camera, h, w)
+                    input_mask = input_mask.reshape(ib, iv, 1, h, w).to(input_pred.dtype)
+                if result.get("input_data_mask") is not None:
+                    data_mask_in = result.input_data_mask.to(input_pred)
+                    input_mask = data_mask_in if input_mask is None else input_mask * data_mask_in
+                input_mse = score_views(input_pred, input_target, input_mask)
+                input_scores = {
+                    "psnr_input": -10.0 * torch.log10(input_mse.clamp_min(1e-8)),
+                    "ssim_input": score_ssim(input_pred, input_target, input_mask),
+                }
+                if factor > 1 and result.get("input_image_lowres") is not None:
+                    down = F.avg_pool2d(
+                        input_pred.reshape(ib * iv, c, h, w), factor
+                    ).reshape(ib, iv, c, h // factor, w // factor)
+                    low_target = result.input_image_lowres.to(down).clamp(0, 1)
+                    low_mask = None
+                    if input_mask is not None:
+                        low_mask = F.avg_pool2d(
+                            input_mask.reshape(ib * iv, 1, h, w), factor
+                        ).reshape(ib, iv, 1, h // factor, w // factor)
+                    low_mse = score_views(down, low_target, low_mask)
+                    input_scores["psnr_input_lowres"] = -10.0 * torch.log10(low_mse.clamp_min(1e-8))
+                    input_scores["ssim_input_lowres"] = score_ssim(down, low_target, low_mask)
+
             for sample_idx in range(pred.shape[0]):
                 scene_id = int(batch["index"][sample_idx, 0, 1].detach().cpu().item())
                 sample_mse = float(mse_per_image[sample_idx].mean().detach().cpu().item())
@@ -387,6 +436,9 @@ def main() -> None:
                     row["ssim_lowres"] = float(
                         ssim_lowres_per_image[sample_idx].mean().detach().cpu().item()
                     )
+                if input_scores is not None:
+                    for key, values in input_scores.items():
+                        row[key] = float(values[sample_idx].mean().detach().cpu().item())
                 sample_rows.append(row)
 
             if rank == 0 and batch_idx < save_examples:
@@ -437,6 +489,14 @@ def main() -> None:
         avg_sample_ssim_lowres = (
             float(np.mean([row["ssim_lowres"] for row in sample_rows])) if has_lowres else 0.0
         )
+        # Whatever the input view scoring produced, averaged the same way as everything else. The
+        # keys are whatever ERayZer put there, so the coarse pair appears only when it exists.
+        input_keys = [
+            key
+            for key in ("psnr_input", "ssim_input", "psnr_input_lowres", "ssim_input_lowres")
+            if sample_rows and key in sample_rows[0]
+        ]
+        input_means = {key: float(np.mean([row[key] for row in sample_rows])) for key in input_keys}
         # Which resolution the plain psnr belongs to, so a table of several runs cannot silently mix
         # a 256 pixel number with a 512 pixel one.
         render_size = int(config.model.image_tokenizer.image_size) * factor
@@ -459,6 +519,13 @@ def main() -> None:
                 handle.write(f"psnr_lowres: {avg_sample_psnr_lowres:.4f}\n")
                 handle.write(f"ssim_lowres: {avg_sample_ssim_lowres:.4f}\n")
                 handle.write(f"lowres_size: {render_size // factor}\n")
+            for key in input_keys:
+                handle.write(f"{key}: {input_means[key]:.4f}\n")
+            if "psnr_input" in input_means:
+                # The number the diagnosis is for: how much is lost going from a view the Gaussians
+                # were built on to a view they were not.
+                handle.write(f"psnr_novel_view_cost: {input_means['psnr_input'] - psnr:.4f}\n")
+                handle.write(f"# {INPUT_VIEW_NOTE}\n")
             handle.write(f"RPA@5: {avg_rpa['RPA@5']:.6f}\n")
             handle.write(f"RPA@15: {avg_rpa['RPA@15']:.6f}\n")
             handle.write(f"RPA@30: {avg_rpa['RPA@30']:.6f}\n")
@@ -472,6 +539,7 @@ def main() -> None:
                 fieldnames = (
                     fieldnames[:4] + ["mse_lowres", "psnr_lowres", "ssim_lowres"] + fieldnames[4:]
                 )
+            fieldnames = fieldnames[:-3] + input_keys + fieldnames[-3:]
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
 
@@ -489,6 +557,8 @@ def main() -> None:
                     out["mse_lowres"] = f"{row['mse_lowres']:.8f}"
                     out["psnr_lowres"] = f"{row['psnr_lowres']:.4f}"
                     out["ssim_lowres"] = f"{row['ssim_lowres']:.4f}"
+                for key in input_keys:
+                    out[key] = f"{row[key]:.4f}"
                 return out
 
             for row in sample_rows:
@@ -504,6 +574,7 @@ def main() -> None:
                         "mse_lowres": avg_sample_mse_lowres,
                         "psnr_lowres": avg_sample_psnr_lowres,
                         "ssim_lowres": avg_sample_ssim_lowres,
+                        **input_means,
                         **avg_rpa,
                     }
                 )
@@ -519,6 +590,22 @@ def main() -> None:
                 f"ssim_lowres={avg_sample_ssim_lowres:.4f} at {render_size // factor} px"
             )
             print(f"note: {lowres_caveat(config)}")
+        if "psnr_input" in input_means:
+            print(
+                f"input views: psnr_input={input_means['psnr_input']:.4f}, "
+                f"ssim_input={input_means['ssim_input']:.4f}"
+                + (
+                    f", psnr_input_lowres={input_means['psnr_input_lowres']:.4f}, "
+                    f"ssim_input_lowres={input_means['ssim_input_lowres']:.4f}"
+                    if "psnr_input_lowres" in input_means
+                    else ""
+                )
+            )
+            print(
+                f"novel view cost: {input_means['psnr_input'] - psnr:+.4f} dB from the views the "
+                "Gaussians were built on to the views they were not"
+            )
+            print(f"note: {INPUT_VIEW_NOTE}")
 
     cleanup_distributed()
 

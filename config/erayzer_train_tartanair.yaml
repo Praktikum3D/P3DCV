@@ -71,6 +71,13 @@ model:
   # an edge, where a tangent plane is meaningless and the children stay put; tile_tangent_max_offset
   # caps the move at that many lateral spacings between two children. Switch it on for one
   # measurement with -s model.tile_tangent_depth true.
+  # render_input_views renders the INPUT views as well as the target views, so an evaluation can
+  # score the two groups apart: psnr_input next to psnr, and the gap between them. The Gaussians
+  # are pixel aligned to the input views, so a blurry input view means the representation cannot
+  # hold the detail while a sharp one next to a blurry target view means the geometry does not
+  # carry it. It is a second render of the whole scene, so it is off and only a diagnosis asks for
+  # it: -s model.render_input_views true, or RENDER_INPUT_VIEWS=1 on slurm/hires_evaluate.sh.
+  # render_input_views: false
   # tile_tangent_depth: false
   # tile_tangent_max_step: 0.05
   # tile_tangent_max_offset: 2.0

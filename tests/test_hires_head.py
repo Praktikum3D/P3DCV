@@ -399,6 +399,170 @@ def test_the_antialias_split_keeps_its_control_free_of_the_finer_head():
     assert source.count("loss_render_mask(") == 1
 
 
+# ---------------------------------------------------------------------------------------------------
+# 9. the input views scored apart from the target views
+#
+# The one measurement that separates the two reasons a reconstruction can be blurry. The Gaussians
+# are pixel aligned to the input views, so a blurry input view means the representation cannot hold
+# the detail; a sharp input view next to a blurry target view means the geometry does not carry it.
+
+
+@needs_gpu
+def test_rendering_the_input_views_is_off_by_default(monkeypatch):
+    """A second render of the whole scene, so nothing in training may pay for it."""
+    model = build(1, monkeypatch, views=4)
+    assert model.render_input_views is False
+    result = model(batch(1, views=4))
+    for key in ("render_input", "input_image", "input_data_mask", "fxfycxcy_input_px"):
+        assert result.get(key) is None, key
+
+
+@needs_gpu
+@pytest.mark.parametrize("u", [1, 2])
+def test_the_input_render_uses_the_input_cameras_and_the_input_frames(u, monkeypatch):
+    """The correctness that decides whether the number means anything at all.
+
+    Scoring the input IMAGES against a rendering taken from the TARGET cameras would still produce
+    a plausible looking psnr, and it would be a measurement of nothing. So the rendering is checked
+    against an independent one built from the frozen scene with the input poses, and the target it
+    is scored against is checked to be the input frames and not the target frames.
+    """
+    # Ten views, the count the real config uses, so ERayZer does not pad the batch up to ten by
+    # repeating the last view. With padding the view indices address the PADDED tensors and a
+    # gather against the raw batch would run off the end.
+    model = build(u, monkeypatch, views=10, inputs=5, render_input_views=True)
+    model.config.evaluation = {"checkpoint_path": "", "out_dir": ""}  # so gaussians[0] exists
+    data = batch(u, views=10)
+    with torch.no_grad():
+        result = model(data)
+
+    size = IMAGE * u
+    assert result.render_input.shape[-2:] == (size, size)
+    assert result.render_input.shape[1] == result.input_idx.shape[1], "one render per input view"
+
+    # the target of the input score is the INPUT frames, gathered the same way the model gathers
+    rows = torch.arange(1, device="cuda")[:, None]
+    expected = data["image_hr" if u > 1 else "image"][rows, result.input_idx]
+    assert torch.equal(result.input_image, expected)
+    if u > 1:
+        assert torch.equal(result.input_image_lowres, data["image"][rows, result.input_idx])
+        assert result.input_image_lowres.shape[-2:] == (IMAGE, IMAGE)
+
+    # and it really is a different rendering from the target one
+    assert not torch.equal(result.render_input, result.render)
+
+    # rebuilt independently from the frozen scene with the INPUT poses: same picture
+    gaussians = result.gaussians[0]
+    with torch.no_grad():
+        again = model.renderer(
+            gaussians.get_xyz[None],
+            gaussians.get_features[None],
+            gaussians._scaling[None],
+            gaussians._rotation[None],
+            gaussians._opacity[None],
+            size,
+            size,
+            C2W=result.c2w_input,
+            fxfycxcy=result.fxfycxcy_input_px,
+        ).render
+    assert torch.allclose(again, result.render_input, atol=1e-5)
+
+    # the negative control: the target poses give a different picture, so the check above bites
+    with torch.no_grad():
+        wrong = model.renderer(
+            gaussians.get_xyz[None],
+            gaussians.get_features[None],
+            gaussians._scaling[None],
+            gaussians._rotation[None],
+            gaussians._opacity[None],
+            size,
+            size,
+            C2W=result.c2w_target,
+            fxfycxcy=result.fxfycxcy_target,
+        ).render
+    assert not torch.allclose(wrong, result.render_input, atol=1e-3)
+
+
+@needs_gpu
+def test_the_input_intrinsics_are_in_pixels_not_fractions(monkeypatch):
+    """fxfycxcy_input is normalised; rendering with it unscaled would give a focal length of 0.3 px."""
+    model = build(2, monkeypatch, views=10, inputs=5, render_input_views=True)
+    result = model(batch(2, views=10))
+    size = IMAGE * 2
+    assert torch.allclose(
+        result.fxfycxcy_input_px[..., :4],
+        result.fxfycxcy_input[..., :4] * size,
+        atol=1e-4,
+    )
+    # alpha, and beta where it exists, are shape parameters and stay unscaled
+    assert torch.equal(result.fxfycxcy_input_px[..., 4:], result.fxfycxcy_input[..., 4:])
+    assert result.fxfycxcy_input_px[..., 0].mean().item() > 1.0, "a focal length in pixels"
+
+
+@needs_gpu
+def test_rendering_the_input_views_leaves_the_target_score_alone(monkeypatch):
+    """The diagnosis must not move the number it is diagnosing."""
+    plain = build(2, monkeypatch, views=4)
+    extra = build(2, monkeypatch, views=4, render_input_views=True)
+    extra.load_state_dict(plain.state_dict(), strict=True)
+
+    data = batch(2, views=4)
+    with torch.no_grad():
+        a, b = plain(data), extra(data)
+    assert torch.equal(a.render, b.render)
+    assert torch.equal(a.target_image, b.target_image)
+    assert torch.equal(a.target_idx, b.target_idx)
+
+
+@needs_gpu
+def test_the_input_scores_reach_metrics_and_the_csv(tiny_root, monkeypatch):
+    """End to end, because the columns are the deliverable and not the tensors."""
+    cfg = config(2, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+    cfg.model.render_input_views = True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        metrics, summary = run_evaluation(tmp, cfg, tiny_root, monkeypatch)
+
+    values = {
+        line.split(": ")[0]: line.split(": ")[1]
+        for line in metrics.splitlines()
+        if ": " in line and not line.startswith("#")
+    }
+    for key in ("psnr_input", "ssim_input", "psnr_input_lowres", "ssim_input_lowres"):
+        assert key in values, key
+        assert math.isfinite(float(values[key]))
+    # the gap is the diagnosis, so it is computed and not left to the reader
+    assert float(values["psnr_novel_view_cost"]) == pytest.approx(
+        float(values["psnr_input"]) - float(values["psnr"]), abs=1e-3
+    )
+    assert "psnr_input scores the INPUT views" in metrics, "the note travels with the number"
+
+    header = summary.splitlines()[0].split(",")
+    assert header[-3:] == ["RPA@5", "RPA@15", "RPA@30"], "the pose columns stay last"
+    assert "psnr_input" in header and "ssim_input_lowres" in header
+    body = summary.splitlines()[1].split(",")
+    assert len(body) == len(header)
+
+
+@needs_gpu
+def test_a_run_without_the_switch_keeps_the_old_columns(tiny_root, monkeypatch):
+    """The negative control for the test above: no switch, no columns, no note."""
+    cfg = config(1, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        metrics, summary = run_evaluation(tmp, cfg, tiny_root, monkeypatch)
+    assert "psnr_input" not in metrics and "psnr_novel_view_cost" not in metrics
+    assert summary.splitlines()[0].split(",") == [
+        "basename", "mse", "psnr", "ssim", "RPA@5", "RPA@15", "RPA@30"
+    ]
+
+
 def test_the_diagnosis_and_the_correction_call_an_edge_the_same_thing():
     """One constant, imported in both places, or "the same criterion" stops being true."""
     from erayzer_core.model.erayzer import DEFAULT_TANGENT_MAX_STEP
@@ -1908,6 +2072,9 @@ def test_the_comparison_job_names_both_runs_and_their_own_configs():
     # the fly through is off unless asked for, and asking is one variable
     assert '[[ -n "${RENDER_VIDEO:-}" ' in evaluation
     assert "-s evaluation.render_video true" in evaluation
+    # and so is the input view scoring
+    assert '[[ -n "${RENDER_INPUT_VIEWS:-}" ' in evaluation
+    assert "-s model.render_input_views true" in evaluation
     # the holdout is read as stored unless the caller says otherwise
     assert "-s dataset.camera_augmentation false" in evaluation
     assert 'CONFIG="${CONFIG:-config/erayzer_train_tartanair.yaml}"' in evaluation
