@@ -146,10 +146,22 @@ class GaussiansUpsampler(nn.Module):
         # BOTH ends move: scaling_max is where the largest Gaussians of a trained checkpoint sit, and
         # leaving the cap where it was would keep exactly those at their old size while every other
         # Gaussian shrinks, which is the opposite of what a sharper head is for.
+        #
+        # Both shifts are config keys, because how far they SHOULD move is a question with an
+        # answer that can be measured. The children inherit their parent's opacity logit and get
+        # one u'th of its size, which keeps the summed alpha of the layer the same, and a first
+        # order calculation says that is also what keeps its composited opacity the same, see
+        # scripts/tile_shift_sweep.py for the calculation and for the measurement that goes with it.
+        # The defaults are exactly what the code did before they existed: -log(u) on the scale and
+        # nothing on the opacity. They only ever matter for a model with u above 1, which is why a
+        # step 0 evaluation can measure them.
         u = int(self.config.model.get("gs_per_pixel_sqrt", 1))
         if u > 1:
-            self.scaling_bias = self.scaling_bias - math.log(u)
-            self.scaling_max = self.scaling_max - math.log(u)
+            scale_shift = float(self.config.model.get("tile_scale_log_shift", -math.log(u)))
+            opacity_shift = float(self.config.model.get("tile_opacity_logit_shift", 0.0))
+            self.scaling_bias = self.scaling_bias + scale_shift
+            self.scaling_max = self.scaling_max + scale_shift
+            self.opacity_bias = self.opacity_bias + opacity_shift
 
         """
         xyz : torch.tensor of shape (n_gaussians, 3)

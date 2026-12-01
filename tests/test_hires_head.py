@@ -224,6 +224,101 @@ def to_gs_scaling(u, raw, monkeypatch):
     return model.upsampler.to_gs(raw)[2]
 
 
+@pytest.mark.parametrize("u", [2, 3])
+def test_the_tiling_shifts_default_to_what_the_code_did_before_them(u):
+    """The two knobs exist to be measured, so their defaults have to be today, to the bit.
+
+    A run started before they existed and a run started after it with the keys unset have to build
+    the same model; otherwise the comparison the knobs are for compares two things at once.
+    """
+    from erayzer_core.model.erayzer import GaussiansUpsampler
+
+    cfg = config(u)
+    cfg.model.scaling_bias = -3.0
+    cfg.model.scaling_max = -2.0
+    cfg.model.opacity_bias = -2.0
+    default = GaussiansUpsampler(cfg)
+
+    explicit = config(u)
+    explicit.model.scaling_bias = -3.0
+    explicit.model.scaling_max = -2.0
+    explicit.model.opacity_bias = -2.0
+    explicit.model.tile_scale_log_shift = -math.log(u)
+    explicit.model.tile_opacity_logit_shift = 0.0
+    spelled_out = GaussiansUpsampler(explicit)
+
+    for attribute in ("scaling_bias", "scaling_max", "opacity_bias"):
+        assert getattr(default, attribute) == getattr(spelled_out, attribute), attribute
+    # and that is literally the old expression, a - b, not a + (-b) rounded differently
+    assert default.scaling_bias == -3.0 - math.log(u)
+    assert default.scaling_max == -2.0 - math.log(u)
+    assert default.opacity_bias == -2.0
+
+
+@pytest.mark.parametrize("scale_shift,opacity_shift", [(-0.4, 0.0), (-math.log(2), 0.35), (0.0, -0.2)])
+def test_the_tiling_shifts_move_both_bounds_and_the_opacity(scale_shift, opacity_shift):
+    """The scale shift moves the bias and the cap together, the opacity shift moves the opacity."""
+    from erayzer_core.model.erayzer import GaussiansUpsampler
+
+    cfg = config(2)
+    cfg.model.scaling_bias = -3.0
+    cfg.model.scaling_max = -2.0
+    cfg.model.opacity_bias = -2.0
+    cfg.model.tile_scale_log_shift = scale_shift
+    cfg.model.tile_opacity_logit_shift = opacity_shift
+    upsampler = GaussiansUpsampler(cfg)
+
+    assert upsampler.scaling_bias == pytest.approx(-3.0 + scale_shift)
+    assert upsampler.scaling_max == pytest.approx(-2.0 + scale_shift)
+    assert upsampler.opacity_bias == pytest.approx(-2.0 + opacity_shift)
+
+
+@pytest.mark.parametrize("key", ["tile_scale_log_shift", "tile_opacity_logit_shift"])
+def test_the_tiling_shifts_do_nothing_to_a_one_gaussian_per_pixel_model(key):
+    """They describe how a coarse checkpoint is widened, so at u = 1 there is nothing to widen."""
+    from erayzer_core.model.erayzer import GaussiansUpsampler
+
+    cfg = config(1)
+    cfg.model.scaling_bias = -3.0
+    cfg.model.scaling_max = -2.0
+    cfg.model.opacity_bias = -2.0
+    plain = GaussiansUpsampler(cfg)
+    cfg.model[key] = 1.5
+    noisy = GaussiansUpsampler(cfg)
+
+    for attribute in ("scaling_bias", "scaling_max", "opacity_bias"):
+        assert getattr(plain, attribute) == getattr(noisy, attribute) == {
+            "scaling_bias": -3.0, "scaling_max": -2.0, "opacity_bias": -2.0
+        }[attribute]
+
+
+@needs_gpu
+def test_the_tiling_shifts_reach_the_predicted_gaussians(monkeypatch):
+    """Through to_gs, which is what the renderer finally sees, and only where they should."""
+    cfg = config(2)
+    cfg.model.scaling_bias = -3.0
+    cfg.model.scaling_max = -2.0
+    cfg.model.opacity_bias = -2.0
+    default_model = eucm_tests.build_model(cfg, monkeypatch)
+
+    shifted = config(2)
+    shifted.model.scaling_bias = -3.0
+    shifted.model.scaling_max = -2.0
+    shifted.model.opacity_bias = -2.0
+    shifted.model.tile_opacity_logit_shift = 0.5
+    shifted.model.tile_scale_log_shift = -0.3
+    shifted_model = eucm_tests.build_model(shifted, monkeypatch)
+
+    raw = torch.zeros(1, 4, CHANNELS, device="cuda")
+    raw[..., SCALING_CHANNELS] = -4.0  # below the cap, so the bias decides
+    raw[..., -1] = 0.7
+    _, _, scale_a, _, opacity_a = default_model.upsampler.to_gs(raw)
+    _, _, scale_b, _, opacity_b = shifted_model.upsampler.to_gs(raw)
+
+    assert torch.allclose(scale_b - scale_a, torch.full_like(scale_a, math.log(2) - 0.3), atol=1e-6)
+    assert torch.allclose(opacity_b - opacity_a, torch.full_like(opacity_a, 0.5), atol=1e-6)
+
+
 @needs_gpu
 @pytest.mark.parametrize(
     "raw_scaling,decided_by",
@@ -1537,6 +1632,42 @@ def test_the_comparison_job_names_both_runs_and_their_own_configs():
     # the holdout is read as stored unless the caller says otherwise
     assert "-s dataset.camera_augmentation false" in evaluation
     assert 'CONFIG="${CONFIG:-config/erayzer_train_tartanair.yaml}"' in evaluation
+
+
+@needs_gpu
+def test_the_shift_sweep_runs_and_separates_the_tiling_from_the_resolution(monkeypatch, capsys):
+    """The sweep has to run, and its control has to do the job it is there for.
+
+    The control draws the PARENT Gaussians at the fine resolution and averages them down, with no
+    tiling in it, so it separates the cost of the resolution change from the cost of tiling. At the
+    sizes this project renders at it is well above the tiled rows, which is what says the gap is
+    the tiling. It is deliberately NOT asserted to be a ceiling: with footprints far below a pixel
+    it can be beaten, and the script says so.
+    """
+    sweep = load_script("tile_shift_sweep.py")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            # the "=" form, because argparse reads a leading minus as another option
+            "tile_shift_sweep.py", "--size", "128", "--factor", "2",
+            "--scale-shifts=-0.6931,-0.25", "--opacity-shifts=0.0",
+        ],
+    )
+    sweep.main()
+
+    printed = capsys.readouterr().out
+    control = float(printed.split("averaged down: ")[1].split(" dB")[0])
+    rows = [
+        float(line.split()[2])
+        for line in printed.splitlines()
+        if line.strip().startswith("-0.")
+    ]
+    assert len(rows) == 2
+    assert control > max(rows), "at 128 px the resolution change is cheap and the tiling is the gap"
+    assert rows[1] > rows[0] + 2.0, "the scale shift is the knob that moves this measurement"
+    assert "not a ceiling" in printed, "the control must not be read as an upper bound"
+    assert "step 0 gap" in printed, "the caveat has to travel with the numbers"
 
 
 def test_the_training_script_carries_both_levers():

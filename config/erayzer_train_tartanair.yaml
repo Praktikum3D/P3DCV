@@ -55,6 +55,14 @@ model:
   # loader then produces. The transformer and its tokens stay at image_tokenizer.image_size. 1 is
   # one Gaussian per pixel, the model as it was; set it with -s model.gs_per_pixel_sqrt 2.
   gs_per_pixel_sqrt: 1
+  # How far the two bounds move when a coarse checkpoint is widened onto a finer head. The children
+  # of a pixel inherit their parent's opacity logit and get one u'th of its size; these two shift
+  # the size and the opacity of every Gaussian of such a model. Unset means -log(u) on the scale
+  # and nothing on the opacity, which is what keeps the summed alpha of a layer the same. Set them
+  # with -s model.tile_scale_log_shift / -s model.tile_opacity_logit_shift and measure the result
+  # with a step 0 evaluation; scripts/tile_shift_sweep.py sweeps them without a checkpoint.
+  # tile_scale_log_shift: -0.6931
+  # tile_opacity_logit_shift: 0.0
   hard_pixelalign: true
   # mask_input_corners hides the Gaussians of the black fisheye corners, which no loss ever sees. It
   # defaults to on for a "fish" camera_name with a non pinhole camera_model, set it here or with
