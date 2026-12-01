@@ -22,6 +22,7 @@ from erayzer_core.model.utils_gaussian import loss_render_mask
 from erayzer_core.utils.camera_eval import align_similarity, evaluate_camera_pose_metrics
 from erayzer_core.utils.image_metrics import ssim
 from train import adapt_gaussian_head
+from training.camera_augmentation import MODEL_CODES
 from training.datasets import build_dataset as build_config_dataset
 
 
@@ -230,19 +231,52 @@ def true_intrinsics(batch: Dict[str, torch.Tensor], predicted: torch.Tensor) -> 
     loader reports per sample or per view, and beta, which is 1 for every camera the augmentation
     can draw, since it draws UCM and not EUCM cameras.
 
+    THE EQUIDISTANT CASE HAS NO TRUE ALPHA, and it is the one that can quietly ruin this. A quarter
+    of the draws are equidistant fisheyes, and a UCM cannot be one: `true_alpha` reports the alpha
+    of the closest UCM by SHAPE, fitted on radii normalised to the image edge, while
+    `batch["fxfycxcy"]` reports the focal length of the EQUIDISTANT camera. The two describe
+    different cameras, by 0.6 percent of the focal length at 150 degrees and 2 percent at 195, and
+    putting them in one row would force a camera that exists nowhere, which is worse for the model
+    than either of them alone. So for those draws the focal length is recomputed from the fitted
+    alpha, `f = (size / 2) / rho(fov / 2, alpha)`, which makes the row one coherent camera: the best
+    camera of the family the MODEL can express, which is what an upper bound for this model means.
+    The residual of that fit is the price, and it is named in the note rather than hidden.
+
     Only correct where the augmentation drew the camera. On the stored frames `batch["fxfycxcy"]`
     carries the nominal fx = width / 2 of the pinhole convention, which for the 195 degree
     equidistant lcam_fish is not the camera at all, so an oracle there would force a WRONG camera
     and print it as an upper bound; `oracle_overrides` refuses that case rather than computing it.
     """
     b, v_all = predicted.shape[0], predicted.shape[1]
-    truth = pad_views_like_model(batch["fxfycxcy"].to(predicted), v_all)
+    truth = pad_views_like_model(batch["fxfycxcy"].to(predicted), v_all).clone()
     columns = predicted.shape[-1]
     if columns == 4:
         return truth
+
     alpha = batch["aug_alpha_true"].to(predicted)
-    alpha = alpha.reshape(b, -1, 1) if alpha.ndim > 1 else alpha.reshape(b, 1, 1).expand(b, v_all, 1)
-    truth = torch.cat([truth, pad_views_like_model(alpha.expand(b, max(alpha.shape[1], 1), 1), v_all)], dim=-1)
+    alpha = alpha.reshape(b, -1, 1) if alpha.ndim > 1 else alpha.reshape(b, 1, 1)
+    alpha = pad_views_like_model(alpha.expand(b, alpha.shape[1], 1), v_all)
+    if alpha.shape[1] != v_all:  # one camera for the sample, repeated over its views
+        alpha = alpha[:, :1].expand(b, v_all, 1)
+
+    if "aug_model" in batch and "aug_fov_true" in batch:
+        fisheye = (batch["aug_model"] == MODEL_CODES["fisheye"]).to(predicted)
+        fisheye = fisheye.reshape(b, -1, 1)
+        fisheye = (
+            pad_views_like_model(fisheye, v_all)
+            if fisheye.shape[1] == v_all
+            else fisheye[:, :1].expand(b, v_all, 1)
+        )
+        fov = batch["aug_fov_true"].to(predicted).reshape(b, -1, 1)
+        fov = pad_views_like_model(fov, v_all) if fov.shape[1] == v_all else fov[:, :1].expand(b, v_all, 1)
+        half = torch.deg2rad(fov) / 2.0
+        # rho of the UCM at the edge of the image, with the fitted alpha
+        rho = torch.sin(half) / (alpha + (1.0 - alpha) * torch.cos(half)).clamp_min(1e-6)
+        consistent = 0.5 / rho.clamp_min(1e-6)
+        truth[..., 0:1] = torch.where(fisheye > 0.5, consistent, truth[..., 0:1])
+        truth[..., 1:2] = torch.where(fisheye > 0.5, consistent, truth[..., 1:2])
+
+    truth = torch.cat([truth, alpha], dim=-1)
     if columns == 6:  # EUCM beta, and every camera the augmentation draws is a UCM, so exactly 1
         truth = torch.cat([truth, torch.ones_like(truth[..., :1])], dim=-1)
     return truth
@@ -259,7 +293,7 @@ def oracle_overrides(config: edict, batch, result, model, device):
     want_camera = bool(evaluation.get("oracle_camera", False))
     want_pose = bool(evaluation.get("oracle_pose", False))
     if not (want_camera or want_pose):
-        return None, None, None
+        return None, None, None, None
     if not bool(config.get("dataset", edict()).get("camera_augmentation", False)):
         raise ValueError(
             "an oracle needs the truth, and only dataset.camera_augmentation has it: it draws "
@@ -271,6 +305,20 @@ def oracle_overrides(config: edict, batch, result, model, device):
 
     predicted_k = result.fxfycxcy.reshape(result.c2w.shape[0], result.c2w.shape[1], -1)
     camera = true_intrinsics(batch, predicted_k) if want_camera else None
+    moved = None
+    if camera is not None:
+        # How far the oracle actually moved the camera. Without this a drop in psnr is unreadable:
+        # a camera that barely moved and a reconstruction that got much worse would point at a bug
+        # here, while a camera that moved a long way explains itself, because the depth head was
+        # calibrated against the camera the network predicted and nothing told it the rays changed.
+        predicted_f = predicted_k[..., 0].float()
+        moved = {
+            "fx_rel": float(
+                ((camera[..., 0].float() - predicted_f).abs() / predicted_f.abs().clamp_min(1e-6)).mean()
+            )
+        }
+        if predicted_k.shape[-1] >= 5:
+            moved["alpha_abs"] = float((camera[..., 4].float() - predicted_k[..., 4].float()).abs().mean())
 
     pose, scale = None, None
     if want_pose:
@@ -286,7 +334,7 @@ def oracle_overrides(config: edict, batch, result, model, device):
             scales.append(float(factor))
         pose = torch.stack(aligned).to(result.c2w)
         scale = sum(scales) / len(scales)
-    return camera, pose, scale
+    return camera, pose, scale, moved
 
 
 def autocast_context(config: edict, device: torch.device):
@@ -394,6 +442,7 @@ def main() -> None:
     oracle_pose = bool(config.evaluation.get("oracle_pose", False))
     want_oracle = oracle_camera or oracle_pose
     oracle_scales: list = []
+    oracle_moves: list = []
     if want_oracle and rank == 0:
         print(
             f"ORACLE RUN (camera={oracle_camera}, pose={oracle_pose}). {ORACLE_NOTE}"
@@ -419,10 +468,12 @@ def main() -> None:
                     # The oracle run scores a SECOND reconstruction, built with the truth in place
                     # of what the network predicted. The first pass above is what the pose
                     # alignment needs, and is thrown away otherwise.
-                    camera_override, pose_override, pose_scale = oracle_overrides(
+                    camera_override, pose_override, pose_scale, camera_moved = oracle_overrides(
                         config, batch, result, model, device
                     )
                     oracle_scales.append(pose_scale)
+                    if camera_moved is not None:
+                        oracle_moves.append(camera_moved)
                     result = model(
                         batch,
                         render_video=want_video,
@@ -640,6 +691,10 @@ def main() -> None:
                 known = [s for s in oracle_scales if s is not None]
                 if known:
                     handle.write(f"oracle_pose_align_scale: {sum(known)/len(known):.6f}\n")
+                if oracle_moves:
+                    for key in oracle_moves[0]:
+                        mean_move = sum(m[key] for m in oracle_moves) / len(oracle_moves)
+                        handle.write(f"oracle_camera_moved_{key}: {mean_move:.6f}\n")
                 handle.write(f"# {ORACLE_NOTE}\n")
             for key in input_keys:
                 handle.write(f"{key}: {input_means[key]:.4f}\n")

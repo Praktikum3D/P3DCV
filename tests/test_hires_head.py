@@ -732,6 +732,99 @@ def test_the_oracle_refuses_the_path_where_the_truth_is_not_the_truth(tiny_root,
             )
 
 
+@needs_gpu
+def test_the_predicted_camera_as_an_override_changes_nothing_at_all(monkeypatch):
+    """The probe that separates a broken mechanism from a wrong truth, and it costs nothing.
+
+    Feed the model back the camera it just predicted. If the override machinery is sound the result
+    has to be the same run, bit for bit; anything else and a surprising oracle number is a bug in
+    the mechanism rather than a finding about the model. This is the test that said the mechanism
+    was fine when the camera oracle came out 1.27 dB WORSE than no oracle at all.
+    """
+    model = build(1, monkeypatch, views=10, inputs=5)
+    data = batch(1, views=10)
+    with torch.no_grad():
+        torch.manual_seed(7)
+        plain = model(data)
+        torch.manual_seed(7)
+        echoed = model(data, fxfycxcy_override=plain.fxfycxcy.reshape(1, 10, -1))
+
+    assert torch.equal(plain.render, echoed.render)
+    assert torch.equal(plain.fxfycxcy, echoed.fxfycxcy)
+    assert torch.equal(plain.target_image, echoed.target_image)
+
+
+def test_the_two_alpha_conventions_are_the_same_alpha():
+    """The loader's UCM and the model's are one formula, or every oracle camera is a wrong one."""
+    from training.camera_augmentation import ucm_rho_norm
+    from erayzer_core.model.utils_gaussian import camera_rho
+
+    theta = torch.linspace(0.05, 1.4, 32, dtype=torch.float64)
+    for alpha in (0.0, 0.3, 0.45, 0.62, 0.8):
+        loader = torch.tensor(
+            [float(ucm_rho_norm(float(t), alpha)) for t in theta], dtype=torch.float64
+        )
+        model = camera_rho(
+            theta, "eucm", torch.tensor(alpha, dtype=torch.float64), torch.tensor(1.0, dtype=torch.float64)
+        )
+        assert torch.allclose(loader, model, atol=1e-12), alpha
+
+
+@pytest.mark.parametrize("fov", [150.0, 170.0, 195.0])
+def test_a_fisheye_draw_gets_one_camera_and_not_two_halves(fov):
+    """An equidistant draw has NO true alpha, and that is the trap this closes.
+
+    `batch["fxfycxcy"]` reports the focal of the EQUIDISTANT camera while `aug_alpha_true` reports
+    the alpha of the closest UCM by shape. Put in one row they describe a camera that exists
+    nowhere, wrong by 0.6 percent of the focal length at 150 degrees and 2 percent at 195, and a
+    chimera is worse for the model than either half alone. The focal is therefore recomputed from
+    the fitted alpha so the row is one coherent camera: the best camera of the family the model can
+    express, which is what an upper bound for this model means.
+    """
+    import evaluate
+    from training.camera_augmentation import MODEL_CODES, true_alpha, camera_rays as aug_rays
+
+    camera = type("C", (), {"model": "fisheye", "fov_deg": fov, "alpha": None})()
+    alpha = true_alpha(camera)
+    size = 256
+    equidistant = aug_rays("fisheye", fov, size, None)[2] / size
+
+    batch_fields = {
+        "fxfycxcy": torch.tensor([[[equidistant, equidistant, 0.5, 0.5]]]),
+        "aug_alpha_true": torch.tensor([alpha]),
+        "aug_model": torch.tensor([MODEL_CODES["fisheye"]]),
+        "aug_fov_true": torch.tensor([fov]),
+    }
+    predicted = torch.zeros(1, 1, 6)
+    truth = evaluate.true_intrinsics(batch_fields, predicted)
+
+    # the row now describes one camera: its own alpha puts its own field of view on the image edge
+    half = math.radians(fov) / 2.0
+    rho = math.sin(half) / (alpha + (1 - alpha) * math.cos(half))
+    assert truth[0, 0, 0].item() == pytest.approx(0.5 / rho, rel=1e-5)
+    assert truth[0, 0, 4].item() == pytest.approx(alpha)
+    assert truth[0, 0, 5].item() == 1.0
+    # and it really differs from the equidistant focal, so the fix is not a no-op
+    assert abs(truth[0, 0, 0].item() - equidistant) / equidistant > 0.005
+
+
+def test_a_pinhole_or_ucm_draw_is_left_exactly_as_the_loader_reported_it():
+    """Those two ARE UCM cameras, so their focal and their alpha already describe one camera."""
+    import evaluate
+    from training.camera_augmentation import MODEL_CODES
+
+    for name, alpha in (("pinhole", 0.0), ("ucm", 0.5)):
+        batch_fields = {
+            "fxfycxcy": torch.tensor([[[0.3258, 0.3258, 0.5, 0.5]]]),
+            "aug_alpha_true": torch.tensor([alpha]),
+            "aug_model": torch.tensor([MODEL_CODES[name]]),
+            "aug_fov_true": torch.tensor([150.0]),
+        }
+        truth = evaluate.true_intrinsics(batch_fields, torch.zeros(1, 1, 6))
+        assert truth[0, 0, 0].item() == pytest.approx(0.3258), name
+        assert truth[0, 0, 4].item() == pytest.approx(alpha), name
+
+
 def test_the_truth_is_padded_the_way_the_model_pads_its_views():
     """An override covers every view including the padded repeats, or the shapes will not match."""
     import evaluate
