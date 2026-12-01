@@ -60,6 +60,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import evaluate  # noqa: E402
 import train  # noqa: E402
+from erayzer_core.losses import PerceptualLoss  # noqa: E402
 from erayzer_core.model.utils_gaussian import loss_render_mask  # noqa: E402
 from erayzer_core.utils.image_metrics import gaussian_window  # noqa: E402
 from erayzer_core.utils.panel import detail_box, draw_panel  # noqa: E402
@@ -77,6 +78,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--sigma", type=float, default=1.0, help="blur radius of the unsharp mask")
     parser.add_argument("--panel", action="store_true", help="also write the picture")
+    parser.add_argument(
+        "--no-perceptual",
+        action="store_true",
+        help="skip the VGG term; without it the probe says nothing about 80 percent of the loss",
+    )
     parser.add_argument("--crop", type=int, default=96)
     parser.add_argument("--zoom", type=int, default=3)
     parser.add_argument("--seed", type=int, default=evaluate.EVALUATION_SEED)
@@ -90,7 +96,9 @@ def build_config(args: argparse.Namespace):
         ("training.resume_ckpt", "none"),
         ("training.batch_size_per_gpu", "1"),
         ("training.num_workers", "0"),
-        ("training.perceptual_loss_weight", "0.0"),
+        # the perceptual weight is NOT overridden here: this probe reports the objective the
+        # run was actually trained on, and zeroing the term that carries most of it would
+        # leave a loss column that is only its own minority.
         ("training.random_split", "false"),
         ("evaluation.seed", str(args.seed)),
     ]
@@ -148,12 +156,47 @@ def unsharp(image: torch.Tensor, mask: torch.Tensor, sigma: float, amount: float
     return sharpened, window_size
 
 
-def score(pred: torch.Tensor, target: torch.Tensor, mask: Optional[torch.Tensor]) -> Dict[str, float]:
-    mse = evaluate.score_views(pred, target, mask)
-    return {
-        "psnr": float((-10.0 * torch.log10(mse.clamp_min(1e-8))).mean().item()),
+def score(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    mask: Optional[torch.Tensor],
+    perceptual=None,
+    weights: Optional[Dict[str, float]] = None,
+) -> Dict[str, float]:
+    """psnr, ssim, the VGG term and the training objective itself, on one pixel set.
+
+    The VGG term is the training's own `PerceptualLoss`, applied the way `train.compute_loss`
+    applies it: the mask is not passed to it, because a feature space loss has no per pixel mask.
+    Instead the target is composited into the masked out region, `pred * mask + target * (1 - mask)`,
+    so those pixels differ by nothing and contribute nothing, which is exactly what training does.
+    Mirroring that expression is the point: a differently masked VGG number would not be the number
+    the run was optimising.
+    """
+    mse_per_view = evaluate.score_views(pred, target, mask)
+    out = {
+        "psnr": float((-10.0 * torch.log10(mse_per_view.clamp_min(1e-8))).mean().item()),
         "ssim": float(evaluate.score_ssim(pred, target, mask).mean().item()),
     }
+    if perceptual is None:
+        return out
+
+    b, v, c, h, w = pred.shape
+    inside = 1.0
+    composited = pred
+    if mask is not None:
+        composited = pred * mask + target * (1 - mask)
+        inside = max(float(mask.mean()), 1e-3)
+    mse = float(F.mse_loss(composited, target)) / inside
+    vgg = float(
+        perceptual(composited.reshape(b * v, c, h, w), target.reshape(b * v, c, h, w))
+    )
+    out["vgg"] = vgg
+    out["mse"] = mse
+    weights = weights or {}
+    out["loss"] = weights.get("l2", 1.0) * mse + weights.get("perceptual", 0.0) * vgg
+    out["l2_part"] = weights.get("l2", 1.0) * mse
+    out["vgg_part"] = weights.get("perceptual", 0.0) * vgg
+    return out
 
 
 def main() -> None:
@@ -171,6 +214,32 @@ def main() -> None:
     evaluate.seed_everything(args.seed)
     dataloader = evaluate.build_dataloader(config, rank=0, world_size=1)
     model = evaluate.build_model(config, device, rank=0).eval()
+
+    # The VGG term carries most of this objective, so leaving it out would answer a question
+    # nobody asked. It needs its weight file, and a missing file is a loud failure rather than a
+    # quietly dropped column: a table with two of the three measures looks complete.
+    perceptual = None
+    weights = {
+        "l2": float(config.training.get("l2_loss_weight", 1.0)),
+        "perceptual": float(config.training.get("perceptual_loss_weight", 0.0)),
+    }
+    if not args.no_perceptual:
+        try:
+            perceptual = PerceptualLoss(
+                weight_path=config.training.get("perceptual_loss_weight_path")
+            ).to(device).eval()
+        except FileNotFoundError as error:
+            raise SystemExit(
+                f"the VGG weights are missing, so the term that carries most of this loss cannot "
+                f"be measured: {error}\nPoint training.perceptual_loss_weight_path at "
+                f"imagenet-vgg-verydeep-19.mat (it sits in PRETRAINED_DIR on the cluster), or pass "
+                f"--no-perceptual and read the table knowing it covers only part of the objective."
+            )
+        if weights["perceptual"] <= 0.0:
+            print(
+                "note: training.perceptual_loss_weight is 0 in this config, so the vgg column is "
+                "measured but contributes nothing to the loss column."
+            )
 
     rows: Dict[str, List[Dict[str, float]]] = {"0.0": []}
     for amount in amounts:
@@ -214,10 +283,10 @@ def main() -> None:
         )
         scoring = scoring_mask.reshape(b, v, 1, h, w)
 
-        rows["0.0"].append(score(pred, target, scoring))
+        rows["0.0"].append(score(pred, target, scoring, perceptual, weights))
         for amount in amounts:
             rows[f"{amount}"].append(
-                score(sharpened[amount].reshape(b, v, c, h, w), target, scoring)
+                score(sharpened[amount].reshape(b, v, c, h, w), target, scoring, perceptual, weights)
             )
 
         if args.panel and not panel_done:
@@ -255,14 +324,74 @@ def main() -> None:
         "of the valid pixels, and every row below is scored on that same set"
     )
     say("")
-    say(f"{'amount':>8} {'psnr':>9} {'d psnr':>9} {'ssim':>9} {'d ssim':>9}")
-    say(f"{'0.0':>8} {base_psnr:9.4f} {'':>9} {base_ssim:9.4f} {'':>9}")
+    has_vgg = "vgg" in rows["0.0"][0]
+    # Direction is spelled out per column because two of these are qualities and two are losses,
+    # and a reader scanning a row of deltas has no way to know which is which. Getting that
+    # backwards is the one mistake a table like this hides perfectly.
+    say("higher is better: psnr, ssim.  LOWER is better: vgg, loss.")
+    if has_vgg:
+        say(
+            f"loss = {weights['l2']} * mse + {weights['perceptual']} * vgg, the objective this run "
+            "was trained on"
+        )
+    say("")
+    header = f"{'amount':>8} {'psnr':>9} {'d psnr':>9} {'ssim':>9} {'d ssim':>9}"
+    if has_vgg:
+        header += f" {'vgg':>9} {'d vgg':>9} {'loss':>9} {'d loss':>9}"
+    say(header)
+    first = f"{'0.0':>8} {base_psnr:9.4f} {'':>9} {base_ssim:9.4f} {'':>9}"
+    if has_vgg:
+        first += f" {mean('0.0','vgg'):9.4f} {'':>9} {mean('0.0','loss'):9.4f} {'':>9}"
+    say(first)
     for amount in amounts:
         key = f"{amount}"
-        say(
+        line = (
             f"{amount:>8} {mean(key,'psnr'):9.4f} {mean(key,'psnr')-base_psnr:+9.4f} "
             f"{mean(key,'ssim'):9.4f} {mean(key,'ssim')-base_ssim:+9.4f}"
         )
+        if has_vgg:
+            line += (
+                f" {mean(key,'vgg'):9.4f} {mean(key,'vgg')-mean('0.0','vgg'):+9.4f}"
+                f" {mean(key,'loss'):9.4f} {mean(key,'loss')-mean('0.0','loss'):+9.4f}"
+            )
+        say(line)
+    say("")
+
+    if has_vgg:
+        # The split the question turns on, reproduced here so it can be checked rather than quoted.
+        l2_part, vgg_part = mean("0.0", "l2_part"), mean("0.0", "vgg_part")
+        total = l2_part + vgg_part
+        if total > 0:
+            say(
+                f"at amount 0 the objective is {100 * l2_part / total:.0f} percent L2 and "
+                f"{100 * vgg_part / total:.0f} percent VGG "
+                f"({weights['l2']} * {mean('0.0','mse'):.6f} + {weights['perceptual']} * "
+                f"{mean('0.0','vgg'):.6f})"
+            )
+        # Verdict per measure, in words, so no reader has to work out which way a delta points.
+        say("")
+        say("what sharpening does to each term, at the smallest amount:")
+        smallest = f"{amounts[0]}"
+        for name, better_when_larger in (
+            ("psnr", True), ("ssim", True), ("vgg", False), ("loss", False)
+        ):
+            delta = mean(smallest, name) - mean("0.0", name)
+            improved = delta > 0 if better_when_larger else delta < 0
+            say(f"  {name:<6} {delta:+10.6f}  ->  {'BETTER' if improved else 'worse'}")
+        vgg_delta = mean(smallest, "vgg") - mean("0.0", "vgg")
+        if vgg_delta < 0:
+            say(
+                "\nThe VGG term PREFERS the sharpened image while psnr and ssim do not. The two\n"
+                "halves of the objective pull against each other, and the minority term is winning\n"
+                "in the trained result, so what decides the outcome is not the weight but how\n"
+                "strong each term's gradient is. That is a concrete thing to intervene on."
+            )
+        else:
+            say(
+                "\nThe VGG term judges the sharpened image worse too, so the whole objective\n"
+                "prefers the softer picture and not only its L2 part. The conditional mean argument\n"
+                "is then too narrow an explanation and the cause sits deeper than the loss weights."
+            )
     say("")
     best_psnr = max(amounts + [0.0], key=lambda a: mean(f"{a}" if a else "0.0", "psnr"))
     best_ssim = max(amounts + [0.0], key=lambda a: mean(f"{a}" if a else "0.0", "ssim"))

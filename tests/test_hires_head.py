@@ -1306,10 +1306,127 @@ def test_the_probe_scores_every_row_on_one_pixel_set():
     """The plain rendering is scored on the ERODED mask too, or the rows are not comparable."""
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     source = open(os.path.join(repo, "scripts", "hires_sharpen_probe.py")).read()
-    body = source[source.index("scoring_mask = erode(") : source.index('if args.panel')]
-    assert 'rows["0.0"].append(score(pred, target, scoring))' in body, "the baseline uses it"
-    assert body.count("scoring)") >= 2, "and so does every sharpened row"
+    body = source[source.index("scoring_mask = erode(") : source.index("if args.panel")]
+    # A prefix, not the whole call: the argument list has grown once already and the property
+    # being pinned is which MASK every row is scored on, not how many arguments score() takes.
+    assert "score(pred, target, scoring" in body, "the unsharpened baseline uses the eroded mask"
+    assert body.count("target, scoring") >= 2, "and so does every sharpened row"
+    # flat_mask legitimately appears once more, as the denominator of kept_fraction: the eroded
+    # mask is reported as a share of the full valid one. What matters is that no SCORE uses it.
+    assert "target, flat_mask" not in body and "target, mask" not in body
     assert "kept_fraction" in body, "and how much the erosion cost is reported"
+
+
+VGG_WEIGHTS = "/praktikum/notes/invest8/imagenet-vgg-verydeep-19.mat"
+needs_vgg = pytest.mark.skipif(
+    not os.path.exists(VGG_WEIGHTS), reason=f"no VGG19 weights at {VGG_WEIGHTS}"
+)
+
+
+@needs_vgg
+@needs_gpu
+def test_the_vgg_column_can_report_an_improvement_too():
+    """The term carries most of this objective, so a column that can only say "worse" says nothing.
+
+    Same shape of control as for psnr: a genuinely soft rendering of a sharp target, where the
+    softness IS the error. The VGG loss has to FALL there, since lower is better for it, and that
+    is what makes its verdict on the real renderings worth reading.
+    """
+    from erayzer_core.losses import PerceptualLoss
+
+    probe = load_script("hires_sharpen_probe.py")
+    vgg = PerceptualLoss(weight_path=VGG_WEIGHTS).cuda().eval()
+    size = 96
+    mask = circle_mask(size, radius=size / 2 - 8).cuda()
+    g = torch.Generator().manual_seed(4)
+    base = torch.zeros(1, 3, size, size)
+    base[..., ::7, :] = 1.0
+    base[..., :, ::6] = 0.7
+    target = (base + 0.1 * torch.rand(1, 3, size, size, generator=g)).clamp(0, 1).cuda()
+
+    soft, window = probe.masked_blur(target, mask, 1.2)
+    scoring = probe.erode(mask, window).unsqueeze(1)
+    weights = {"l2": 1.0, "perceptual": 0.2}
+
+    plain = probe.score(soft.unsqueeze(1), target.unsqueeze(1), scoring, vgg, weights)
+    sharpened, _ = probe.unsharp(soft, mask, 1.2, 1.0)
+    better = probe.score(sharpened.unsqueeze(1), target.unsqueeze(1), scoring, vgg, weights)
+
+    assert better["vgg"] < plain["vgg"], "lower is better, so sharpening a soft image must lower it"
+    assert better["loss"] < plain["loss"], "and so must the objective built from it"
+    assert better["psnr"] > plain["psnr"]
+
+
+@needs_vgg
+@needs_gpu
+def test_the_vgg_term_is_masked_the_way_training_masks_it():
+    """A feature space loss has no per pixel mask, so training composites the target in instead.
+
+    `train.compute_loss` does `pred * mask + target * (1 - mask)` and hands THAT to the perceptual
+    loss. Masking it any other way would produce a number the run was never optimising, which is
+    the whole reason this probe exists.
+    """
+    from erayzer_core.losses import PerceptualLoss
+
+    probe = load_script("hires_sharpen_probe.py")
+    vgg = PerceptualLoss(weight_path=VGG_WEIGHTS).cuda().eval()
+    g = torch.Generator().manual_seed(6)
+    pred = torch.rand(1, 2, 3, 64, 64, generator=g).cuda()
+    target = torch.rand(1, 2, 3, 64, 64, generator=g).cuda()
+    mask = circle_mask(64).cuda().expand(1, 2, 1, 64, 64).contiguous()
+
+    got = probe.score(pred, target, mask, vgg, {"l2": 1.0, "perceptual": 0.2})
+    composited = pred * mask + target * (1 - mask)
+    expected = float(vgg(composited.reshape(2, 3, 64, 64), target.reshape(2, 3, 64, 64)))
+    assert got["vgg"] == pytest.approx(expected, rel=1e-5)
+
+    # the negative control: handing it the raw prediction is a different number
+    raw = float(vgg(pred.reshape(2, 3, 64, 64), target.reshape(2, 3, 64, 64)))
+    assert abs(raw - expected) > 1e-4, "the mask has to matter, or this test proves nothing"
+
+    # and the loss column really is the objective, built from the config's own weights
+    assert got["loss"] == pytest.approx(1.0 * got["mse"] + 0.2 * got["vgg"], rel=1e-6)
+
+
+def test_the_probe_reports_the_objective_the_run_was_trained_on():
+    """Its config must not zero the perceptual weight: that term carries most of this loss."""
+    probe = load_script("hires_sharpen_probe.py")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    args = edict(
+        config=os.path.join(repo, "config", "erayzer_train_tartanair.yaml"),
+        checkpoint="/nowhere/last.pt", data="/nowhere/data", seed=1, overrides=[],
+    )
+    config = probe.build_config(args)
+    assert float(config.training.perceptual_loss_weight) > 0.0, (
+        "the probe would otherwise report a loss column that is only its own minority"
+    )
+
+
+def test_the_table_says_which_way_each_column_points():
+    """Two of the four are qualities and two are losses, and a row of deltas cannot show that.
+
+    This is the one mistake a table like this hides perfectly, so the direction is written in the
+    header and each term additionally gets the word BETTER or worse next to its delta.
+    """
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "scripts", "hires_sharpen_probe.py")).read()
+    assert "higher is better: psnr, ssim.  LOWER is better: vgg, loss." in source
+    assert '"BETTER" if improved else "worse"' in source.replace("'", '"')
+    # the verdict is computed from a per measure direction, not from the sign of the delta alone
+    assert '("vgg", False)' in source and '("psnr", True)' in source
+    # and both outcomes for the VGG term are spelled out
+    assert "pull against each other" in source
+    assert "prefers the softer picture and not only its L2 part" in source
+
+
+def test_a_missing_vgg_weight_file_is_loud():
+    """A quietly dropped column would leave a table that looks complete and answers less."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "scripts", "hires_sharpen_probe.py")).read()
+    assert "raise SystemExit(" in source
+    guard = source[source.index("except FileNotFoundError") : source.index("if weights[")]
+    assert "the VGG weights are missing" in guard
+    assert "--no-perceptual" in guard, "and it says what the deliberate way out is"
 
 
 def test_the_sharpen_probe_says_both_halves_of_the_answer():

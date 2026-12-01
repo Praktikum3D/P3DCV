@@ -13,9 +13,13 @@
 #     is the direct check on whether it does what it exists for.
 #   * input_target_*.png, a view the Gaussians were BUILT on beside one they were not, with the two
 #     sources as the ceiling, which is the picture of the gap psnr_input and psnr measure.
-#   * sharpen_probe.txt and .png, what the metric says when a finished rendering is sharpened. If
-#     psnr falls while the picture gets sharper, the objective prefers the softer image and no
-#     capacity can work around it; if it rises, the softness was the model's to fix.
+#   * sharpen_probe.txt and .png, what the objective says when a finished rendering is sharpened,
+#     measured by psnr, ssim AND the VGG term that carries most of this loss, plus the training
+#     loss built from them. Higher is better for the first two, LOWER for the last two. If every
+#     term judges the sharpened image worse, the whole objective prefers softness; if the VGG term
+#     prefers it while psnr does not, the two halves pull against each other and what decides the
+#     outcome is gradient strength rather than the weights. It needs the VGG weight file, which is
+#     PRETRAINED_DIR/imagenet-vgg-verydeep-19.mat, and fails loudly without it.
 #
 # Variables: RUN_NAME, CKPT, CONFIG, ENV_NAME, DIFFICULTY, CAMERA, DATA_PATH, OUT_DIR, SCENES,
 # RINGS, CROP, ZOOM, SEED, IMAGE. Everything after the script name is passed to BOTH tools.
