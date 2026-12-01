@@ -1090,6 +1090,7 @@ def test_the_teil0_job_runs_both_tools_on_one_checkpoint():
     script = open(os.path.join(repo, "slurm", "hires_teil0.sh")).read()
     assert "scripts/hires_gaussian_stats.py" in script
     assert "scripts/hires_input_target_panel.py" in script
+    assert "scripts/hires_sharpen_probe.py" in script
     assert "--seed" in script, "both arms of any comparison have to see the same draw"
 
 
@@ -1188,15 +1189,18 @@ def test_a_job_script_still_forwards_the_extra_arguments(tmp_path, script_name):
         assert "''" not in line
 
 
-def test_the_teil0_job_gives_both_tools_the_same_extra_arguments(tmp_path):
-    """Two tools in one job, so an override has to reach both or they describe different runs."""
+def test_the_teil0_job_gives_every_tool_the_same_extra_arguments(tmp_path):
+    """Several tools in one job, so an override has to reach all of them or they describe
+    different runs and their outputs cannot be read side by side."""
     lines = job_command_lines(
         tmp_path, "hires_teil0.sh", extra=["-s", "model.camera_model", "eucm"]
     )
-    assert len(lines) == 2, "the stats and the panel"
-    assert "hires_gaussian_stats.py" in lines[0] and "hires_input_target_panel.py" in lines[1]
-    for line in lines:
+    expected = ["hires_gaussian_stats.py", "hires_input_target_panel.py", "hires_sharpen_probe.py"]
+    assert len(lines) == len(expected), "every tool of the job"
+    for line, tool in zip(lines, expected):
+        assert tool in line, line
         assert "model.camera_model eucm" in line, line
+        assert "''" not in line
 
 
 def test_the_pixel_conversion_states_what_it_assumed():
@@ -1210,6 +1214,111 @@ def test_the_pixel_conversion_states_what_it_assumed():
     for phrase in ("isotropic equivalent", "small angle", "area equivalent"):
         assert phrase in printed, phrase
     assert "PIXELS OF THE {token_size} PIXEL TOKEN GRID" in source, "the unit has to be named"
+
+
+# ---------------------------------------------------------------------------------------------------
+# 12. does the loss itself reward softness
+
+
+def circle_mask(size=64, radius=None):
+    radius = radius if radius is not None else size / 2 - 6
+    y, x = torch.meshgrid(
+        torch.arange(size, dtype=torch.float32), torch.arange(size, dtype=torch.float32), indexing="ij"
+    )
+    inside = ((x + 0.5 - size / 2) ** 2 + (y + 0.5 - size / 2) ** 2) <= radius**2
+    return inside.float()[None, None]
+
+
+def test_the_sharpening_blur_reads_nothing_from_outside_the_mask():
+    """The property both constraints rest on: a blur that reaches outside would ring the rim.
+
+    The check is direct rather than visual: change the pixels OUTSIDE the valid region to anything
+    at all and the blurred result inside must not move by a bit. A normalised convolution has that
+    property and an ordinary one does not.
+    """
+    probe = load_script("hires_sharpen_probe.py")
+    mask = circle_mask()
+    g = torch.Generator().manual_seed(2)
+    image = torch.rand(1, 3, 64, 64, generator=g)
+
+    quiet = image * mask
+    loud = quiet + (1 - mask) * 5.0  # wildly different outside, identical inside
+    first, window = probe.masked_blur(quiet, mask, 1.0)
+    second, _ = probe.masked_blur(loud, mask, 1.0)
+
+    inside = mask.expand_as(first) > 0.5
+    assert torch.allclose(first[inside], second[inside], atol=1e-5)
+    # the negative control: an ordinary blur of the same images really does differ inside
+    import torch.nn.functional as FF
+
+    pad = window // 2
+    naive_a = FF.avg_pool2d(FF.pad(quiet, (pad,) * 4, mode="reflect"), window, stride=1)
+    naive_b = FF.avg_pool2d(FF.pad(loud, (pad,) * 4, mode="reflect"), window, stride=1)
+    assert not torch.allclose(naive_a[inside], naive_b[inside], atol=1e-5)
+
+
+def test_the_scoring_mask_drops_every_pixel_whose_window_touched_the_edge():
+    """So no row of the table can hang on a seam, for the sharpened and the plain image alike."""
+    probe = load_script("hires_sharpen_probe.py")
+    mask = torch.zeros(1, 1, 32, 32)
+    mask[..., 8:24, 8:24] = 1.0
+    eroded = probe.erode(mask, 7)
+
+    assert eroded.sum() < mask.sum(), "an erosion that drops nothing is not an erosion"
+    # a 7 px window needs 3 px of margin on every side
+    assert float(eroded[0, 0, 11, 11]) == 1.0
+    assert float(eroded[0, 0, 8, 8]) == 0.0
+    assert float(eroded[0, 0, 10, 10]) == 0.0
+    assert float(eroded[0, 0, 0, 0]) == 0.0
+    # and it never keeps a pixel the original mask did not have
+    assert bool((eroded <= mask).all())
+
+
+def test_the_probe_can_report_a_rise_and_not_only_a_fall():
+    """A test whose answer is always the same answers nothing, so here is the opposite case.
+
+    The target is a sharp image and the rendering is a blurred copy of it, which is exactly the
+    situation where the softness IS the model's error. Sharpening has to gain there, and by a lot,
+    or the probe could not tell the two explanations apart and its verdict would be worthless.
+    """
+    probe = load_script("hires_sharpen_probe.py")
+    g = torch.Generator().manual_seed(5)
+    size = 64
+    mask = circle_mask(size)
+    # something with real structure in it; noise has nothing a sharpener could restore
+    base = torch.zeros(1, 3, size, size)
+    base[..., ::6, :] = 1.0
+    base[..., :, ::5] = 0.8
+    base = base + 0.1 * torch.rand(1, 3, size, size, generator=g)
+    target = base.clamp(0, 1)
+
+    soft, window = probe.masked_blur(target, mask, 1.2)
+    scoring = probe.erode(mask, window)
+    plain = probe.score(soft.unsqueeze(1), target.unsqueeze(1), scoring.unsqueeze(1))
+    sharpened, _ = probe.unsharp(soft, mask, 1.2, 1.0)
+    better = probe.score(sharpened.unsqueeze(1), target.unsqueeze(1), scoring.unsqueeze(1))
+
+    assert better["psnr"] > plain["psnr"] + 0.5, "sharpening a genuinely soft image has to gain"
+    assert better["ssim"] > plain["ssim"]
+
+
+def test_the_probe_scores_every_row_on_one_pixel_set():
+    """The plain rendering is scored on the ERODED mask too, or the rows are not comparable."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "scripts", "hires_sharpen_probe.py")).read()
+    body = source[source.index("scoring_mask = erode(") : source.index('if args.panel')]
+    assert 'rows["0.0"].append(score(pred, target, scoring))' in body, "the baseline uses it"
+    assert body.count("scoring)") >= 2, "and so does every sharpened row"
+    assert "kept_fraction" in body, "and how much the erosion cost is reported"
+
+
+def test_the_sharpen_probe_says_both_halves_of_the_answer():
+    """The best number and the best looking amount can differ, and that would be the finding."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "scripts", "hires_sharpen_probe.py")).read()
+    assert "best psnr at amount" in source and "best ssim at amount" in source
+    assert "LOOKS best" in source, "the picture has to be asked for, not only the table"
+    assert "psnr FALLS" in source and "psnr RISES" in source, "both verdicts have to be spelled out"
 
 
 def test_the_diagnosis_and_the_correction_call_an_edge_the_same_thing():

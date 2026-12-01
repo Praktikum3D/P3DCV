@@ -13,6 +13,9 @@
 #     is the direct check on whether it does what it exists for.
 #   * input_target_*.png, a view the Gaussians were BUILT on beside one they were not, with the two
 #     sources as the ceiling, which is the picture of the gap psnr_input and psnr measure.
+#   * sharpen_probe.txt and .png, what the metric says when a finished rendering is sharpened. If
+#     psnr falls while the picture gets sharper, the objective prefers the softer image and no
+#     capacity can work around it; if it rises, the softness was the model's to fix.
 #
 # Variables: RUN_NAME, CKPT, CONFIG, ENV_NAME, DIFFICULTY, CAMERA, DATA_PATH, OUT_DIR, SCENES,
 # RINGS, CROP, ZOOM, SEED, IMAGE. Everything after the script name is passed to BOTH tools.
@@ -67,8 +70,11 @@ fi
 # its --config, and an array that is never empty cannot show the bug.
 STATS_ARGS=("${COMMON[@]}" --scenes "${SCENES:-8}" --rings "${RINGS:-4}")
 PANEL_ARGS=("${COMMON[@]}" --scenes "${PANELS:-4}" --crop "${CROP:-96}" --zoom "${ZOOM:-3}")
+SHARPEN_ARGS=("${COMMON[@]}" --scenes "${SCENES:-8}" --amounts "${AMOUNTS:-0.25,0.5,1.0,2.0}"
+              --sigma "${SIGMA:-1.0}" --crop "${CROP:-96}" --zoom "${ZOOM:-3}" --panel)
 STATS_ARGS+=("$@")
 PANEL_ARGS+=("$@")
+SHARPEN_ARGS+=("$@")
 
 mkdir -p "$OUT_DIR"
 echo "Teil 0 artifacts for $CKPT on $EVAL_PATH"
@@ -76,6 +82,9 @@ in_container bash -c "cd '$REPO_DIR' && python scripts/hires_gaussian_stats.py \
     $(printf '%q ' "${STATS_ARGS[@]}")"
 in_container bash -c "cd '$REPO_DIR' && python scripts/hires_input_target_panel.py \
     $(printf '%q ' "${PANEL_ARGS[@]}")"
+in_container bash -c "cd '$REPO_DIR' && python scripts/hires_sharpen_probe.py \
+    $(printf '%q ' "${SHARPEN_ARGS[@]}")"
 
 cat "$OUT_DIR/gaussian_stats.txt"
+cat "$OUT_DIR/sharpen_probe.txt"
 ls -la "$OUT_DIR"
