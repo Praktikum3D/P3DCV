@@ -59,12 +59,23 @@ else
     COMMON+=(-s dataset.camera_augmentation false)
 fi
 
+# Everything goes into ONE array per tool, including the caller's extra arguments, and only that
+# array is ever expanded. `printf '%q ' "$@"` interpolated straight into the command line is the
+# trap: bash applies the format once even when there is nothing to format, so with no extra
+# arguments it prints '' and the tool is handed an empty argument it cannot parse. The other job
+# scripts here never hit it only because each of them expands a single array that always carries
+# its --config, and an array that is never empty cannot show the bug.
+STATS_ARGS=("${COMMON[@]}" --scenes "${SCENES:-8}" --rings "${RINGS:-4}")
+PANEL_ARGS=("${COMMON[@]}" --scenes "${PANELS:-4}" --crop "${CROP:-96}" --zoom "${ZOOM:-3}")
+STATS_ARGS+=("$@")
+PANEL_ARGS+=("$@")
+
 mkdir -p "$OUT_DIR"
 echo "Teil 0 artifacts for $CKPT on $EVAL_PATH"
 in_container bash -c "cd '$REPO_DIR' && python scripts/hires_gaussian_stats.py \
-    $(printf '%q ' "${COMMON[@]}") --scenes ${SCENES:-8} --rings ${RINGS:-4} $(printf '%q ' "$@")"
+    $(printf '%q ' "${STATS_ARGS[@]}")"
 in_container bash -c "cd '$REPO_DIR' && python scripts/hires_input_target_panel.py \
-    $(printf '%q ' "${COMMON[@]}") --scenes ${PANELS:-4} --crop ${CROP:-96} --zoom ${ZOOM:-3} $(printf '%q ' "$@")"
+    $(printf '%q ' "${PANEL_ARGS[@]}")"
 
 cat "$OUT_DIR/gaussian_stats.txt"
 ls -la "$OUT_DIR"

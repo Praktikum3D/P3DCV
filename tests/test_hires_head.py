@@ -30,6 +30,7 @@ import io
 import math
 import os
 import random as pyrandom
+import shutil
 import sys
 import tempfile
 
@@ -1090,6 +1091,112 @@ def test_the_teil0_job_runs_both_tools_on_one_checkpoint():
     assert "scripts/hires_gaussian_stats.py" in script
     assert "scripts/hires_input_target_panel.py" in script
     assert "--seed" in script, "both arms of any comparison have to see the same draw"
+
+
+def job_command_lines(tmp_path, script_name, extra=(), **environment):
+    """Run a job script for real against a stubbed container and return what it would have run.
+
+    The container, the data and the checkpoint are all stubs, so nothing is launched and nothing is
+    read; what is exercised is the part that broke, the construction of the command line. Running
+    the script rather than reading it is the point: the fault was a shell expansion, and no amount
+    of grepping the source would have shown it.
+    """
+    import subprocess
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = tmp_path / "repo"
+    (root / "slurm").mkdir(parents=True)
+    shutil.copy(os.path.join(repo, "slurm", script_name), root / "slurm" / script_name)
+    (root / "slurm" / "common.sh").write_text(
+        "export PROJECT_DIR=/stub\nexport REPO_DIR=%s\nexport DATA_DIR=/stub/data\n"
+        "export PRETRAINED_DIR=/stub/pre\nexport RUNS_DIR=%s\nexport IMAGE=/stub/img.sqsh\n"
+        "in_container() { printf '%%s\\n' \"$*\"; }\n" % (root, tmp_path / "runs")
+    )
+    # Two run directories, because the comparison job needs an old run and a new one; the others
+    # ignore the second and are unaffected by it being there.
+    run_dir = tmp_path / "runs" / "a-run"
+    other_dir = tmp_path / "runs" / "b-run"
+    for folder in (run_dir, other_dir):
+        folder.mkdir(parents=True)
+        (folder / "last.pt").write_text("")
+        (folder / "config.yaml").write_text("")
+    data = tmp_path / "env" / "Data_hard"
+    data.mkdir(parents=True)
+    (data / "image_lcam_fish.zip").write_text("")
+
+    env = dict(os.environ)
+    env.update(
+        {
+            "REPO_DIR": str(root),
+            "RUN_NAME": "a-run",
+            "RUN_DIR": str(run_dir),
+            "OLD_RUN": "a-run",
+            "NEW_RUN": "b-run",
+            "OLD_DIR": str(run_dir),
+            "NEW_DIR": str(other_dir),
+            "ENV_NAME": str(data / "image_lcam_fish.zip"),
+            "OUT_DIR": str(tmp_path / "out"),
+            **{k: str(v) for k, v in environment.items()},
+        }
+    )
+    done = subprocess.run(
+        ["bash", str(root / "slurm" / script_name), *extra],
+        capture_output=True, text=True, env=env, cwd=str(root),
+    )
+    # The return code is not the signal here: the stubbed container runs nothing, so the `cat` of
+    # the report at the end of every one of these scripts has nothing to read and exits non zero.
+    # What is being tested is the command line that would have been run, and a script that died
+    # before building one produces no line at all, which the caller asserts on.
+    lines = [
+        line for line in done.stdout.splitlines()
+        if "python scripts/" in line or "python evaluate.py" in line
+    ]
+    assert lines, f"no command was built; stderr was:\n{done.stderr[-2000:]}"
+    return lines
+
+
+@pytest.mark.parametrize("script_name", [
+    "hires_teil0.sh", "hires_compare.sh", "hires_evaluate.sh",
+    "hires_slant_diagnosis.sh", "hires_antialias_split.sh",
+])
+def test_a_job_script_called_with_no_extra_arguments_passes_no_empty_one(tmp_path, script_name):
+    """The normal call, which is the one that was broken.
+
+    `printf '%q ' "$@"` interpolated into a command line prints '' when there are no arguments,
+    because bash applies the format once even with nothing to format. hires_teil0.sh did that and
+    died after seven seconds on "unrecognized arguments:" with an empty argument. The other four
+    expand a single array that always carries its own --config, so an empty expansion was never
+    possible there; this test holds all five to the property rather than to the reason.
+    """
+    lines = job_command_lines(tmp_path, script_name)
+    assert lines, "the script has to run something"
+    for line in lines:
+        assert "''" not in line, f"an empty argument in: {line}"
+        assert '""' not in line, f"an empty argument in: {line}"
+        assert not line.rstrip().endswith("python scripts/hires_gaussian_stats.py")
+
+
+@pytest.mark.parametrize("script_name", ["hires_teil0.sh", "hires_evaluate.sh"])
+def test_a_job_script_still_forwards_the_extra_arguments(tmp_path, script_name):
+    """The fix must not throw away what the caller passed; both of these were used today."""
+    extra = ["-s", "model.tile_scale_log_shift", "-0.25",
+             "-s", "training.view_selector.max_frame_dist", "12"]
+    lines = job_command_lines(tmp_path, script_name, extra=extra)
+    for line in lines:
+        assert "model.tile_scale_log_shift" in line and "-0.25" in line, line
+        assert "training.view_selector.max_frame_dist" in line and "12" in line, line
+        assert "''" not in line
+
+
+def test_the_teil0_job_gives_both_tools_the_same_extra_arguments(tmp_path):
+    """Two tools in one job, so an override has to reach both or they describe different runs."""
+    lines = job_command_lines(
+        tmp_path, "hires_teil0.sh", extra=["-s", "model.camera_model", "eucm"]
+    )
+    assert len(lines) == 2, "the stats and the panel"
+    assert "hires_gaussian_stats.py" in lines[0] and "hires_input_target_panel.py" in lines[1]
+    for line in lines:
+        assert "model.camera_model eucm" in line, line
 
 
 def test_the_pixel_conversion_states_what_it_assumed():
