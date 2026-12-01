@@ -656,7 +656,20 @@ class ERayZer(nn.Module):
         deviation = view_head(view_tokens).float()                                # [b, v_all, 1]
         return activation(scene_logit[:, None] + deviation)
 
-    def forward(self, data, iter=0, create_visual=False, render_video=False):
+    def forward(
+        self,
+        data,
+        iter=0,
+        create_visual=False,
+        render_video=False,
+        fxfycxcy_override=None,
+        c2w_override=None,
+    ):
+        """`fxfycxcy_override` and `c2w_override` are optional and off by default; with both absent
+        this method is the one it was before they existed. Each replaces what the network predicted
+        at the single point where that quantity is last written, so the whole reconstruction is
+        built with it. See replace_intrinsics and replace_poses, and mind the scale on the poses.
+        """
         image_all = data['image'] * 2.0 - 1.0                                     # [b, v_all, c, h, w], range (0,1) to (-1,1)
         b, v, c, h, w = image_all.shape
         device = image_all.device
@@ -775,6 +788,19 @@ class ERayZer(nn.Module):
                     # Exactly 1.0 and detached from both heads, which makes the camera the plain UCM.
                     beta = torch.ones_like(beta)
                 pred_fxfycxcy = torch.cat([pred_fxfycxcy, beta.to(pred_fxfycxcy)], dim=-1)
+        if fxfycxcy_override is not None:
+            # Build the scene with a camera that comes from outside instead of the predicted one.
+            # Here and nowhere else, because this is the last line that writes pred_fxfycxcy and
+            # every later reader of the intrinsics (the plucker rays of the input views, the
+            # pixelaligned Gaussian centres, the render of the target views, the returned camera)
+            # reads it. Replacing it at this one point is therefore the same as predicting that
+            # camera, which is exactly what the rebuilt reconstruction has to mean.
+            pred_fxfycxcy = replace_intrinsics(fxfycxcy_override, pred_fxfycxcy, b, v_all)
+        if c2w_override is not None:
+            # The same for the poses, at the same point and for the same reason: every later reader
+            # of the poses reads pred_c2w. The caller has to have aligned them into this model's
+            # frame and scale already, see replace_poses and camera_eval.align_similarity.
+            pred_c2w = replace_poses(c2w_override, pred_c2w, b, v_all)
         if iter < self.freeze_focal_steps:
             pred_fxfycxcy = pred_fxfycxcy.detach()
         normalized = True
@@ -1270,6 +1296,70 @@ class ERayZer(nn.Module):
             rendered_images_video=all_renderings
         )
         return render_results
+
+
+def replace_intrinsics(override, predicted, b, v):
+    """`override` in the place of the intrinsics `predicted`, [b, v, d] like them.
+
+    The camera a reconstruction is BUILT with, handed in from outside. The benchmark uses it to ask
+    the one question the rescoring of a frozen scene cannot answer: a scene rendered with a corrected
+    camera loses PSNR because its Gaussians are pixel aligned to the camera that built it, so the
+    only way to find out whether the corrected camera is better is to build the scene with it.
+
+    `override` is [b, v, d] or [b*v, d] in the layout `ERayZer.forward` returns as `result.fxfycxcy`,
+    which is the NORMALISED form: fx and cx as fractions of the width, fy and cy of the height, with
+    alpha and beta, where the camera model has them, appended unnormalised. It has to carry exactly
+    as many views and exactly as many parameters as the prediction, padding views included, because
+    it replaces it entirely and a silently broadcast row would be a different camera per view
+    without looking like one.
+
+    It is cast to the dtype and device of the prediction rather than taken as it comes. Under
+    autocast the predicted intrinsics are bf16, and a float32 override would otherwise change the
+    dtype of everything downstream of them, which would be a second difference on top of the camera.
+
+    Only the intrinsics move. The poses are not touched, deliberately: a per scene refinement fits
+    the focal length of the camera and leaves the poses where the network put them, so an override
+    that also moved the poses would be answering a different question.
+    """
+    if not torch.is_tensor(override):
+        raise TypeError(f"the intrinsics override has to be a tensor, got {type(override).__name__}")
+    if override.ndim == 2 and override.shape[0] == b * v:
+        override = rearrange(override, '(b v) d -> b v d', b=b, v=v)
+    if override.ndim != 3 or tuple(override.shape) != tuple(predicted.shape):
+        raise ValueError(
+            f"the intrinsics override is {tuple(override.shape)} but the predicted intrinsics are "
+            f"{tuple(predicted.shape)}; it replaces them, so it has to have the same shape, with "
+            f"one row per view (padding views included) and one column per camera parameter"
+        )
+    return override.to(device=predicted.device, dtype=predicted.dtype)
+
+
+def replace_poses(override, predicted, b, v):
+    """`override` in the place of the poses `predicted`, [b, v, 4, 4] like them.
+
+    The twin of `replace_intrinsics`, at the same point and with the same contract, because the two
+    oracles answer the same shape of question and a reader should not have to learn two mechanisms.
+    Where that one says "only the intrinsics move", this one moves only the poses.
+
+    THE SCALE IS THE TRAP. Camera poses are determined only up to a similarity: rotate, translate
+    and SCALE the whole set and nothing about the pictures changes, because the depths the model
+    predicts scale with them. Ground truth poses dropped in as they come are therefore in a
+    different unit from the depths the head learned, and the reconstruction collapses while still
+    producing a number. The caller has to align them first, see
+    `erayzer_core.utils.camera_eval.align_similarity`; this function will not do it silently,
+    because an alignment hidden in here would be invisible at the call site that depends on it.
+    """
+    if not torch.is_tensor(override):
+        raise TypeError(f"the pose override has to be a tensor, got {type(override).__name__}")
+    if override.ndim == 3 and override.shape[0] == b * v:
+        override = rearrange(override, '(b v) i j -> b v i j', b=b, v=v)
+    if override.ndim != 4 or tuple(override.shape) != tuple(predicted.shape):
+        raise ValueError(
+            f"the pose override is {tuple(override.shape)} but the predicted poses are "
+            f"{tuple(predicted.shape)}; it replaces them, so it has to have the same shape, with "
+            "one 4 by 4 per view, padding views included"
+        )
+    return override.to(device=predicted.device, dtype=predicted.dtype)
 
 
 def get_cam_se3(cam_info):

@@ -69,6 +69,18 @@ EVAL_ARGS=(
     -s training.resume_ckpt none
     -s training.num_workers "${NUM_WORKERS:-4}"
 )
+# ORACLE_CAMERA=1 / ORACLE_POSE=1 build the scene with the TRUE camera or the TRUE poses from the
+# batch instead of what the network predicts, which says how much of the blur is on their account.
+# Both need CAMERA_AUG=1: only the augmentation knows the truth, and the stored frames carry a
+# nominal fx = width / 2 that is not the camera of a 195 degree lcam_fish. An oracle run's absolute
+# numbers are comparable only with a run of the same config and the same scenes with the oracle
+# off; metrics.txt says so too.
+if [[ -n "${ORACLE_CAMERA:-}" && "$ORACLE_CAMERA" != "0" ]]; then
+    EVAL_ARGS+=(-s evaluation.oracle_camera true)
+fi
+if [[ -n "${ORACLE_POSE:-}" && "$ORACLE_POSE" != "0" ]]; then
+    EVAL_ARGS+=(-s evaluation.oracle_pose true)
+fi
 # RENDER_INPUT_VIEWS=1 also renders and scores the INPUT views, adding psnr_input, ssim_input and
 # the gap to psnr. It costs a second render of the whole scene and answers where the blur is: in the
 # representation, or in carrying it to a viewpoint the Gaussians were not built on.

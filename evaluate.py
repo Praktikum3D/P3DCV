@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 import erayzer_core  # noqa: F401
 from erayzer_core.model.utils_gaussian import loss_render_mask
-from erayzer_core.utils.camera_eval import evaluate_camera_pose_metrics
+from erayzer_core.utils.camera_eval import align_similarity, evaluate_camera_pose_metrics
 from erayzer_core.utils.image_metrics import ssim
 from train import adapt_gaussian_head
 from training.datasets import build_dataset as build_config_dataset
@@ -146,6 +146,18 @@ LOWRES_CAVEAT_RESAMPLED_TARGET = (
 )
 
 
+ORACLE_NOTE = (
+    "This run replaced part of what the network predicts with the truth from the batch, so its "
+    "absolute numbers belong to NO table but its own. Read it only against a run of the same "
+    "config on the same scenes with the oracle off; the difference is the answer and the levels "
+    "are not. An oracle also only exists where the truth does, which is the camera augmentation: "
+    "it draws every camera and every pose, so dataset.camera_augmentation must be on and the "
+    "holdout numbers, which come from the stored frames, are a different measurement entirely. A "
+    "pose oracle additionally costs a second forward pass, because the true poses have to be "
+    "aligned into the frame and the scale the model works in before they mean anything."
+)
+"""Why an oracle run's levels may not be compared with anything else, written where it is read."""
+
 INPUT_VIEW_NOTE = (
     "psnr_input scores the INPUT views, the ones the Gaussians are pixel aligned to, so it asks "
     "whether the model can reproduce what it was shown rather than predict what it was not. It is "
@@ -194,6 +206,87 @@ def score_views(
     return ((pred - target).pow(2) * mask).flatten(2).sum(2) / (
         mask.flatten(2).sum(2) * channels
     ).clamp_min(1.0)
+
+
+def pad_views_like_model(values: torch.Tensor, v_all: int) -> torch.Tensor:
+    """Repeat the last view up to `v_all`, which is what ERayZer.forward does to the images.
+
+    An override replaces the predicted quantity for EVERY view, padding views included, so the
+    truth has to be padded the same way or the shapes will not match. With the ten views the real
+    config uses nothing is padded and this returns its input.
+    """
+    if values.shape[1] >= v_all:
+        return values[:, :v_all]
+    extra = v_all - values.shape[1]
+    tail = values[:, -1:].repeat(1, extra, *([1] * (values.ndim - 2)))
+    return torch.cat([values, tail], dim=1)
+
+
+def true_intrinsics(batch: Dict[str, torch.Tensor], predicted: torch.Tensor) -> torch.Tensor:
+    """The camera the augmentation drew, in the layout and the columns the model predicts.
+
+    `batch["fxfycxcy"]` is already normalised by the image size and already per view. The camera
+    models with extra shape parameters need them appended: alpha from `aug_alpha_true`, which the
+    loader reports per sample or per view, and beta, which is 1 for every camera the augmentation
+    can draw, since it draws UCM and not EUCM cameras.
+
+    Only correct where the augmentation drew the camera. On the stored frames `batch["fxfycxcy"]`
+    carries the nominal fx = width / 2 of the pinhole convention, which for the 195 degree
+    equidistant lcam_fish is not the camera at all, so an oracle there would force a WRONG camera
+    and print it as an upper bound; `oracle_overrides` refuses that case rather than computing it.
+    """
+    b, v_all = predicted.shape[0], predicted.shape[1]
+    truth = pad_views_like_model(batch["fxfycxcy"].to(predicted), v_all)
+    columns = predicted.shape[-1]
+    if columns == 4:
+        return truth
+    alpha = batch["aug_alpha_true"].to(predicted)
+    alpha = alpha.reshape(b, -1, 1) if alpha.ndim > 1 else alpha.reshape(b, 1, 1).expand(b, v_all, 1)
+    truth = torch.cat([truth, pad_views_like_model(alpha.expand(b, max(alpha.shape[1], 1), 1), v_all)], dim=-1)
+    if columns == 6:  # EUCM beta, and every camera the augmentation draws is a UCM, so exactly 1
+        truth = torch.cat([truth, torch.ones_like(truth[..., :1])], dim=-1)
+    return truth
+
+
+def oracle_overrides(config: edict, batch, result, model, device):
+    """What to hand `ERayZer.forward` for this run's oracles, and the scale the poses were aligned by.
+
+    Returns (fxfycxcy_override, c2w_override, scale) with None where an oracle is off. The pose
+    alignment needs the model's own poses, so a pose oracle costs the forward pass that `result`
+    came from; that is why this takes a result rather than producing one.
+    """
+    evaluation = config.get("evaluation", edict())
+    want_camera = bool(evaluation.get("oracle_camera", False))
+    want_pose = bool(evaluation.get("oracle_pose", False))
+    if not (want_camera or want_pose):
+        return None, None, None
+    if not bool(config.get("dataset", edict()).get("camera_augmentation", False)):
+        raise ValueError(
+            "an oracle needs the truth, and only dataset.camera_augmentation has it: it draws "
+            "every camera and every pose. On the stored frames batch['fxfycxcy'] is the nominal "
+            "fx = width / 2 of the pinhole convention, which is not the camera of a 195 degree "
+            "equidistant lcam_fish, so an oracle there would force a wrong camera and print it as "
+            "an upper bound. Run the oracle on the augmented path and compare it only with itself."
+        )
+
+    predicted_k = result.fxfycxcy.reshape(result.c2w.shape[0], result.c2w.shape[1], -1)
+    camera = true_intrinsics(batch, predicted_k) if want_camera else None
+
+    pose, scale = None, None
+    if want_pose:
+        v_all = result.c2w.shape[1]
+        truth = pad_views_like_model(batch["c2w"].to(result.c2w), v_all)
+        aligned = []
+        scales = []
+        for sample in range(truth.shape[0]):
+            # Into the frame and the scale this model works in. Without it the true poses are in a
+            # unit the predicted depths know nothing about and the reconstruction collapses.
+            fitted, factor = align_similarity(truth[sample].float(), result.c2w[sample].float())
+            aligned.append(fitted)
+            scales.append(float(factor))
+        pose = torch.stack(aligned).to(result.c2w)
+        scale = sum(scales) / len(scales)
+    return camera, pose, scale
 
 
 def autocast_context(config: edict, device: torch.device):
@@ -297,6 +390,14 @@ def main() -> None:
             + (", with the fly through video" if want_video else "")
         )
 
+    oracle_camera = bool(config.evaluation.get("oracle_camera", False))
+    oracle_pose = bool(config.evaluation.get("oracle_pose", False))
+    want_oracle = oracle_camera or oracle_pose
+    oracle_scales: list = []
+    if want_oracle and rank == 0:
+        print(
+            f"ORACLE RUN (camera={oracle_camera}, pose={oracle_pose}). {ORACLE_NOTE}"
+        )
     batches_scored = 0
     mse_sum = torch.tensor(0.0, device=device)
     mse_lowres_sum = torch.tensor(0.0, device=device)
@@ -314,6 +415,20 @@ def main() -> None:
             }
             with autocast_context(config, device):
                 result = model(batch, render_video=want_video)
+                if want_oracle:
+                    # The oracle run scores a SECOND reconstruction, built with the truth in place
+                    # of what the network predicted. The first pass above is what the pose
+                    # alignment needs, and is thrown away otherwise.
+                    camera_override, pose_override, pose_scale = oracle_overrides(
+                        config, batch, result, model, device
+                    )
+                    oracle_scales.append(pose_scale)
+                    result = model(
+                        batch,
+                        render_video=want_video,
+                        fxfycxcy_override=camera_override,
+                        c2w_override=pose_override,
+                    )
 
             pred = result.render.clamp(0, 1)
             target = result.get("target_image", batch["image"])
@@ -519,6 +634,13 @@ def main() -> None:
                 handle.write(f"psnr_lowres: {avg_sample_psnr_lowres:.4f}\n")
                 handle.write(f"ssim_lowres: {avg_sample_ssim_lowres:.4f}\n")
                 handle.write(f"lowres_size: {render_size // factor}\n")
+            handle.write(f"oracle_camera: {oracle_camera}\n")
+            handle.write(f"oracle_pose: {oracle_pose}\n")
+            if want_oracle:
+                known = [s for s in oracle_scales if s is not None]
+                if known:
+                    handle.write(f"oracle_pose_align_scale: {sum(known)/len(known):.6f}\n")
+                handle.write(f"# {ORACLE_NOTE}\n")
             for key in input_keys:
                 handle.write(f"{key}: {input_means[key]:.4f}\n")
             if "psnr_input" in input_means:

@@ -563,6 +563,201 @@ def test_a_run_without_the_switch_keeps_the_old_columns(tiny_root, monkeypatch):
     ]
 
 
+# ---------------------------------------------------------------------------------------------------
+# 10. the two oracles: build the scene with the true camera, or the true poses
+
+
+def test_the_similarity_alignment_recovers_an_exact_similarity():
+    """The arithmetic, against a similarity put in by hand, including the scale."""
+    from erayzer_core.utils.camera_eval import align_similarity
+
+    g = torch.Generator().manual_seed(0)
+    n = 7
+    source = torch.eye(4).repeat(n, 1, 1)
+    source[:, :3, 3] = torch.randn(n, 3, generator=g)
+    source[:, :3, :3] = torch.linalg.qr(torch.randn(n, 3, 3, generator=g))[0]
+    rotation = torch.linalg.qr(torch.randn(3, 3, generator=g))[0]
+    rotation = rotation * torch.det(rotation).sign()
+    factor, shift = 3.7, torch.tensor([1.0, -2.0, 0.5])
+
+    target = source.clone()
+    target[:, :3, :3] = rotation @ source[:, :3, :3]
+    target[:, :3, 3] = factor * (source[:, :3, 3] @ rotation.T) + shift
+
+    aligned, scale = align_similarity(source, target)
+    assert scale.item() == pytest.approx(factor, rel=1e-4)
+    assert (aligned - target).abs().max().item() < 1e-5
+
+
+def test_the_alignment_refuses_to_invent_a_scale_it_cannot_know():
+    """One camera, or all of them in one spot, carries no scale information at all."""
+    from erayzer_core.utils.camera_eval import align_similarity
+
+    still = torch.eye(4).repeat(4, 1, 1)  # four cameras, all at the origin
+    target = torch.eye(4).repeat(4, 1, 1)
+    target[:, :3, 3] = torch.tensor([5.0, 0.0, 0.0])
+    _, scale = align_similarity(still, target)
+    assert scale.item() == pytest.approx(1.0), "no spread, no scale, and no guess either"
+
+    single = torch.eye(4)[None]
+    _, scale = align_similarity(single, single.clone())
+    assert scale.item() == pytest.approx(1.0)
+
+
+def test_the_alignment_never_returns_a_mirror():
+    """A reflection fits the centres just as well and is not a rotation; the determinant decides."""
+    from erayzer_core.utils.camera_eval import align_similarity
+
+    g = torch.Generator().manual_seed(3)
+    n = 6
+    source = torch.eye(4).repeat(n, 1, 1)
+    source[:, :3, 3] = torch.randn(n, 3, generator=g)
+    target = source.clone()
+    target[:, :3, 3] = source[:, :3, 3] * torch.tensor([1.0, 1.0, -1.0])  # mirrored
+
+    aligned, _ = align_similarity(source, target)
+    recovered = aligned[:, :3, :3] @ source[:, :3, :3].transpose(1, 2)
+    assert torch.allclose(torch.det(recovered), torch.ones(n), atol=1e-4)
+
+
+@needs_gpu
+def test_both_overrides_are_off_by_default_and_change_the_scene_when_on(monkeypatch):
+    """With neither passed the forward pass is the one that existed before they did."""
+    model = build(1, monkeypatch, views=10, inputs=5)
+    data = batch(1, views=10)
+    with torch.no_grad():
+        plain = model(data)
+        again = model(data, fxfycxcy_override=None, c2w_override=None)
+    assert torch.equal(plain.render, again.render)
+
+    with torch.no_grad():
+        moved = model(data, fxfycxcy_override=plain.fxfycxcy.reshape(1, 10, -1) * 1.3)
+    assert not torch.equal(moved.render, plain.render), "the camera override has to reach the scene"
+
+    shifted = plain.c2w.clone()
+    shifted[:, :, :3, 3] += 0.2
+    with torch.no_grad():
+        posed = model(data, c2w_override=shifted)
+    assert not torch.equal(posed.render, plain.render), "the pose override has to reach the scene"
+
+
+@needs_gpu
+def test_an_override_of_the_wrong_shape_is_refused(monkeypatch):
+    """It replaces the prediction entirely, so a broadcast row would be a silent different camera."""
+    from erayzer_core.model.erayzer import replace_poses
+
+    model = build(1, monkeypatch, views=10, inputs=5)
+    data = batch(1, views=10)
+    with torch.no_grad():
+        plain = model(data)
+
+    with pytest.raises(ValueError, match="same shape"):
+        model(data, c2w_override=plain.c2w[:, :3])
+    with pytest.raises(ValueError, match="same shape"):
+        model(data, fxfycxcy_override=plain.fxfycxcy.reshape(1, 10, -1)[..., :3])
+    with pytest.raises(TypeError):
+        replace_poses([[0.0]], plain.c2w, 1, 10)
+
+
+@needs_gpu
+def test_unaligned_true_poses_visibly_collapse_the_reconstruction(monkeypatch):
+    """The scale is the trap, and this is the proof that the alignment is what springs it.
+
+    Poses are determined only up to a similarity, so ground truth poses dropped in as they come are
+    in a unit the model's depths know nothing about. The reconstruction then falls apart while
+    still producing a number. If this test ever stopped failing for the unaligned case, the
+    alignment would have stopped doing anything and the oracle would be measuring something other
+    than what it claims.
+    """
+    from erayzer_core.utils.camera_eval import align_similarity
+
+    model = build(1, monkeypatch, views=10, inputs=5)
+    data = batch(1, views=10)
+    with torch.no_grad():
+        plain = model(data)
+
+    # a "ground truth" in another frame and another unit, which is what batch["c2w"] is
+    g = torch.Generator().manual_seed(11)
+    rotation = torch.linalg.qr(torch.randn(3, 3, generator=g))[0]
+    rotation = (rotation * torch.det(rotation).sign()).to("cuda")
+    truth = plain.c2w.clone()
+    truth[0, :, :3, :3] = rotation @ plain.c2w[0, :, :3, :3]
+    truth[0, :, :3, 3] = 25.0 * (plain.c2w[0, :, :3, 3] @ rotation.T) + torch.tensor(
+        [4.0, -3.0, 7.0], device="cuda"
+    )
+
+    with torch.no_grad():
+        raw = model(data, c2w_override=truth)
+    aligned, scale = align_similarity(truth[0].float(), plain.c2w[0].float())
+    assert scale.item() == pytest.approx(1 / 25.0, rel=1e-3), "the alignment found the unit"
+    with torch.no_grad():
+        fixed = model(data, c2w_override=aligned[None].to(truth))
+
+    # The geometry is where the collapse is unambiguous, and it is the primary assertion: the
+    # cameras of the unaligned run really are twenty five times further out, which is the whole
+    # point, while the aligned ones are back where the model put them. The rendered IMAGE of a
+    # randomly initialised model is low contrast mush, so its psnr moves far less than the scene
+    # does; on a trained model it would move much more, and that is exactly why the picture is the
+    # weaker instrument here and the geometry is the stronger one.
+    raw_extent = raw.ray_o[0, :, :, 0, 0].norm(dim=-1).mean()
+    fixed_extent = fixed.ray_o[0, :, :, 0, 0].norm(dim=-1).mean()
+    plain_extent = plain.ray_o[0, :, :, 0, 0].norm(dim=-1).mean()
+    assert fixed_extent.item() == pytest.approx(plain_extent.item(), rel=1e-3), "aligned is home"
+    assert raw_extent.item() > 10.0 * max(fixed_extent.item(), 1e-6), "unaligned is far away"
+
+    # the aligned poses are the predicted ones again, so the picture comes back
+    assert psnr(fixed.render, plain.render) > 40.0
+    # and the unaligned ones do not come close to that
+    assert psnr(fixed.render, plain.render) > psnr(raw.render, plain.render) + 8.0
+
+
+@needs_gpu
+def test_the_oracle_refuses_the_path_where_the_truth_is_not_the_truth(tiny_root, monkeypatch):
+    """On the stored frames batch['fxfycxcy'] is the nominal fx = width / 2 of the pinhole
+    convention, which for a 195 degree equidistant lcam_fish is not the camera. An oracle there
+    would force a WRONG camera and print it as an upper bound, so it is refused rather than
+    computed.
+    """
+    import evaluate
+
+    cfg = config(1, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with pytest.raises(ValueError, match="camera_augmentation"):
+            run_evaluation(
+                tmp, cfg, tiny_root, monkeypatch, evaluation__oracle_camera="true"
+            )
+
+
+def test_the_truth_is_padded_the_way_the_model_pads_its_views():
+    """An override covers every view including the padded repeats, or the shapes will not match."""
+    import evaluate
+
+    values = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4)
+    padded = evaluate.pad_views_like_model(values, 10)
+    assert padded.shape == (2, 10, 4)
+    assert torch.equal(padded[:, :3], values)
+    for view in range(3, 10):
+        assert torch.equal(padded[:, view], values[:, -1]), "the last view is the one repeated"
+    # already long enough, nothing happens
+    assert torch.equal(evaluate.pad_views_like_model(values, 3), values)
+
+
+def test_the_oracle_note_travels_with_the_number():
+    """Its absolute level belongs to no table but its own, and the file has to say so."""
+    import evaluate
+
+    for phrase in ("belong to NO table", "camera augmentation", "second forward pass"):
+        assert phrase in evaluate.ORACLE_NOTE, phrase
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "evaluate.py")).read()
+    assert 'handle.write(f"# {ORACLE_NOTE}\\n")' in source
+    assert "ORACLE RUN (camera=" in source, "and it is printed at the start, not only at the end"
+
+
 def test_the_diagnosis_and_the_correction_call_an_edge_the_same_thing():
     """One constant, imported in both places, or "the same criterion" stops being true."""
     from erayzer_core.model.erayzer import DEFAULT_TANGENT_MAX_STEP
@@ -2075,6 +2270,10 @@ def test_the_comparison_job_names_both_runs_and_their_own_configs():
     # and so is the input view scoring
     assert '[[ -n "${RENDER_INPUT_VIEWS:-}" ' in evaluation
     assert "-s model.render_input_views true" in evaluation
+    # and both oracles
+    assert "-s evaluation.oracle_camera true" in evaluation
+    assert "-s evaluation.oracle_pose true" in evaluation
+    assert "CAMERA_AUG=1" in evaluation, "the oracles need the path that knows the truth"
     # the holdout is read as stored unless the caller says otherwise
     assert "-s dataset.camera_augmentation false" in evaluation
     assert 'CONFIG="${CONFIG:-config/erayzer_train_tartanair.yaml}"' in evaluation
