@@ -1700,6 +1700,101 @@ def test_the_diagnosis_puts_every_slant_on_its_own_gaussian():
     assert not torch.equal(image.reshape(-1), per_gaussian.reshape(-1))
 
 
+def test_every_tool_runs_its_forward_pass_in_the_same_precision():
+    """One autocast context, built in one place, for everything that reports a number.
+
+    A second hand rolled one somewhere else would be a difference nobody finds later: the
+    transformer would compute in another precision and the numbers would not be comparable, while
+    everything still ran. It is also not optional, the attention of xformers has no float32 kernel
+    on the cluster's cards and a forward pass outside it raises.
+    """
+    import evaluate
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Every tool that runs a forward pass of the model, and all of them have to use the one
+    # context. hires_init_check.py had none at all and would have died on the cluster the way the
+    # slant diagnosis did, with an xformers kernel that has no float32 path.
+    for name in (
+        "evaluate.py",
+        "scripts/hires_slant_diagnosis.py",
+        "scripts/hires_compare_images.py",
+        "scripts/hires_init_check.py",
+    ):
+        source = open(os.path.join(repo, name)).read()
+        assert "autocast_context(" in source, name
+        assert "model(batch" in source, f"{name} is supposed to run a forward pass"
+        # nobody builds their own
+        assert "torch.autocast(" not in source or name == "evaluate.py", name
+    evaluation = open(os.path.join(repo, "evaluate.py")).read()
+    assert evaluation.count("torch.autocast(") == 1, "only the one inside autocast_context"
+
+    cpu = evaluate.autocast_context(edict({"training": {}}), torch.device("cpu"))
+    assert cpu.__class__.__name__ == "nullcontext"
+    for spelling, expected in (("bf16", torch.bfloat16), ("fp16", torch.float16)):
+        context = evaluate.autocast_context(
+            edict({"training": {"amp_dtype": spelling}}), torch.device("cuda")
+        )
+        assert context.fast_dtype == expected, spelling
+    off = evaluate.autocast_context(
+        edict({"training": {"use_amp": False}}), torch.device("cuda")
+    )
+    assert off._enabled is False
+
+
+@needs_gpu
+def test_the_slant_calibration_survives_the_autocast_of_the_real_path(monkeypatch):
+    """The inversion the diagnosis stands on, recomputed inside the context it really runs in.
+
+    The slant is rendered as a colour and read back with two calibration renders,
+    (render(v) - render(0)) / (render(1) - render(0)). That division is by a small number wherever
+    coverage is thin, so a reduced precision render anywhere in it would not fail, it would quietly
+    return a wrong slant and the diagnosis would still print a correlation.
+
+    A CONSTANT field is what makes this checkable: the rendering is an alpha weighted average of the
+    per Gaussian values, so a constant c has to come back as exactly c at every covered pixel,
+    whatever the coverage is. The renderer forces float32 on its inputs and 3DGEER turns autocast
+    off around itself, so the claim is that the constant survives; this is the measurement of it.
+    """
+    diagnosis = load_script("hires_slant_diagnosis.py")
+    import evaluate
+
+    cfg = config(1, views=4, inputs=2)
+    cfg.evaluation = edict({"checkpoint_path": "", "out_dir": ""})
+    # float16 rather than bfloat16: the development card has no bf16, and the question here is
+    # whether a reduced precision context leaks into the calibration at all, which fp16 asks just
+    # as well. The cluster runs the same code with bf16.
+    cfg.training.amp_dtype = "fp16"
+    cfg.training.use_amp = True
+
+    model = eucm_tests.build_model(cfg, monkeypatch)
+    data = batch(1, views=4)
+    with torch.no_grad(), evaluate.autocast_context(cfg, torch.device("cuda")):
+        result = model(data)
+    assert len(result.gaussians) == 1, "the diagnosis reads the Gaussian objects"
+
+    n = result.gaussians[0].get_xyz.shape[0]
+    ones = torch.ones(n, device="cuda")
+    zero_render = diagnosis.render_with_colour(model, result, torch.zeros_like(ones), IMAGE, IMAGE)
+    one_render = diagnosis.render_with_colour(model, result, ones, IMAGE, IMAGE)
+    span = one_render - zero_render
+    covered = span.abs() > 1e-3
+    assert covered.float().mean().item() > 0.2, "a blank rendering would make this vacuous"
+
+    for constant in (0.25, 1.0, 3.7, -0.5):
+        drawn = diagnosis.render_with_colour(model, result, ones * constant, IMAGE, IMAGE)
+        recovered = ((drawn - zero_render) / span)[covered]
+        assert recovered.dtype == torch.float32, "the calibration must not be done in half precision"
+        error = (recovered - constant).abs().max().item()
+        assert error < 1e-3, f"constant {constant} came back off by {error:.2e}"
+
+    # the negative control: a field that is not constant must not come back constant, or the
+    # inversion would be returning a number that carries no slant at all
+    varying = torch.linspace(0.0, 4.0, n, device="cuda")
+    drawn = diagnosis.render_with_colour(model, result, varying, IMAGE, IMAGE)
+    recovered = ((drawn - zero_render) / span)[covered]
+    assert recovered.std().item() > 0.05, "the inversion has to carry the variation of the field"
+
+
 def test_the_training_script_carries_both_levers():
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     script = open(os.path.join(repo, "slurm", "train_tartanair.sh")).read()

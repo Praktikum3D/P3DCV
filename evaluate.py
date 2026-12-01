@@ -160,6 +160,30 @@ def score_views(
     ).clamp_min(1.0)
 
 
+def autocast_context(config: edict, device: torch.device):
+    """The precision the forward pass of an evaluation runs in.
+
+    One function, so every tool that reports a number about a model runs its forward pass in the
+    same arithmetic. A second hand rolled autocast somewhere else would be a difference nobody
+    finds later: the transformer would compute in another precision and the numbers would not be
+    comparable with the ones from here, while everything still ran.
+
+    It also has to exist at all. The attention of xformers has no float32 kernel on the cluster's
+    cards, so a forward pass outside this context does not run slower, it raises. The renderer is
+    unaffected either way, `Renderer.forward` carries cast_inputs=torch.float32 and 3DGEER disables
+    autocast around itself, so every rendering is float32 whatever this returns.
+    """
+    amp_dtype = (
+        torch.bfloat16
+        if str(config.training.get("amp_dtype", "bf16")).lower() == "bf16"
+        else torch.float16
+    )
+    amp_enabled = bool(config.training.get("use_amp", True)) and device.type == "cuda"
+    if device.type != "cuda":
+        return nullcontext()
+    return torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled)
+
+
 def score_ssim(
     pred: torch.Tensor, target: torch.Tensor, mask: Optional[torch.Tensor]
 ) -> torch.Tensor:
@@ -224,8 +248,6 @@ def main() -> None:
     if rank == 0:
         os.makedirs(out_dir, exist_ok=True)
 
-    amp_dtype = torch.bfloat16 if str(config.training.get("amp_dtype", "bf16")).lower() == "bf16" else torch.float16
-    amp_enabled = bool(config.training.get("use_amp", True)) and device.type == "cuda"
     max_batches = int(config.evaluation.get("max_batches", 0))
     save_examples = int(config.evaluation.get("save_examples", 8))
     # The fly through costs six times the frames that are scored and nothing here reads it, so it is
@@ -254,12 +276,7 @@ def main() -> None:
                 key: value.to(device, non_blocking=True) if torch.is_tensor(value) else value
                 for key, value in batch.items()
             }
-            ctx = (
-                torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled)
-                if device.type == "cuda"
-                else nullcontext()
-            )
-            with ctx:
+            with autocast_context(config, device):
                 result = model(batch, render_video=want_video)
 
             pred = result.render.clamp(0, 1)

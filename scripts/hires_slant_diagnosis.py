@@ -251,11 +251,15 @@ def main() -> None:
         # one sample's Gaussians against another's pixels.
         assert batch["image"].shape[0] == 1, "this diagnosis runs one sample at a time"
 
+        # The same precision the evaluation runs its forward pass in, out of the same function, so
+        # these numbers and the numbers of a metric run are the same arithmetic. It is also not
+        # optional: the attention of xformers has no float32 kernel on the cluster's cards, so a
+        # forward pass outside this context raises rather than running slowly.
         torch.manual_seed(args.seed + index)
-        with torch.no_grad():
+        with torch.no_grad(), evaluate.autocast_context(coarse_config, device):
             coarse = coarse_model(coarse_batch)
         torch.manual_seed(args.seed + index)
-        with torch.no_grad():
+        with torch.no_grad(), evaluate.autocast_context(fine_config, device):
             fine = fine_model(batch)
 
         if not torch.equal(coarse.target_idx, fine.target_idx):

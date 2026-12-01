@@ -211,17 +211,15 @@ def draw_panel(
     return panel
 
 
-def run_one(model, batch, device, amp_dtype, amp_enabled, seed: int):
-    """One forward pass with the view split pinned, so both models are asked the same question."""
-    from contextlib import nullcontext
+def run_one(model, batch, device, config, seed: int):
+    """One forward pass with the view split pinned, so both models are asked the same question.
 
+    The precision comes from `evaluate.autocast_context` and from each model's OWN config, so these
+    pictures are drawn by the same arithmetic as the numbers in the evaluation, and a run whose
+    config differs from the other's is still run under its own.
+    """
     torch.manual_seed(int(seed))
-    ctx = (
-        torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled)
-        if device.type == "cuda"
-        else nullcontext()
-    )
-    with torch.no_grad(), ctx:
+    with torch.no_grad(), evaluate.autocast_context(config, device):
         return model(batch)
 
 
@@ -250,13 +248,6 @@ def main() -> None:
     old_model = evaluate.build_model(old_config, device, rank=0).eval()
     new_model = evaluate.build_model(new_config, device, rank=0).eval()
 
-    amp_dtype = (
-        torch.bfloat16
-        if str(new_config.training.get("amp_dtype", "bf16")).lower() == "bf16"
-        else torch.float16
-    )
-    amp_enabled = bool(new_config.training.get("use_amp", True))
-
     written = 0
     for scene_number, batch in enumerate(dataloader):
         if written >= args.scenes:
@@ -268,8 +259,8 @@ def main() -> None:
         coarse_batch = {k: v for k, v in batch.items() if not k.endswith("_hr")}
         seed = args.seed + scene_number
 
-        old_result = run_one(old_model, coarse_batch, device, amp_dtype, amp_enabled, seed)
-        new_result = run_one(new_model, batch, device, amp_dtype, amp_enabled, seed)
+        old_result = run_one(old_model, coarse_batch, device, old_config, seed)
+        new_result = run_one(new_model, batch, device, new_config, seed)
 
         # The view to show, and it has to be a view both models rendered. They pick their own target
         # views from the same seed and the same config family, so in practice the lists agree; where

@@ -48,7 +48,8 @@ import torch.nn.functional as F
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-import train  # noqa: E402  (the repository root has to be on the path first)
+import evaluate  # noqa: E402  (the repository root has to be on the path first)
+import train  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -104,12 +105,18 @@ def to_device(batch: Dict[str, torch.Tensor], device: torch.device) -> Dict[str,
     return {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
 
 
-def run_model(model, batch, device) -> Dict[str, object]:
-    """One forward pass, with the peak memory and the wall time it took."""
+def run_model(model, batch, device, config) -> Dict[str, object]:
+    """One forward pass, with the peak memory and the wall time it took.
+
+    Under the precision of `evaluate.autocast_context`, which is not optional and not a detail: the
+    attention of xformers has no float32 kernel on the cluster's cards, so a forward pass outside
+    it raises rather than running slowly, and the memory and the time measured here would belong to
+    a different arithmetic than the one a real run uses.
+    """
     torch.cuda.reset_peak_memory_stats(device)
     torch.cuda.synchronize(device)
     start = time.perf_counter()
-    with torch.no_grad():
+    with torch.no_grad(), evaluate.autocast_context(config, device):
         result = model(batch)
     torch.cuda.synchronize(device)
     return {
@@ -158,12 +165,12 @@ def main() -> None:
         if not warmed:
             # The first call of either model pays for the CUDA context, the kernel loading and the
             # 3DGEER autotuning; timing that would say nothing about the steps of a long run.
-            run_model(coarse, coarse_batch, device)
-            run_model(fine, batch, device)
+            run_model(coarse, coarse_batch, device, coarse_config)
+            run_model(fine, batch, device, fine_config)
             warmed = True
 
-        low = run_model(coarse, coarse_batch, device)
-        high = run_model(fine, batch, device)
+        low = run_model(coarse, coarse_batch, device, coarse_config)
+        high = run_model(fine, batch, device, fine_config)
 
         coarse_render = low["result"].render.clamp(0, 1)
         fine_render = high["result"].render.clamp(0, 1)
