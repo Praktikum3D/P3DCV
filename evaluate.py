@@ -20,6 +20,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 import erayzer_core  # noqa: F401
 from erayzer_core.model.utils_gaussian import loss_render_mask
 from erayzer_core.utils.camera_eval import evaluate_camera_pose_metrics
+from erayzer_core.utils.image_metrics import ssim
 from train import adapt_gaussian_head
 from training.datasets import build_dataset as build_config_dataset
 
@@ -159,6 +160,24 @@ def score_views(
     ).clamp_min(1.0)
 
 
+def score_ssim(
+    pred: torch.Tensor, target: torch.Tensor, mask: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """SSIM per rendered view, [b, v], over the same pixels the mse of score_views is taken on.
+
+    One function for both resolutions, and it is handed the mask of its own resolution, so a row's
+    psnr and ssim always describe the same pixel set. SSIM is a local statistic over an 11 by 11
+    window, so masking it is masking the AVERAGE of the map, not the map itself: a window that
+    straddles the edge of the valid region still sees the background on one side. That is the same
+    compromise every masked SSIM in this project makes, and it is why the mask matters less to this
+    number than to the mse.
+    """
+    b, v, c, h, w = pred.shape
+    flat_mask = None if mask is None else mask.reshape(b * v, 1, h, w)
+    values = ssim(pred.reshape(b * v, c, h, w), target.reshape(b * v, c, h, w), flat_mask)
+    return values.reshape(b, v)
+
+
 def coarse_camera(fxfycxcy: torch.Tensor, factor: int) -> torch.Tensor:
     """The same camera written in pixels of a `factor` times coarser image.
 
@@ -275,13 +294,16 @@ def main() -> None:
             mse_sum += mse_per_image.sum()
             image_count += mse_per_image.numel()
             psnr_per_image = -10.0 * torch.log10(mse_per_image.clamp_min(1e-8))
+            # On the very same pixels as the mse above, which is what makes the two columns of a
+            # row one description of one rendering.
+            ssim_per_image = score_ssim(pred, target, mask)
 
             # The same score at the token resolution, which is where every number this project
             # measured before the finer head existed was taken. The rendering is averaged down with
             # the box filter the loader uses between its own two resolutions, and it is scored
             # against the REAL coarse frame rather than against a resampling of the fine one, so the
             # column means what the old one meant. See LOWRES_CAVEAT for the two ways it does not.
-            mse_lowres_per_image = None
+            mse_lowres_per_image = ssim_lowres_per_image = None
             lowres_target = result.get("target_image_lowres")
             if factor > 1 and lowres_target is not None:
                 pred_lowres = F.avg_pool2d(pred.reshape(b * v, c, h, w), factor).reshape(
@@ -295,9 +317,9 @@ def main() -> None:
                     # masked by one convention; only the camera and the size are written coarser.
                     mask_lowres = loss_render_mask(config, coarse, low_h, low_w)
                     mask_lowres = mask_lowres.reshape(b, v, 1, low_h, low_w)
-                mse_lowres_per_image = score_views(
-                    pred_lowres, lowres_target.to(pred_lowres).clamp(0, 1), mask_lowres
-                )
+                coarse_target = lowres_target.to(pred_lowres).clamp(0, 1)
+                mse_lowres_per_image = score_views(pred_lowres, coarse_target, mask_lowres)
+                ssim_lowres_per_image = score_ssim(pred_lowres, coarse_target, mask_lowres)
                 mse_lowres_sum += mse_lowres_per_image.sum()
 
             for sample_idx in range(pred.shape[0]):
@@ -312,6 +334,7 @@ def main() -> None:
                     "basename": f"{scene_id:06d}",
                     "mse": sample_mse,
                     "psnr": sample_psnr,
+                    "ssim": float(ssim_per_image[sample_idx].mean().detach().cpu().item()),
                     **rpa,
                 }
                 if mse_lowres_per_image is not None:
@@ -319,6 +342,9 @@ def main() -> None:
                     row["mse_lowres"] = float(low.mean().detach().cpu().item())
                     row["psnr_lowres"] = float(
                         (-10.0 * torch.log10(low.clamp_min(1e-8))).mean().detach().cpu().item()
+                    )
+                    row["ssim_lowres"] = float(
+                        ssim_lowres_per_image[sample_idx].mean().detach().cpu().item()
                     )
                 sample_rows.append(row)
 
@@ -352,6 +378,7 @@ def main() -> None:
         raw_psnr = -10.0 * np.log10(max(raw_mse, 1e-8))
         avg_sample_mse = float(np.mean([row["mse"] for row in sample_rows])) if sample_rows else raw_mse
         avg_sample_psnr = float(np.mean([row["psnr"] for row in sample_rows])) if sample_rows else raw_psnr
+        avg_sample_ssim = float(np.mean([row["ssim"] for row in sample_rows])) if sample_rows else 0.0
         mse = avg_sample_mse
         psnr = avg_sample_psnr
         num_images = dedup_image_count if sample_rows else int(image_count.item())
@@ -365,6 +392,9 @@ def main() -> None:
         )
         avg_sample_psnr_lowres = (
             float(np.mean([row["psnr_lowres"] for row in sample_rows])) if has_lowres else 0.0
+        )
+        avg_sample_ssim_lowres = (
+            float(np.mean([row["ssim_lowres"] for row in sample_rows])) if has_lowres else 0.0
         )
         # Which resolution the plain psnr belongs to, so a table of several runs cannot silently mix
         # a 256 pixel number with a 512 pixel one.
@@ -382,9 +412,11 @@ def main() -> None:
             handle.write(f"render_video: {want_video}\n")
             handle.write(f"mse: {mse:.8f}\n")
             handle.write(f"psnr: {psnr:.4f}\n")
+            handle.write(f"ssim: {avg_sample_ssim:.4f}\n")
             if has_lowres:
                 handle.write(f"mse_lowres: {avg_sample_mse_lowres:.8f}\n")
                 handle.write(f"psnr_lowres: {avg_sample_psnr_lowres:.4f}\n")
+                handle.write(f"ssim_lowres: {avg_sample_ssim_lowres:.4f}\n")
                 handle.write(f"lowres_size: {render_size // factor}\n")
             handle.write(f"RPA@5: {avg_rpa['RPA@5']:.6f}\n")
             handle.write(f"RPA@15: {avg_rpa['RPA@15']:.6f}\n")
@@ -394,9 +426,11 @@ def main() -> None:
                 handle.write(f"\n# {LOWRES_CAVEAT}\n")
         csv_path = os.path.join(out_dir, "summary.csv")
         with open(csv_path, "w", encoding="utf-8", newline="") as handle:
-            fieldnames = ["basename", "mse", "psnr", "RPA@5", "RPA@15", "RPA@30"]
+            fieldnames = ["basename", "mse", "psnr", "ssim", "RPA@5", "RPA@15", "RPA@30"]
             if has_lowres:
-                fieldnames = fieldnames[:3] + ["mse_lowres", "psnr_lowres"] + fieldnames[3:]
+                fieldnames = (
+                    fieldnames[:4] + ["mse_lowres", "psnr_lowres", "ssim_lowres"] + fieldnames[4:]
+                )
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
 
@@ -405,6 +439,7 @@ def main() -> None:
                     "basename": row["basename"],
                     "mse": f"{row['mse']:.8f}",
                     "psnr": f"{row['psnr']:.4f}",
+                    "ssim": f"{row['ssim']:.4f}",
                     "RPA@5": f"{row['RPA@5']:.6f}",
                     "RPA@15": f"{row['RPA@15']:.6f}",
                     "RPA@30": f"{row['RPA@30']:.6f}",
@@ -412,6 +447,7 @@ def main() -> None:
                 if has_lowres:
                     out["mse_lowres"] = f"{row['mse_lowres']:.8f}"
                     out["psnr_lowres"] = f"{row['psnr_lowres']:.4f}"
+                    out["ssim_lowres"] = f"{row['ssim_lowres']:.4f}"
                 return out
 
             for row in sample_rows:
@@ -423,18 +459,23 @@ def main() -> None:
                         "basename": "average",
                         "mse": avg_sample_mse,
                         "psnr": avg_sample_psnr,
+                        "ssim": avg_sample_ssim,
                         "mse_lowres": avg_sample_mse_lowres,
                         "psnr_lowres": avg_sample_psnr_lowres,
+                        "ssim_lowres": avg_sample_ssim_lowres,
                         **avg_rpa,
                     }
                 )
             )
         print(f"Evaluation written to {out_dir}")
-        print(f"mse={mse:.8f}, psnr={psnr:.4f} at {render_size} px, num_images={num_images}")
+        print(
+            f"mse={mse:.8f}, psnr={psnr:.4f}, ssim={avg_sample_ssim:.4f} "
+            f"at {render_size} px, num_images={num_images}"
+        )
         if has_lowres:
             print(
-                f"mse_lowres={avg_sample_mse_lowres:.8f}, psnr_lowres={avg_sample_psnr_lowres:.4f} "
-                f"at {render_size // factor} px"
+                f"mse_lowres={avg_sample_mse_lowres:.8f}, psnr_lowres={avg_sample_psnr_lowres:.4f}, "
+                f"ssim_lowres={avg_sample_ssim_lowres:.4f} at {render_size // factor} px"
             )
             print(f"note: {LOWRES_CAVEAT}")
 

@@ -69,6 +69,11 @@ EVAL_ARGS=(
     -s training.resume_ckpt none
     -s training.num_workers "${NUM_WORKERS:-4}"
 )
+# The fly through costs six times the frames that are scored and no metric reads it, so it is off.
+# RENDER_VIDEO=1 brings it back for a run that wants to look at one.
+if [[ -n "${RENDER_VIDEO:-}" && "$RENDER_VIDEO" != "0" ]]; then
+    EVAL_ARGS+=(-s evaluation.render_video true)
+fi
 # Off by default: the holdout is read as stored, which is where the comparable numbers come from.
 if [[ -n "${CAMERA_AUG:-}" && "$CAMERA_AUG" != "0" ]]; then
     EVAL_ARGS+=(-s dataset.camera_augmentation true)

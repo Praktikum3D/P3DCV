@@ -752,6 +752,82 @@ def test_the_lowres_column_is_scored_against_the_real_coarse_frames(tiny_root, m
         assert "psnr_lowres" in metrics and "lowres_size: 32" in metrics
 
 
+@needs_gpu
+def test_ssim_is_scored_on_the_same_pixels_as_the_psnr_beside_it(tiny_root, monkeypatch):
+    """Alex asked for SSIM, and a row's psnr and ssim have to describe the same rendering.
+
+    The same wiring question as for psnr_lowres, asked of the second metric: at each resolution the
+    SSIM has to be handed the same prediction, the same target and the same mask the mse at that
+    resolution got. A column that quietly scored different pixels would still print a plausible
+    number, and the two columns of a row would then be about two different things.
+    """
+    import evaluate
+
+    pairs = []
+    real_views, real_ssim = evaluate.score_views, evaluate.score_ssim
+
+    def record(kind, real):
+        def wrapper(pred, target, mask):
+            pairs.append((kind, pred.detach().cpu().clone(), target.detach().cpu().clone(),
+                          None if mask is None else mask.detach().cpu().clone()))
+            return real(pred, target, mask)
+
+        return wrapper
+
+    monkeypatch.setattr(evaluate, "score_views", record("mse", real_views))
+    monkeypatch.setattr(evaluate, "score_ssim", record("ssim", real_ssim))
+
+    cfg = config(2, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        metrics, summary = run_evaluation(tmp, cfg, tiny_root, monkeypatch)
+
+    # the order of the loop: fine mse, fine ssim, coarse mse, coarse ssim
+    assert [kind for kind, *_ in pairs] == ["mse", "ssim", "mse", "ssim"]
+    for resolution in (0, 2):
+        _, mse_pred, mse_target, mse_mask = pairs[resolution]
+        _, ssim_pred, ssim_target, ssim_mask = pairs[resolution + 1]
+        assert torch.equal(mse_pred, ssim_pred)
+        assert torch.equal(mse_target, ssim_target)
+        if mse_mask is None:
+            assert ssim_mask is None
+        else:
+            assert torch.equal(mse_mask, ssim_mask)
+    # and the two resolutions really are two different resolutions
+    assert pairs[0][1].shape[-1] == 2 * pairs[2][1].shape[-1]
+
+    assert "ssim: " in metrics and "ssim_lowres: " in metrics
+    header = summary.splitlines()[0]
+    assert header.split(",") == [
+        "basename", "mse", "psnr", "ssim", "mse_lowres", "psnr_lowres", "ssim_lowres",
+        "RPA@5", "RPA@15", "RPA@30",
+    ]
+    values = {
+        line.split(": ")[0]: line.split(": ")[1]
+        for line in metrics.splitlines()
+        if ": " in line and not line.startswith("#")
+    }
+    assert -1.0 <= float(values["ssim"]) <= 1.0
+    assert -1.0 <= float(values["ssim_lowres"]) <= 1.0
+
+
+def test_a_pinhole_run_scores_ssim_without_a_mask():
+    """score_ssim has to survive the mask being None, which is every pinhole evaluation."""
+    import evaluate
+
+    g = torch.Generator().manual_seed(11)
+    pred = torch.rand(1, 2, 3, 16, 16, generator=g)
+    target = pred.clone()
+    assert torch.allclose(evaluate.score_ssim(pred, target, None), torch.ones(1, 2), atol=1e-5)
+
+    target = torch.rand(1, 2, 3, 16, 16, generator=g)
+    values = evaluate.score_ssim(pred, target, None)
+    assert values.shape == (1, 2) and (values < 0.5).all(), "noise against noise is not similar"
+
+
 def run_evaluation(tmp, model_config, data_root, monkeypatch, **overrides):
     """One evaluate.main() on the tiny fixture, returning its metrics.txt and summary.csv."""
     import evaluate
@@ -1455,6 +1531,9 @@ def test_the_comparison_job_names_both_runs_and_their_own_configs():
     evaluation = open(os.path.join(repo, "slurm", "hires_evaluate.sh")).read()
     assert "-s evaluation.checkpoint_path" in evaluation
     assert "-s training.resume_ckpt none" in evaluation
+    # the fly through is off unless asked for, and asking is one variable
+    assert '[[ -n "${RENDER_VIDEO:-}" ' in evaluation
+    assert "-s evaluation.render_video true" in evaluation
     # the holdout is read as stored unless the caller says otherwise
     assert "-s dataset.camera_augmentation false" in evaluation
     assert 'CONFIG="${CONFIG:-config/erayzer_train_tartanair.yaml}"' in evaluation
