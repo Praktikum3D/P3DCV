@@ -988,6 +988,123 @@ def test_the_oracle_note_travels_with_the_number():
     assert "ORACLE RUN (camera=" in source, "and it is printed at the start, not only at the end"
 
 
+# ---------------------------------------------------------------------------------------------------
+# 11. how big the Gaussians are, in pixels, in the middle and at the rim
+
+
+@pytest.mark.parametrize("focal", [40.0, 120.0])
+def test_the_magnifications_match_the_pinhole_closed_form(focal):
+    """The core of the pixel conversion, against the one camera whose answer is known by hand.
+
+    For a pinhole, r = f tan(theta), so the radial magnification dr/dtheta is f / cos^2(theta) and
+    the tangential one r / sin(theta) is f / cos(theta). They differ by a factor cos(theta), which
+    is exactly the anisotropy a single "size in pixels" has to average over, and it is why a wide
+    camera cannot be described by one number without saying so.
+    """
+    stats = load_script("hires_gaussian_stats.py")
+    camera = torch.tensor([focal, focal, 64.0, 64.0])
+    radius, m_r, m_t = stats.radial_magnifications(camera, "pinhole", 60.0, steps=20001)
+
+    theta = torch.atan(radius / focal)
+    expected_r = focal / torch.cos(theta) ** 2
+    expected_t = focal / torch.cos(theta)
+    inner = slice(5, -5)  # the numerical derivative has no neighbours at the ends
+    assert torch.allclose(m_r[inner], expected_r[inner], rtol=2e-3)
+    assert torch.allclose(m_t[inner], expected_t[inner], rtol=2e-3)
+    # and they really do part company away from the centre, or the anisotropy column is pointless
+    assert float(m_t[-10] / m_r[-10]) == pytest.approx(float(torch.cos(theta[-10])), rel=2e-3)
+    assert float(m_t[-10] / m_r[-10]) < 0.9
+
+
+def test_a_wide_camera_magnifies_differently_at_its_rim():
+    """The question the rings exist for: on a 195 degree fisheye the rim is not the centre."""
+    stats = load_script("hires_gaussian_stats.py")
+    size = 256
+    focal = 0.26 * size
+    camera = torch.tensor([focal, focal, size / 2, size / 2, 0.62, 1.0])
+    radius, m_r, m_t = stats.radial_magnifications(camera, "eucm", size / 2)
+
+    centre, rim = m_r[5].item(), m_r[-5].item()
+    assert abs(centre / rim - 1.0) > 0.2, "a camera this wide cannot resolve the rim like the centre"
+    assert (m_t[-5] / m_r[-5]).item() != pytest.approx(1.0, abs=0.05), "and it is anisotropic there"
+
+
+@needs_gpu
+def test_a_finer_head_really_has_smaller_gaussians(tiny_root, monkeypatch, capsys):
+    """The probe on whether the finer head does the thing it exists for.
+
+    Measured in pixels of the token grid, the one unit in which the two are comparable: in each
+    model's OWN render pixels a finer head would come out the same size, because its Gaussians are
+    half as big and its pixels are half as big too, and the check would be vacuous.
+    """
+    stats = load_script("hires_gaussian_stats.py")
+
+    def median_size(factor):
+        cfg = config(factor, views=3, inputs=2)
+        cfg.model.scaling_bias = -3.0
+        cfg.model.scaling_max = -2.0
+        cfg.evaluation = edict({"checkpoint_path": "", "out_dir": ""})
+        model = eucm_tests.build_model(cfg, monkeypatch)
+        data = batch(factor, views=3)
+        with torch.no_grad():
+            result = model(data)
+        size, opacity, fraction, aniso, ratio = stats.gaussian_sizes(model, result, cfg, factor)
+        assert size.numel() == 2 * (IMAGE * factor) ** 2, "one value per Gaussian of the input views"
+        assert 0.0 <= float(fraction.min()) and float(fraction.max()) < 2.0
+        return float(size.median())
+
+    coarse, fine = median_size(1), median_size(2)
+    with capsys.disabled():
+        print(f"\n  median Gaussian size, token pixels: u=1 {coarse:.4f}, u=2 {fine:.4f}, "
+              f"ratio {fine / coarse:.3f}")
+    assert fine / coarse == pytest.approx(0.5, rel=0.05), "a u = 2 head has to halve them"
+
+
+def test_both_panels_are_drawn_by_one_drawer():
+    """Two scripts laying out the same kind of figure differently make two figures nobody can pair."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in ("hires_compare_images.py", "hires_input_target_panel.py"):
+        source = open(os.path.join(repo, "scripts", name)).read()
+        assert "from erayzer_core.utils.panel import" in source, name
+        assert "def draw_panel(" not in source, f"{name} must not carry its own copy"
+        assert "def upscale(" not in source, name
+
+
+def test_the_input_target_panel_turns_the_input_rendering_on():
+    """It cannot draw the tile it exists for unless the model renders the input views."""
+    panel = load_script("hires_input_target_panel.py")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = os.path.join(repo, "config", "erayzer_train_tartanair.yaml")
+    args = edict(
+        config=base, checkpoint="/nowhere/last.pt", data="/nowhere/data", seed=1, overrides=[]
+    )
+    config = panel.build_config(args)
+    assert bool(config.model.render_input_views) is True
+    assert config.data_repeat == 1, "an evaluation scores each scene once"
+    assert int(config.evaluation["seed"]) == 1, "and its draw is pinned like every other run here"
+
+
+def test_the_teil0_job_runs_both_tools_on_one_checkpoint():
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = open(os.path.join(repo, "slurm", "hires_teil0.sh")).read()
+    assert "scripts/hires_gaussian_stats.py" in script
+    assert "scripts/hires_input_target_panel.py" in script
+    assert "--seed" in script, "both arms of any comparison have to see the same draw"
+
+
+def test_the_pixel_conversion_states_what_it_assumed():
+    """A size "in pixels" is not readable without the assumptions behind it, so they are printed."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "scripts", "hires_gaussian_stats.py")).read()
+    for phrase in ("isotropic equivalent", "small angle", "area equivalent magnification"):
+        assert phrase in source, phrase
+    # all three reach the OUTPUT, not just the docstring
+    printed = source[source.index("approximations, all three of them") :]
+    for phrase in ("isotropic equivalent", "small angle", "area equivalent"):
+        assert phrase in printed, phrase
+    assert "PIXELS OF THE {token_size} PIXEL TOKEN GRID" in source, "the unit has to be named"
+
+
 def test_the_diagnosis_and_the_correction_call_an_edge_the_same_thing():
     """One constant, imported in both places, or "the same criterion" stops being true."""
     from erayzer_core.model.erayzer import DEFAULT_TANGENT_MAX_STEP
