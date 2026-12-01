@@ -63,6 +63,17 @@ model:
   # with a step 0 evaluation; scripts/tile_shift_sweep.py sweeps them without a checkpoint.
   # tile_scale_log_shift: -0.6931
   # tile_opacity_logit_shift: 0.0
+  # tile_tangent_depth puts the children of a pixel on the local tangent plane of the surface
+  # instead of on a sphere of their parent's range. Off by default. The diagnosis
+  # (scripts/hires_slant_diagnosis.py) measured the error of a rebuilt model rising by a factor of
+  # 2.5 across the slant of the surface while a control without tiling stayed flat, which is what
+  # this corrects. tile_tangent_max_step is the relative depth jump above which a pixel counts as
+  # an edge, where a tangent plane is meaningless and the children stay put; tile_tangent_max_offset
+  # caps the move at that many lateral spacings between two children. Switch it on for one
+  # measurement with -s model.tile_tangent_depth true.
+  # tile_tangent_depth: false
+  # tile_tangent_max_step: 0.05
+  # tile_tangent_max_offset: 2.0
   hard_pixelalign: true
   # mask_input_corners hides the Gaussians of the black fisheye corners, which no loss ever sees. It
   # defaults to on for a "fish" camera_name with a non pinhole camera_model, set it here or with

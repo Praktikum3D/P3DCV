@@ -78,6 +78,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import evaluate  # noqa: E402
 import train  # noqa: E402
+from erayzer_core.model.erayzer import DEFAULT_TANGENT_MAX_STEP  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -93,7 +94,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--edge-threshold",
         type=float,
-        default=0.05,
+        # The same constant the correction uses to decide where it must not act, imported rather
+        # than repeated, so "the same criterion" stays true when one of them is tuned.
+        default=DEFAULT_TANGENT_MAX_STEP,
         help="relative depth jump above which a pixel counts as a discontinuity, not slant",
     )
     parser.add_argument("-s", dest="overrides", nargs=2, action="append", metavar=("KEY", "VALUE"), default=[])

@@ -3,6 +3,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from easydict import EasyDict as edict
 from einops.layers.torch import Rearrange
 from einops import rearrange, repeat
@@ -115,6 +116,97 @@ def mask_corner_opacity_from_data(opacity, data_mask, ph, pw, logit=CORNER_OPACI
     outside = data_mask[:, :, 0] <= 0.5
     outside = rearrange(outside, "b v (hh ph) (ww pw) -> b (v hh ww ph pw)", ph=ph, pw=pw)
     return opacity.masked_fill(outside[..., None], logit)
+
+
+DEFAULT_TANGENT_MAX_STEP = 0.05
+"""Relative depth change per coarse pixel above which a pixel counts as an EDGE, not a slope.
+
+The same criterion `scripts/hires_slant_diagnosis.py` uses to keep depth discontinuities out of its
+slant bins, and for the same reason: at a silhouette the depth gradient is a jump between two
+surfaces, not the tilt of one, and a tangent plane fitted to it is meaningless. That diagnosis found
+36 percent of all pixels on such edges, carrying the highest error of any group, so this is not a
+rare corner case but a third of the image.
+"""
+
+DEFAULT_TANGENT_MAX_OFFSET = 2.0
+"""Largest depth offset of a child, in units of the lateral spacing between two children.
+
+A child moved further along its ray than a couple of times its own spacing from its neighbour is no
+longer a sub pixel refinement of its parent, it is a Gaussian somewhere else. The spacing at range d
+is d / f with f in pixels of the fine grid, which is also roughly the footprint the child has to
+cover, so the cap is in the one unit that means the same thing at every depth and every focal
+length. At the slants this data actually shows the cap does not bind: the offset reaches twice the
+spacing only at a slant of about 4, which is the top of the measured range.
+"""
+
+
+def tangent_plane_depth_offset(
+    depth,
+    u,
+    focal,
+    max_relative_step=DEFAULT_TANGENT_MAX_STEP,
+    max_offset=DEFAULT_TANGENT_MAX_OFFSET,
+):
+    """How much each child's range has to move to sit on the surface instead of on a sphere.
+
+    `depth` is the predicted range per FINE pixel, [b, v, 1, H, W], `focal` is [b, v] in fine pixels,
+    and the result has the shape of `depth` and is meant to be added to it.
+
+    THE PROBLEM. Every child inherits the range its parent predicted and sits on its own sub pixel
+    ray, so the u*u children of a pixel lie on a sphere of that radius around the camera. A surface
+    is a plane, not a sphere, and the two only agree where the surface faces the camera. Measured on
+    the real checkpoint, the error of the rebuild rises monotonically by a factor of 2.5 across the
+    slant of the surface while the control, which carries the resolution change and no tiling, stays
+    flat. That is what this corrects.
+
+    THE CORRECTION. Within one parent block the surface is, to first order, a plane, so the range at
+    a child offset by delta from the parent centre is d + grad(d) . delta. The gradient is taken on
+    the COARSE grid, the block mean of the fine depth, because that is the grid the surface is
+    sampled on; taking it on the fine depth map would differentiate a map that is piecewise constant
+    inside a block at step 0 and would see the block boundaries as cliffs. What is added is only the
+    first order term, so whatever the head predicts per child on top of its block mean survives, and
+    a trained head can unlearn the term because it is a deterministic function of its own output.
+
+    WHERE IT MUST NOT ACT. On a depth edge the gradient is a jump between two surfaces. Fitting a
+    plane there would throw children far in front of or behind both of them, so the offset is zeroed
+    wherever the relative step exceeds `max_relative_step`, and what is left is capped at
+    `max_offset` lateral spacings so that no child can be moved further than its own footprint.
+    """
+    b, v, _, height, width = depth.shape
+    if u == 1:
+        return torch.zeros_like(depth)
+
+    flat = depth.reshape(b * v, 1, height, width)
+    # The parent grid: one value per u*u block, which at step 0 is exactly the parent's own range.
+    coarse = F.avg_pool2d(flat, u)
+    padded = F.pad(coarse, (1, 1, 1, 1), mode="replicate")
+    d_dy = 0.5 * (padded[..., 2:, 1:-1] - padded[..., :-2, 1:-1])
+    d_dx = 0.5 * (padded[..., 1:-1, 2:] - padded[..., 1:-1, :-2])
+
+    # A jump, not a slope: both components go to zero together, so an edge leaves the children of
+    # that parent exactly where they are today.
+    relative_step = torch.sqrt(d_dy**2 + d_dx**2) / coarse.abs().clamp_min(1e-6)
+    on_edge = relative_step > max_relative_step
+    d_dy = d_dy.masked_fill(on_edge, 0.0)
+    d_dx = d_dx.masked_fill(on_edge, 0.0)
+
+    # Where each child sits inside its block, in coarse pixels from the parent centre. Child (i, j)
+    # of a u by u block covers the fine pixel whose centre is at (i + 0.5) / u of the block.
+    steps = (torch.arange(u, device=depth.device, dtype=depth.dtype) + 0.5) / u - 0.5
+    offset_y = steps[:, None].expand(u, u).repeat(height // u, width // u)
+    offset_x = steps[None, :].expand(u, u).repeat(height // u, width // u)
+
+    fine_dy = d_dy.repeat_interleave(u, dim=-2).repeat_interleave(u, dim=-1)
+    fine_dx = d_dx.repeat_interleave(u, dim=-2).repeat_interleave(u, dim=-1)
+    offset = fine_dy * offset_y + fine_dx * offset_x
+
+    # The cap, in world units: one lateral spacing between neighbouring children is range / focal,
+    # with the focal length in fine pixels.
+    spacing = coarse.repeat_interleave(u, dim=-2).repeat_interleave(u, dim=-1) / focal.reshape(
+        b * v, 1, 1, 1
+    ).abs().clamp_min(1e-6)
+    limit = (max_offset * spacing).abs()
+    return torch.clamp(offset, -limit, limit).reshape(b, v, 1, height, width)
 
 
 def corner_masking_default(config):
@@ -390,6 +482,16 @@ class ERayZer(nn.Module):
         self.gaussian_image = edict(
             height=int(self.config.model.target_image.height) * self.gs_per_pixel_sqrt,
             width=int(self.config.model.target_image.width) * self.gs_per_pixel_sqrt,
+        )
+        # Put the children of a pixel on the local tangent plane of the surface rather than on a
+        # sphere of their parent's range, see tangent_plane_depth_offset. Off by default: it changes
+        # where every Gaussian of a fine model sits, so a run has to ask for it.
+        self.tile_tangent_depth = bool(self.config.model.get("tile_tangent_depth", False))
+        self.tile_tangent_max_step = float(
+            self.config.model.get("tile_tangent_max_step", DEFAULT_TANGENT_MAX_STEP)
+        )
+        self.tile_tangent_max_offset = float(
+            self.config.model.get("tile_tangent_max_offset", DEFAULT_TANGENT_MAX_OFFSET)
         )
         self.image_token_decoder = nn.Sequential(
             nn.LayerNorm(self.d, bias=False),
@@ -771,6 +873,17 @@ class ERayZer(nn.Module):
             plucker_rays_input = cam_info_to_plucker(c2w_input, fxfycxcy_input, self.gaussian_image, normalized=normalized, return_moment=False, camera_model=self.config.model.get("camera_model", "pinhole"))
             plucker_rays_input = rearrange(plucker_rays_input, '(b v) c h w -> b v c h w', b=b)
             ray_o, ray_d = plucker_rays_input.split([3, 3], dim=2)
+            if self.tile_tangent_depth:
+                # Put the children of a pixel on the local tangent plane instead of on a sphere of
+                # their parent's range, see tangent_plane_depth_offset. Off by default, so a run
+                # that does not ask for it builds the Gaussians exactly as before.
+                img_aligned_xyz = img_aligned_xyz + tangent_plane_depth_offset(
+                    img_aligned_xyz,
+                    self.gs_per_pixel_sqrt,
+                    fxfycxcy_input[..., 0] * self.gaussian_image.width,
+                    self.tile_tangent_max_step,
+                    self.tile_tangent_max_offset,
+                )
             img_aligned_xyz = ray_o + img_aligned_xyz * ray_d
             xyz = rearrange(
                 img_aligned_xyz,

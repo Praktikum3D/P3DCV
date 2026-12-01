@@ -224,6 +224,174 @@ def to_gs_scaling(u, raw, monkeypatch):
     return model.upsampler.to_gs(raw)[2]
 
 
+# ---------------------------------------------------------------------------------------------------
+# 3b. the children on the tangent plane instead of on a sphere
+#
+# The diagnosis on the real checkpoint found the error of the rebuild rising monotonically by a
+# factor of 2.5 across the slant of the surface, while a control carrying the resolution change and
+# no tiling stayed flat. These pin the correction that follows from it.
+
+
+def depth_field(height, width, builder):
+    """A [1, 1, 1, h, w] depth map from a function of the pixel indices, for the offset tests."""
+    y, x = torch.meshgrid(
+        torch.arange(height, dtype=torch.float32),
+        torch.arange(width, dtype=torch.float32),
+        indexing="ij",
+    )
+    return builder(y, x)[None, None, None]
+
+
+def offset_of(depth, u=2, focal=100.0, **kwargs):
+    from erayzer_core.model.erayzer import tangent_plane_depth_offset
+
+    return tangent_plane_depth_offset(depth, u, torch.tensor([[focal]]), **kwargs)
+
+
+def test_a_surface_facing_the_camera_needs_no_correction():
+    """Where the depth does not change, a sphere and a plane are the same thing."""
+    flat = depth_field(16, 16, lambda y, x: torch.full_like(y, 3.0))
+    assert torch.equal(offset_of(flat), torch.zeros_like(flat))
+
+
+def test_a_slanted_surface_gets_the_tangent_plane_term():
+    """The first order term, checked against the plane it is supposed to reproduce.
+
+    A depth that rises by `slope` per COARSE pixel puts child (i, j) of a block at the offset
+    ((i + 0.5) / u - 0.5) coarse pixels from its parent, so its range has to move by that times the
+    slope. With u = 2 the four children sit at -0.25 and +0.25, so the term is -+ slope / 4.
+    """
+    u, slope = 2, 0.02
+    # rises by `slope` per coarse pixel, so by slope/u per fine pixel
+    ramp = depth_field(16, 16, lambda y, x: 3.0 + slope * x / u)
+    offset = offset_of(ramp, u=u)[0, 0, 0]
+
+    inner = offset[4:-4, 4:-4]  # away from the replicate padded border
+    left = inner[:, 0::2]       # the children at -0.25 of their block
+    right = inner[:, 1::2]      # and at +0.25
+    assert torch.allclose(left, torch.full_like(left, -slope / 4), atol=1e-6)
+    assert torch.allclose(right, torch.full_like(right, slope / 4), atol=1e-6)
+    # a pure x slope moves nothing in y, so the two rows of a block agree
+    assert torch.allclose(inner[0::2, :], inner[1::2, :], atol=1e-7)
+
+
+def test_a_depth_edge_leaves_the_children_where_they_were():
+    """At a silhouette the gradient is a jump between two surfaces, not the tilt of one.
+
+    A plane fitted there would throw children far in front of or behind both surfaces. The
+    diagnosis found 36 percent of all pixels on such edges, carrying the highest error of any
+    group, so this is a third of the image and not a corner case.
+    """
+    step = depth_field(16, 16, lambda y, x: torch.where(x < 8, 2.0, 6.0))
+    offset = offset_of(step)[0, 0, 0]
+
+    # the blocks that straddle the jump, in coarse coordinates 3 and 4, are left alone
+    assert torch.equal(offset[:, 6:10], torch.zeros_like(offset[:, 6:10]))
+    # and so is everything else here, because a flat surface needs nothing either
+    assert torch.equal(offset, torch.zeros_like(offset))
+
+
+def test_the_edge_guard_is_what_keeps_a_jump_from_moving_anything():
+    """The negative control for the test above: without the guard, the jump would move children."""
+    step = depth_field(16, 16, lambda y, x: torch.where(x < 8, 2.0, 6.0))
+    # a threshold high enough to call the jump a slope is the mutation, done from the outside
+    unguarded = offset_of(step, max_relative_step=10.0, max_offset=1e6)[0, 0, 0]
+    assert unguarded.abs().max().item() > 0.1, "the jump really would move children a long way"
+
+
+def test_no_child_moves_further_than_its_own_footprint():
+    """A child moved further than a couple of its own spacings is a Gaussian somewhere else."""
+    u, focal = 2, 100.0
+    steep = depth_field(16, 16, lambda y, x: 3.0 + 0.8 * x / u)
+    # a slope steep enough that the cap has to bite, with the edge guard switched off so that the
+    # cap is what is being measured and not the guard
+    offset = offset_of(steep, u=u, focal=focal, max_relative_step=10.0, max_offset=2.0)[0, 0, 0]
+
+    spacing = 3.0 / focal  # one fine pixel of lateral spacing at the near end of the ramp
+    assert offset.abs().max().item() <= 2.0 * (steep.max().item() / focal) + 1e-6
+    assert offset.abs().max().item() > spacing, "a cap that binds everywhere would be no correction"
+
+    # and a cap of zero is the same as the correction being off
+    capped = offset_of(steep, u=u, focal=focal, max_relative_step=10.0, max_offset=0.0)
+    assert torch.equal(capped, torch.zeros_like(capped))
+
+
+def test_one_gaussian_per_pixel_has_nothing_to_put_on_a_plane():
+    flat = depth_field(16, 16, lambda y, x: 3.0 + 0.02 * x)
+    assert torch.equal(offset_of(flat, u=1), torch.zeros_like(flat))
+
+
+def test_the_correction_reads_the_block_mean_and_not_the_fine_map():
+    """The gradient belongs on the coarse grid, which is the grid the surface is sampled on.
+
+    At step 0 the fine depth map is piecewise constant inside a block, so differentiating it would
+    see every block boundary as a cliff and nothing in between. The test gives a map that is
+    constant per block and rises between blocks, which is exactly that case.
+    """
+    u, slope = 2, 0.02
+    blocky = depth_field(16, 16, lambda y, x: 3.0 + slope * torch.div(x, u, rounding_mode="floor"))
+    offset = offset_of(blocky, u=u)[0, 0, 0]
+    inner = offset[4:-4, 4:-4]
+    assert torch.allclose(inner[:, 0::2], torch.full_like(inner[:, 0::2], -slope / 4), atol=1e-6)
+    assert torch.allclose(inner[:, 1::2], torch.full_like(inner[:, 1::2], slope / 4), atol=1e-6)
+
+
+@needs_gpu
+def test_the_tangent_switch_is_off_by_default_and_does_something_when_on(monkeypatch):
+    """Off has to be today's model to the bit; on has to move the picture, or it is decoration."""
+    plain = build(2, monkeypatch)
+    assert plain.tile_tangent_depth is False
+
+    corrected = build(2, monkeypatch, tile_tangent_depth=True)
+    corrected.load_state_dict(plain.state_dict(), strict=True)
+    assert corrected.tile_tangent_depth is True
+
+    data = batch(2)
+    with torch.no_grad():
+        before, after = plain(data).render, corrected(data).render
+    assert not torch.equal(before, after), "the switch has to reach the Gaussians"
+    # it is a sub pixel correction, not a different scene
+    assert psnr(after, before) > 20.0
+
+    # and the same model with the correction on but at u = 1 is untouched
+    one = build(1, monkeypatch, tile_tangent_depth=True)
+    one_plain = build(1, monkeypatch)
+    one.load_state_dict(one_plain.state_dict(), strict=True)
+    with torch.no_grad():
+        assert torch.equal(one(batch(1)).render, one_plain(batch(1)).render)
+
+
+@needs_gpu
+def test_the_sweep_warns_that_it_cannot_judge_the_tangent_correction(monkeypatch, capsys):
+    """Its target is the parent's rendering, and the parent sits on the sphere by construction.
+
+    A correction whose purpose is to leave that sphere scores worse against it while being more
+    correct, so the obvious reading of the column is the wrong one and the script has to say so.
+    """
+    sweep = load_script("tile_shift_sweep.py")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["tile_shift_sweep.py", "--size", "48", "--factor", "2",
+         "--scale-shifts=-0.6931", "--opacity-shifts=0.0", "--tangent"],
+    )
+    sweep.main()
+    printed = capsys.readouterr().out
+    assert "WARNING" in printed and "cannot be judged" in printed
+    assert "step 0 evaluation against the real frames" in printed
+
+
+def test_the_diagnosis_and_the_correction_call_an_edge_the_same_thing():
+    """One constant, imported in both places, or "the same criterion" stops being true."""
+    from erayzer_core.model.erayzer import DEFAULT_TANGENT_MAX_STEP
+
+    diagnosis = load_script("hires_slant_diagnosis.py")
+    assert diagnosis.DEFAULT_TANGENT_MAX_STEP is DEFAULT_TANGENT_MAX_STEP
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "scripts", "hires_slant_diagnosis.py")).read()
+    assert "default=DEFAULT_TANGENT_MAX_STEP" in source, "not a second copy of the number"
+
+
 @pytest.mark.parametrize("u", [2, 3])
 def test_the_tiling_shifts_default_to_what_the_code_did_before_them(u):
     """The two knobs exist to be measured, so their defaults have to be today, to the bit.

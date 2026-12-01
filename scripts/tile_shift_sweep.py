@@ -81,6 +81,7 @@ from easydict import EasyDict as edict
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from erayzer_core.model.erayzer import tangent_plane_depth_offset  # noqa: E402
 from erayzer_core.model.utils_gaussian import Renderer, camera_rays  # noqa: E402
 
 
@@ -104,6 +105,11 @@ def parse_args() -> argparse.Namespace:
         "--opacity-shifts",
         default="-0.4,-0.3,-0.2,-0.1,0.0,0.1,0.2,0.3,0.4,0.6,0.8",
         help="comma separated opacity logit shifts to sweep",
+    )
+    parser.add_argument(
+        "--tangent",
+        action="store_true",
+        help="put the children on the local tangent plane; READ THE WARNING THIS PRINTS",
     )
     return parser.parse_args()
 
@@ -212,6 +218,14 @@ def main() -> None:
     ray_o_f, ray_d_f = camera_rays(c2w, intrinsics(args, fine, device), fine, fine, args.camera_model)
     xyz_coarse = (ray_o_c + depth.reshape(1, coarse, coarse, 1) * ray_d_c).reshape(-1, 3)
     depth_fine = depth.reshape(coarse, coarse).repeat_interleave(u, 0).repeat_interleave(u, 1)
+    if args.tangent:
+        # The same function the model uses, fed the same way, so this measures the correction and
+        # not a second implementation of it.
+        depth_fine = depth_fine + tangent_plane_depth_offset(
+            depth_fine[None, None, None],
+            u,
+            torch.tensor([[args.f_scale * fine]], device=device),
+        )[0, 0, 0]
     xyz_fine = (ray_o_f + depth_fine[None, ..., None] * ray_d_f).reshape(-1, 3)
 
     def tile(values):
@@ -256,6 +270,15 @@ def main() -> None:
     )
     opacity_shifts = [float(v) for v in args.opacity_shifts.split(",") if v.strip()]
 
+    if args.tangent:
+        # Said loudly, because the obvious reading of the number is the wrong one.
+        print(
+            "WARNING: --tangent cannot be judged by the column below. This measurement scores\n"
+            "against the PARENT'S rendering, and the parent sits on the sphere by construction,\n"
+            "one Gaussian per coarse pixel at one range. A correction whose whole purpose is to\n"
+            "leave that sphere therefore scores WORSE here while being more correct. The number\n"
+            "that decides it is the step 0 evaluation against the real frames.\n"
+        )
     print(f"u = {u}, coarse {coarse} px, fine {fine} px, camera {args.camera_model}")
     print(f"scaling_bias {args.scaling_bias}, scaling_max {args.scaling_max}, opacity_bias {args.opacity_bias}")
     print(f"the calculation above predicts an opacity shift of 0.0 and a scale shift of {-math.log(u):.4f}")
