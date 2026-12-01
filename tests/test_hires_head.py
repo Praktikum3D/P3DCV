@@ -1670,6 +1670,36 @@ def test_the_shift_sweep_runs_and_separates_the_tiling_from_the_resolution(monke
     assert "step 0 gap" in printed, "the caveat has to travel with the numbers"
 
 
+def test_the_diagnosis_puts_every_slant_on_its_own_gaussian():
+    """The ordering the slant diagnosis stands on, checked against the model's own rearrange.
+
+    The Gaussians are laid out 'b (v hh ww ph pw) c', patch by patch and then pixel inside the
+    patch, while a depth map is laid out row by row. A plain flatten would pair every slant value
+    with the wrong Gaussian, and the diagnosis would still print a correlation, which is the one
+    way it could look like an answer while being noise. So the inverse is tested against the
+    forward that `ERayZer.forward` actually uses, not against itself.
+    """
+    from einops import rearrange
+
+    diagnosis = load_script("hires_slant_diagnosis.py")
+    b, v, hh, ww, ph, pw = 2, 3, 2, 3, 4, 4
+    n = v * hh * ww * ph * pw
+    per_gaussian = torch.arange(b * n, dtype=torch.float32).reshape(b, n, 1)
+
+    # exactly the line of ERayZer.forward that lays the Gaussians out as an image
+    image = rearrange(
+        per_gaussian,
+        "b (v hh ww ph pw) c -> b v c (hh ph) (ww pw)",
+        v=v, hh=hh, ww=ww, ph=ph, pw=pw,
+    )[:, :, 0]
+
+    recovered = diagnosis.to_gaussian_order(image, ph, pw)
+    assert torch.equal(recovered, per_gaussian.reshape(-1))
+
+    # the negative control: the naive flatten really is different, so the test is not vacuous
+    assert not torch.equal(image.reshape(-1), per_gaussian.reshape(-1))
+
+
 def test_the_training_script_carries_both_levers():
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     script = open(os.path.join(repo, "slurm", "train_tartanair.sh")).read()
