@@ -126,22 +126,46 @@ def build_dataloader(config: edict, rank: int, world_size: int) -> DataLoader:
     )
 
 
-LOWRES_CAVEAT = (
+LOWRES_CAVEAT_COMMON = (
     "psnr_lowres renders at the fine resolution and averages the rendering down to the token "
     "resolution before scoring, against the real frame at that resolution. It is the column to "
-    "compare with every number this project measured before the finer head existed, but it is not "
-    "the identical measurement, and the two differences point in opposite directions. Averaging a "
-    "rendering removes rendering noise, which flatters the fine model by a fraction of a dB. The "
-    "coarse frame and the fine frame are two resamplings of one source rather than one of the "
-    "other, so the target carries a resampling difference the coarse model never had to pay, which "
-    "costs the fine model a fraction of a dB. Both are small next to the difference a sharper head "
-    "is supposed to make; neither is zero."
+    "compare with every number this project measured before the finer head existed. It is not quite "
+    "the identical measurement: averaging a rendering also removes rendering noise and smooths "
+    "edges, which is a real advantage of drawing at the fine resolution and not a measurement "
+    "error, but it is not the sharpness the finer head is for. scripts/hires_antialias_split.py "
+    "separates the two by scoring the SAME coarse model drawn at the fine resolution."
 )
-"""Why psnr_lowres is comparable with the old numbers and in what way it is not.
 
-Written into metrics.txt and printed, not just recorded in a commit message: the number outlives
-the conversation it was asked for in, and whoever reads it next has to see this next to it.
-"""
+LOWRES_CAVEAT_RESAMPLED_TARGET = (
+    " This run also resamples its target: with dataset.camera_augmentation the loader runs one "
+    "remap at the fine size and box averages it down, so the coarse frame here is not bit for bit "
+    "the one a coarse run reads, and the target carries a resampling difference the coarse model "
+    "never had to pay. Without the augmentation the two resolutions are independent resamples on "
+    "one geometry, the coarse frame IS the one a coarse run reads, and this paragraph does not "
+    "apply."
+)
+
+
+def lowres_caveat(config: edict) -> str:
+    """How psnr_lowres differs from an old number, for THIS run's data path.
+
+    Path dependent on purpose. The averaging applies always. The second effect, that the coarse
+    frame is a resampling of the fine one rather than the frame a coarse run reads, is a property
+    of the camera augmentation alone: on the plain path the loader resamples each resolution from
+    the source on one geometry, the coarse frame is bit for bit what a coarse run gets, and the
+    model hands both runs the same expression for the target, which
+    tests/test_hires_head.py pins with torch.equal. Printing it there anyway would make a real
+    result look smaller than it is, and a caveat that claims too much is as bad as one that says
+    too little.
+
+    Written into metrics.txt and printed, not just recorded in a commit message: the number
+    outlives the conversation it was asked for in, and whoever reads it next has to see this.
+    """
+    caveat = LOWRES_CAVEAT_COMMON
+    dataset = config.get("dataset", edict())
+    if bool(dataset.get("camera_augmentation", False)):
+        caveat += LOWRES_CAVEAT_RESAMPLED_TARGET
+    return caveat
 
 
 def score_views(
@@ -440,7 +464,7 @@ def main() -> None:
             handle.write(f"RPA@30: {avg_rpa['RPA@30']:.6f}\n")
             handle.write(f"num_images: {num_images}\n")
             if has_lowres:
-                handle.write(f"\n# {LOWRES_CAVEAT}\n")
+                handle.write(f"\n# {lowres_caveat(config)}\n")
         csv_path = os.path.join(out_dir, "summary.csv")
         with open(csv_path, "w", encoding="utf-8", newline="") as handle:
             fieldnames = ["basename", "mse", "psnr", "ssim", "RPA@5", "RPA@15", "RPA@30"]
@@ -494,7 +518,7 @@ def main() -> None:
                 f"mse_lowres={avg_sample_mse_lowres:.8f}, psnr_lowres={avg_sample_psnr_lowres:.4f}, "
                 f"ssim_lowres={avg_sample_ssim_lowres:.4f} at {render_size // factor} px"
             )
-            print(f"note: {LOWRES_CAVEAT}")
+            print(f"note: {lowres_caveat(config)}")
 
     cleanup_distributed()
 

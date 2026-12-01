@@ -381,6 +381,24 @@ def test_the_sweep_warns_that_it_cannot_judge_the_tangent_correction(monkeypatch
     assert "step 0 evaluation against the real frames" in printed
 
 
+def test_the_antialias_split_keeps_its_control_free_of_the_finer_head():
+    """B has to be the COARSE model's own Gaussians, or the split measures nothing.
+
+    The whole point of B is that it carries the resolution change and no tiling: same scene, same
+    Gaussians, same camera, only the sampling differs. If it were built from the fine model's
+    Gaussians, B - A and C - B would both be about the head and the split would be a fiction.
+    """
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    source = open(os.path.join(repo, "scripts", "hires_antialias_split.py")).read()
+    control = source[source.index("drawn = coarse_model.renderer(") : source.index("antialiased =")]
+    assert "coarse.gaussians[0]" in control
+    assert "fine." not in control, "the control must not touch the fine model"
+    assert "coarse_model.renderer" in control
+    # and all three are scored by the evaluation's own functions, on one mask
+    assert source.count("evaluate.score_views") == 1 and source.count("evaluate.score_ssim") == 1
+    assert source.count("loss_render_mask(") == 1
+
+
 def test_the_diagnosis_and_the_correction_call_an_edge_the_same_thing():
     """One constant, imported in both places, or "the same criterion" stops being true."""
     from erayzer_core.model.erayzer import DEFAULT_TANGENT_MAX_STEP
@@ -834,16 +852,32 @@ def test_the_coarse_camera_scales_only_the_lengths():
     assert torch.equal(fine, torch.tensor([[200.0, 200.0, 256.0, 256.0, 0.62, 1.0]])), "no aliasing"
 
 
-def test_the_caveat_travels_with_the_number():
-    """Whoever reads psnr_lowres later never saw the conversation it was asked for in."""
+def test_the_caveat_travels_with_the_number_and_fits_the_path():
+    """Whoever reads psnr_lowres later never saw the conversation it was asked for in.
+
+    And the caveat has to be true of the run that printed it. The resampled target applies only
+    where the loader builds the coarse frame by averaging the fine one, which is the camera
+    augmentation; on the plain path the coarse frame is bit for bit what a coarse run reads, and
+    claiming otherwise would make a real result look smaller than it is.
+    """
     import evaluate
 
-    assert "averag" in evaluate.LOWRES_CAVEAT and "resampling" in evaluate.LOWRES_CAVEAT
+    plain = evaluate.lowres_caveat(edict({"dataset": {"camera_augmentation": False}}))
+    augmented = evaluate.lowres_caveat(edict({"dataset": {"camera_augmentation": True}}))
+
+    for text in (plain, augmented):
+        assert "averaging a rendering" in text.lower(), "the one effect that always applies"
+    assert "resampl" in augmented and evaluate.LOWRES_CAVEAT_RESAMPLED_TARGET in augmented
+    assert evaluate.LOWRES_CAVEAT_RESAMPLED_TARGET not in plain
+    assert len(plain) < len(augmented)
+    # a config without a dataset section must not crash and must not claim the extra effect
+    assert evaluate.lowres_caveat(edict({})) == plain
+
     source = open(
         os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "evaluate.py")
     ).read()
-    written = source.index("handle.write(f\"\\n# {LOWRES_CAVEAT}\\n\")")
-    printed = source.index('print(f"note: {LOWRES_CAVEAT}")')
+    written = source.index('handle.write(f"\\n# {lowres_caveat(config)}\\n")')
+    printed = source.index('print(f"note: {lowres_caveat(config)}")')
     assert written < printed, "metrics.txt and the console both carry it"
 
 
@@ -1013,6 +1047,83 @@ def test_the_lowres_column_is_scored_against_the_real_coarse_frames(tiny_root, m
         with open(os.path.join(out_dir, "metrics.txt"), encoding="utf-8") as handle:
             metrics = handle.read()
         assert "psnr_lowres" in metrics and "lowres_size: 32" in metrics
+
+
+def record_scoring(monkeypatch):
+    """Capture what evaluate.score_views was handed, in call order."""
+    import evaluate
+
+    calls = []
+    real = evaluate.score_views
+
+    def wrapper(pred, target, mask):
+        calls.append((pred.detach().cpu().clone(), target.detach().cpu().clone()))
+        return real(pred, target, mask)
+
+    monkeypatch.setattr(evaluate, "score_views", wrapper)
+    return calls
+
+
+@needs_gpu
+def test_on_the_plain_path_the_lowres_target_is_the_very_target_a_coarse_run_gets(
+    tiny_root, monkeypatch
+):
+    """psnr_lowres and the old numbers are scored against the SAME pixels, bit for bit.
+
+    This decides how the lowres column may be read. The caveat printed beside it names two ways it
+    differs from an old measurement, and the second of them, that the coarse frame and the fine
+    frame are two resamplings of one source, is true only where the loader builds the coarse frame
+    by averaging the fine one. On the plain path, which is the one every holdout number comes from,
+    it does not: the two resolutions are two independent LANCZOS resamples on one geometry, the
+    coarse one is bit for bit what a u = 1 run reads, and the model hands both runs the same
+    expression, image_data_all[batch_idx, target_idx]. So on that path only the averaging remains.
+
+    A caveat that claims an effect which is not there makes a real result look smaller than it is,
+    which is why this is measured rather than reasoned about.
+    """
+    cfg = config(1, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+
+    calls = record_scoring(monkeypatch)
+    with tempfile.TemporaryDirectory() as tmp:
+        run_evaluation(tmp, cfg, tiny_root, monkeypatch)
+    assert len(calls) == 1, "a coarse run scores once"
+    coarse_target = calls[0][1]
+
+    cfg.model.gs_per_pixel_sqrt = 2
+    calls.clear()
+    with tempfile.TemporaryDirectory() as tmp:
+        run_evaluation(tmp, cfg, tiny_root, monkeypatch)
+    assert len(calls) == 2, "a fine run scores at both resolutions"
+    fine_target, lowres_target = calls[0][1], calls[1][1]
+
+    # the claim
+    assert torch.equal(lowres_target, coarse_target)
+    # and it is not vacuous: the fine run really did score something else as well
+    assert fine_target.shape[-1] == 2 * coarse_target.shape[-1]
+    assert not torch.equal(
+        F.avg_pool2d(fine_target.flatten(0, 1), 2).reshape(lowres_target.shape), lowres_target
+    ), "the coarse frame is its own resample, not the fine one averaged down"
+
+
+@needs_gpu
+def test_on_the_augmented_path_the_two_targets_really_do_differ(tiny_root, monkeypatch):
+    """The other half of the claim: where the loader averages, the caveat's second effect is real.
+
+    The augmented path runs ONE remap at the fine size and box averages it down, so its coarse
+    frame is not the one a u = 1 run reads. That is the case the caveat was written for, and the
+    case the holdout is not measured in.
+    """
+    one = sample_at(tiny_root, 1)
+    two = sample_at(tiny_root, 2)
+    assert not torch.equal(two["image"], one["image"]), "the augmented coarse frame is a different resample"
+    assert torch.equal(two["image"], F.avg_pool2d(two["image_hr"], 2))
+
+    plain_one = plain_sample(tiny_root, 1)
+    plain_two = plain_sample(tiny_root, 2)
+    assert torch.equal(plain_two["image"], plain_one["image"]), "the plain coarse frame is not"
 
 
 @needs_gpu
