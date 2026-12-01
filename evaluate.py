@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import importlib
 import os
+import random
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, Optional, Tuple
 
@@ -112,10 +114,50 @@ def build_model(config: edict, device: torch.device, rank: int) -> torch.nn.Modu
     return model
 
 
+EVALUATION_SEED = 20261201
+"""Default seed of an evaluation. Any fixed number; what matters is that there IS one.
+
+Until this existed `evaluate.py` seeded nothing: not torch, not numpy, not Python's `random`, and
+its DataLoader had neither a generator nor a worker_init_fn, while `train.py` had all of them. On
+the stored frames that was invisible, because the eval loader picks its views by linspace and reads
+the camera off the file. On the augmented path it was not: `_augmented_views` draws its camera from
+`random.getrandbits(63)`, Python's global random, which is seeded from the operating system at
+startup, so EVERY RUN SAW DIFFERENT CAMERAS. Three runs of one config drew 104, 123 and 87 degrees
+for their first sample. Any two runs compared on that path were comparing their draws as much as
+their subject, and a difference of about a dB was indistinguishable from noise.
+"""
+
+
+def seed_everything(seed: int) -> None:
+    """Pin every generator the loader and the model draw from, in this process."""
+    random.seed(seed)
+    np.random.seed(seed % (2**32))
+    torch.manual_seed(seed)
+
+
+def worker_init_fn(worker_id: int) -> None:
+    """Pin the generators inside a data loader worker, the same way train.py does.
+
+    A worker is a separate process, so the seeding above does not reach it; torch gives it a seed
+    derived from the loader's generator and this carries that on to numpy and to Python's random,
+    which is the one the camera draw actually uses.
+    """
+    seed = (torch.initial_seed() + worker_id) % 2**32
+    random.seed(seed)
+    np.random.seed(seed)
+
+
 def build_dataloader(config: edict, rank: int, world_size: int) -> DataLoader:
     training = config.training
     dataset = build_config_dataset(config, split="eval")
     sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=False) if world_size > 1 else None
+    seed = int(config.get("evaluation", edict()).get("seed", EVALUATION_SEED))
+    # An explicit generator rather than the global one: the seed a worker gets is drawn from it
+    # when iteration starts, and the global generator has had the whole model construction drawn
+    # out of it by then. Tying it here makes the draw independent of everything that happened in
+    # between, so two runs that differ in a config flag still see the same data.
+    generator = torch.Generator()
+    generator.manual_seed(seed + rank)
     return DataLoader(
         dataset,
         batch_size=int(training.get("batch_size_per_gpu", 1)),
@@ -124,6 +166,8 @@ def build_dataloader(config: edict, rank: int, world_size: int) -> DataLoader:
         num_workers=int(training.get("num_workers", 2)),
         pin_memory=torch.cuda.is_available(),
         drop_last=False,
+        worker_init_fn=worker_init_fn,
+        generator=generator,
     )
 
 
@@ -146,6 +190,16 @@ LOWRES_CAVEAT_RESAMPLED_TARGET = (
     "apply."
 )
 
+
+DRAW_NOTE = (
+    "This run drew its cameras, so data_fingerprint is what makes it comparable with another run: "
+    "two runs may be subtracted only if their fingerprints match, which proves they saw the same "
+    "scenes, the same frames and the same drawn cameras. Different fingerprints mean the "
+    "difference between the numbers contains the difference between the draws, and on this path "
+    "that is worth about a dB on its own. To measure how much the draw itself is worth, run the "
+    "same arm twice with different evaluation.seed and compare; to compare two arms, keep it."
+)
+"""Why a drawn-camera run needs its fingerprint read before its number is used."""
 
 ORACLE_NOTE = (
     "This run replaced part of what the network predicts with the truth from the batch, so its "
@@ -406,6 +460,12 @@ def main() -> None:
     config.inference = False
     device, rank, local_rank, world_size = setup_distributed()
 
+    # Before anything draws a random number. Two runs that differ only in a config flag have to see
+    # the same scenes with the same drawn cameras, or the difference between them is their draw and
+    # not their subject. See EVALUATION_SEED for what this was like before.
+    evaluation_seed = int(config.get("evaluation", edict()).get("seed", EVALUATION_SEED))
+    seed_everything(evaluation_seed + rank)
+
     # An evaluation reports ONE row per scene: the rows are keyed by the trajectory index and the
     # first one wins, so every further pass over the same trajectory is rendered, scored and then
     # thrown away. data_repeat is a training device, it makes an epoch longer, and the training
@@ -447,6 +507,13 @@ def main() -> None:
         print(
             f"ORACLE RUN (camera={oracle_camera}, pose={oracle_pose}). {ORACLE_NOTE}"
         )
+    # A fingerprint of what this run actually saw: the scenes, the frames and the camera drawn for
+    # each. Two runs that print the same fingerprint looked at the same data, which is the thing
+    # that has to be TRUE before their numbers may be subtracted, and the thing nobody could check
+    # before. It is built from the batch, not from the config, so it catches a wandering draw, a
+    # different view selection and a different sample order alike.
+    fingerprint = hashlib.sha256()
+    drawn_fovs: list = []
     batches_scored = 0
     mse_sum = torch.tensor(0.0, device=device)
     mse_lowres_sum = torch.tensor(0.0, device=device)
@@ -614,6 +681,14 @@ def main() -> None:
                     _save_tensor_image(pred[0, view_idx], os.path.join(sample_dir, f"pred_{view_idx:02d}.png"))
                     _save_tensor_image(target[0, view_idx], os.path.join(sample_dir, f"target_{view_idx:02d}.png"))
 
+            fingerprint.update(batch["index"].detach().cpu().numpy().tobytes())
+            for key in ("aug_fov_true", "aug_alpha_true", "aug_model"):
+                if key in batch:
+                    values = batch[key].detach().cpu().float()
+                    fingerprint.update(np.round(values.numpy(), 5).tobytes())
+                    if key == "aug_fov_true":
+                        drawn_fovs.extend(values.flatten().tolist())
+
             batches_scored = batch_idx + 1
             if max_batches > 0 and batch_idx + 1 >= max_batches:
                 break
@@ -685,6 +760,11 @@ def main() -> None:
                 handle.write(f"psnr_lowres: {avg_sample_psnr_lowres:.4f}\n")
                 handle.write(f"ssim_lowres: {avg_sample_ssim_lowres:.4f}\n")
                 handle.write(f"lowres_size: {render_size // factor}\n")
+            handle.write(f"seed: {evaluation_seed}\n")
+            handle.write(f"data_fingerprint: {fingerprint.hexdigest()[:16]}\n")
+            if drawn_fovs:
+                handle.write(f"drawn_fov_mean: {sum(drawn_fovs)/len(drawn_fovs):.4f}\n")
+                handle.write(f"# {DRAW_NOTE}\n")
             handle.write(f"oracle_camera: {oracle_camera}\n")
             handle.write(f"oracle_pose: {oracle_pose}\n")
             if want_oracle:
@@ -757,6 +837,9 @@ def main() -> None:
                 )
             )
         print(f"Evaluation written to {out_dir}")
+        print(f"seed={evaluation_seed}, data_fingerprint={fingerprint.hexdigest()[:16]}")
+        if drawn_fovs:
+            print(f"note: {DRAW_NOTE}")
         print(
             f"mse={mse:.8f}, psnr={psnr:.4f}, ssim={avg_sample_ssim:.4f} "
             f"at {render_size} px, num_images={num_images}"

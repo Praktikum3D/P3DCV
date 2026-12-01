@@ -69,6 +69,12 @@ EVAL_ARGS=(
     -s training.resume_ckpt none
     -s training.num_workers "${NUM_WORKERS:-4}"
 )
+# SEED pins what the run sees. It only matters where the loader DRAWS its data, which is
+# CAMERA_AUG=1: there the camera of every sample is drawn, and until this was pinned every run saw
+# different cameras, so two runs differed by their draw as much as by their subject. Keep it equal
+# across the arms of a comparison and check that metrics.txt reports the same data_fingerprint
+# before subtracting their numbers; vary it to measure what the draw itself is worth.
+EVAL_ARGS+=(-s evaluation.seed "${SEED:-20261201}")
 # ORACLE_CAMERA=1 / ORACLE_POSE=1 build the scene with the TRUE camera or the TRUE poses from the
 # batch instead of what the network predicts, which says how much of the blur is on their account.
 # Both need CAMERA_AUG=1: only the augmentation knows the truth, and the stored frames carry a

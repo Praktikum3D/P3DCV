@@ -825,6 +825,143 @@ def test_a_pinhole_or_ucm_draw_is_left_exactly_as_the_loader_reported_it():
         assert truth[0, 0, 4].item() == pytest.approx(alpha), name
 
 
+# ---------------------------------------------------------------------------------------------------
+# 10b. the evaluation sees the same data twice
+#
+# evaluate.py seeded nothing: not torch, not numpy, not Python's random, and its loader had neither
+# a generator nor a worker_init_fn, while train.py had all of them. On the augmented path the camera
+# draw comes from random.getrandbits(63), so every run saw different cameras and two runs compared
+# on that path were comparing their draws as much as their subject.
+
+
+def drawn_cameras(root, seed, samples=3, **kwargs):
+    """What the augmented loader draws for the first few samples of an evaluation."""
+    import evaluate
+
+    cfg = edict(
+        {
+            "data_repeat": samples,
+            "dataset": {
+                "name": "tartanair",
+                "eval_path": root,
+                "camera_name": "lcam_fish",
+                "camera_augmentation": True,
+                "camera_aug_per_view_fraction": 0.0,
+                **kwargs,
+            },
+            "model": {"image_tokenizer": {"image_size": 32, "patch_size": 16}, "gs_per_pixel_sqrt": 1},
+            "training": {
+                "batch_size_per_gpu": 1,
+                "num_workers": 0,
+                "num_views": 2,
+                "num_input_views": 1,
+                "view_selector": {"type": "uniform"},
+            },
+            "evaluation": {"seed": seed},
+        }
+    )
+    evaluate.seed_everything(seed)
+    loader = evaluate.build_dataloader(cfg, rank=0, world_size=1)
+    out = []
+    for index, batch in enumerate(loader):
+        if index >= samples:
+            break
+        out.append(
+            (
+                round(float(batch["aug_fov_true"].flatten()[0]), 4),
+                round(float(batch["aug_alpha_true"].flatten()[0]), 4),
+                int(batch["aug_model"].flatten()[0]),
+            )
+        )
+    return out
+
+
+def test_the_same_seed_draws_the_same_cameras(tiny_root):
+    """The property every comparison on this path rests on, and which did not hold."""
+    first = drawn_cameras(tiny_root, 20261201)
+    second = drawn_cameras(tiny_root, 20261201)
+    assert first == second
+    assert len({camera[0] for camera in first}) > 1, "a constant draw would make this vacuous"
+
+
+def test_a_different_seed_draws_different_cameras(tiny_root):
+    """The negative control: the seeding pins the draw, it does not flatten it."""
+    assert drawn_cameras(tiny_root, 20261201) != drawn_cameras(tiny_root, 999)
+
+
+def test_the_loader_pins_its_workers_too(tiny_root):
+    """A worker is another process, so seeding this one does not reach the draw it makes."""
+    import evaluate
+
+    cfg = edict(
+        {
+            "dataset": {"name": "tartanair", "eval_path": tiny_root, "camera_name": "lcam_fish"},
+            "model": {"image_tokenizer": {"image_size": 32, "patch_size": 16}, "gs_per_pixel_sqrt": 1},
+            "training": {"batch_size_per_gpu": 1, "num_workers": 2, "num_views": 2,
+                         "num_input_views": 1, "view_selector": {"type": "uniform"}},
+            "evaluation": {},
+        }
+    )
+    loader = evaluate.build_dataloader(cfg, rank=0, world_size=1)
+    assert loader.worker_init_fn is evaluate.worker_init_fn
+    assert loader.generator is not None, "the worker seed must not come from the global generator"
+    # the generator is tied to the configured seed, not to whatever the global one is at the time
+    other = evaluate.build_dataloader(cfg, rank=0, world_size=1)
+    assert loader.generator.initial_seed() == other.generator.initial_seed()
+
+
+def test_seeding_changes_nothing_on_the_stored_frames(tiny_root):
+    """The other findings stand on the plain path, so the pin must not have moved it.
+
+    That path has no draw at all: the eval loader picks its views by linspace and reads the camera
+    off the file. Two different seeds therefore have to give the identical sample.
+    """
+    import evaluate
+
+    def plain(seed):
+        evaluate.seed_everything(seed)
+        data = aug_tests.build_dataset(tiny_root, camera_augmentation=False)
+        return data[0]
+
+    first, second = plain(1), plain(999999)
+    assert torch.equal(first["image"], second["image"])
+    assert torch.equal(first["fxfycxcy"], second["fxfycxcy"])
+    assert torch.equal(first["index"], second["index"])
+
+
+@needs_gpu
+def test_two_arms_of_a_comparison_report_the_same_fingerprint(tiny_root, monkeypatch):
+    """The fingerprint is what turns "they saw the same data" from an assumption into a check."""
+    cfg = config(1, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+
+    def run(**overrides):
+        with tempfile.TemporaryDirectory() as tmp:
+            metrics, _ = run_evaluation(tmp, cfg, tiny_root, monkeypatch, **overrides)
+        values = {
+            line.split(": ")[0]: line.split(": ")[1]
+            for line in metrics.splitlines()
+            if ": " in line and not line.startswith("#")
+        }
+        return values, metrics
+
+    base, _ = run(dataset__camera_augmentation="true")
+    same, text = run(dataset__camera_augmentation="true")
+    assert base["data_fingerprint"] == same["data_fingerprint"]
+    assert base["psnr"] == same["psnr"], "same data, same model, same number"
+    assert "drawn_fov_mean" in base and "may be subtracted only if" in text
+
+    other, _ = run(dataset__camera_augmentation="true", evaluation__seed="4242")
+    assert other["data_fingerprint"] != base["data_fingerprint"], "a different draw is visible"
+
+    # and on the stored frames there is no draw, so no note about one
+    plain, plain_text = run(dataset__camera_augmentation="false")
+    assert "drawn_fov_mean" not in plain
+    assert "may be subtracted only if" not in plain_text
+
+
 def test_the_truth_is_padded_the_way_the_model_pads_its_views():
     """An override covers every view including the padded repeats, or the shapes will not match."""
     import evaluate
@@ -2367,6 +2504,9 @@ def test_the_comparison_job_names_both_runs_and_their_own_configs():
     assert "-s evaluation.oracle_camera true" in evaluation
     assert "-s evaluation.oracle_pose true" in evaluation
     assert "CAMERA_AUG=1" in evaluation, "the oracles need the path that knows the truth"
+    # and the draw is pinned, so the arms of a comparison see the same data
+    assert "-s evaluation.seed" in evaluation
+    assert "data_fingerprint" in evaluation
     # the holdout is read as stored unless the caller says otherwise
     assert "-s dataset.camera_augmentation false" in evaluation
     assert 'CONFIG="${CONFIG:-config/erayzer_train_tartanair.yaml}"' in evaluation
