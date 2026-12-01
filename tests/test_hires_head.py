@@ -752,6 +752,143 @@ def test_the_lowres_column_is_scored_against_the_real_coarse_frames(tiny_root, m
         assert "psnr_lowres" in metrics and "lowres_size: 32" in metrics
 
 
+def run_evaluation(tmp, model_config, data_root, monkeypatch, **overrides):
+    """One evaluate.main() on the tiny fixture, returning its metrics.txt and summary.csv."""
+    import evaluate
+
+    model = eucm_tests.build_model(model_config, monkeypatch)
+    checkpoint = os.path.join(tmp, "ckpt.pt")
+    torch.save({"model": model.state_dict()}, checkpoint)
+    out_dir = os.path.join(tmp, "out")
+    config_path = write_eval_config(tmp, model_config, data_root, checkpoint, out_dir)
+
+    argv = ["evaluate.py", "--config", config_path]
+    for key, value in overrides.items():
+        argv += ["-s", key.replace("__", "."), str(value)]
+    monkeypatch.setattr(sys, "argv", argv)
+    torch.manual_seed(0)
+    evaluate.main()
+
+    with open(os.path.join(out_dir, "metrics.txt"), encoding="utf-8") as handle:
+        metrics = handle.read()
+    with open(os.path.join(out_dir, "summary.csv"), encoding="utf-8") as handle:
+        summary = handle.read()
+    return metrics, summary
+
+
+@needs_gpu
+def test_the_evaluation_does_not_repeat_the_dataset(tiny_root, monkeypatch):
+    """data_repeat multiplies the work and changes no number, so an evaluation must ignore it.
+
+    An evaluation reports one row per scene: the rows are keyed by the trajectory and the first one
+    wins, so every further pass over the same trajectory is rendered, scored and then thrown away.
+    The training config of this project sets data_repeat to 100, and a run that inherits it does a
+    hundred times the work for the numbers of the first pass. This measures both halves of the
+    claim: the forward pass runs once per scene whatever data_repeat says, and the numbers are the
+    same ones.
+    """
+    from erayzer_core.model.erayzer import ERayZer
+
+    forwards = []
+    real_forward = ERayZer.forward
+    monkeypatch.setattr(
+        ERayZer, "forward", lambda self, *a, **kw: (forwards.append(1), real_forward(self, *a, **kw))[1]
+    )
+
+    cfg = config(1, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+
+    results = {}
+    for repeat in (1, 5):
+        forwards.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            metrics, summary = run_evaluation(
+                tmp, cfg, tiny_root, monkeypatch, data_repeat=repeat, evaluation__max_batches=0
+            )
+        results[repeat] = (metrics, summary, len(forwards))
+
+    assert results[1][2] == results[5][2] == 1, "one scene, one forward pass, whatever data_repeat is"
+    assert results[1][1] == results[5][1], "the per scene numbers are the same ones"
+    assert "data_repeat_ignored: 5" in results[5][0]
+    assert "data_repeat_ignored: 1" in results[1][0]
+    assert "scenes: 1" in results[1][0]
+
+
+@needs_gpu
+def test_the_evaluation_draws_no_fly_through_video(tiny_root, monkeypatch):
+    """Thirty interpolated frames per sample that nothing here reads, six times the scored ones.
+
+    The forward pass used to draw them whenever config.evaluation was set at all, which an
+    evaluation always sets. It is the single most expensive thing in the pass and the metric does
+    not depend on it, so it is off unless somebody asks, and asking still works.
+    """
+    from erayzer_core.model.erayzer import ERayZer
+
+    videos = []
+    real_video = ERayZer.render_images_video
+    monkeypatch.setattr(
+        ERayZer,
+        "render_images_video",
+        lambda self, *a, **kw: (videos.append(1), real_video(self, *a, **kw))[1],
+    )
+
+    cfg = config(1, views=3, inputs=2)
+    cfg.model.image_tokenizer.image_size = 32
+    cfg.model.image_tokenizer.patch_size = 16
+    cfg.model.target_image = {"height": 32, "width": 32}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        metrics, quiet = run_evaluation(tmp, cfg, tiny_root, monkeypatch)
+    assert videos == [], "an evaluation must not render the fly through"
+    assert "render_video: False" in metrics
+
+    # three target views, so the interpolated trajectory has something to interpolate
+    cfg.training.num_views = 4
+    cfg.training.num_input_views = 2
+    cfg.training.num_target_views = 2
+    with tempfile.TemporaryDirectory() as tmp:
+        metrics, loud = run_evaluation(
+            tmp, cfg, tiny_root, monkeypatch, evaluation__render_video="true"
+        )
+    assert len(videos) == 1, "and it has to still be reachable on request"
+    assert "render_video: True" in metrics
+
+
+@needs_gpu
+def test_the_viewer_and_inference_keep_their_video(monkeypatch):
+    """The narrowing must not reach the paths that exist to produce a video."""
+    from erayzer_core.model.erayzer import ERayZer
+
+    videos = []
+    real_video = ERayZer.render_images_video
+    monkeypatch.setattr(
+        ERayZer,
+        "render_images_video",
+        lambda self, *a, **kw: (videos.append(1), real_video(self, *a, **kw))[1],
+    )
+
+    model = build(1, monkeypatch, views=4)
+    data = batch(1, views=4)
+
+    model(data, create_visual=True)
+    assert len(videos) == 1, "the viewer sets create_visual"
+    model(data, render_video=True)
+    assert len(videos) == 2, "and the explicit flag still works"
+
+    model.config.inference = True
+    model(data)
+    assert len(videos) == 3, "inference draws it too"
+    model.config.inference = False
+
+    model.config.evaluation = {"out_dir": "", "checkpoint_path": ""}
+    result = model(data)
+    assert len(videos) == 3, "a plain evaluation does not"
+    assert len(result.gaussians) == 1, "but it still gets the Gaussians it reads"
+    assert result.pixelalign_xyz is not None
+
+
 def test_the_evaluation_refuses_the_same_interpolation():
     """evaluate.py scores on its own copy of that branch, and it is the number the run is judged by."""
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

@@ -186,6 +186,14 @@ def main() -> None:
     config.inference = False
     device, rank, local_rank, world_size = setup_distributed()
 
+    # An evaluation reports ONE row per scene: the rows are keyed by the trajectory index and the
+    # first one wins, so every further pass over the same trajectory is rendered, scored and then
+    # thrown away. data_repeat is a training device, it makes an epoch longer, and the training
+    # config of this project sets it to 100; an evaluation that inherits it does a hundred times
+    # the work and prints the numbers of the first pass. Forcing it to 1 cannot move any reported
+    # number, because those come from the deduplicated rows, which are exactly the first pass.
+    inherited_repeat = int(config.get("data_repeat", 1))
+    config.data_repeat = 1
     dataloader = build_dataloader(config, rank, world_size)
     model = build_model(config, device, rank)
     if world_size > 1:
@@ -201,7 +209,18 @@ def main() -> None:
     amp_enabled = bool(config.training.get("use_amp", True)) and device.type == "cuda"
     max_batches = int(config.evaluation.get("max_batches", 0))
     save_examples = int(config.evaluation.get("save_examples", 8))
+    # The fly through costs six times the frames that are scored and nothing here reads it, so it is
+    # off unless the config asks. See ERayZer.forward.
+    want_video = bool(config.evaluation.get("render_video", False))
+    if rank == 0:
+        print(
+            f"Scoring {len(dataloader)} batches of {config.training.get('batch_size_per_gpu', 1)}"
+            + (f", capped at {max_batches}" if max_batches > 0 else "")
+            + (f" (data_repeat {inherited_repeat} ignored, see below)" if inherited_repeat != 1 else "")
+            + (", with the fly through video" if want_video else "")
+        )
 
+    batches_scored = 0
     mse_sum = torch.tensor(0.0, device=device)
     mse_lowres_sum = torch.tensor(0.0, device=device)
     image_count = torch.tensor(0.0, device=device)
@@ -222,7 +241,7 @@ def main() -> None:
                 else nullcontext()
             )
             with ctx:
-                result = model(batch)
+                result = model(batch, render_video=want_video)
 
             pred = result.render.clamp(0, 1)
             target = result.get("target_image", batch["image"])
@@ -310,6 +329,7 @@ def main() -> None:
                     _save_tensor_image(pred[0, view_idx], os.path.join(sample_dir, f"pred_{view_idx:02d}.png"))
                     _save_tensor_image(target[0, view_idx], os.path.join(sample_dir, f"target_{view_idx:02d}.png"))
 
+            batches_scored = batch_idx + 1
             if max_batches > 0 and batch_idx + 1 >= max_batches:
                 break
 
@@ -353,6 +373,13 @@ def main() -> None:
         with open(summary_path, "w", encoding="utf-8") as handle:
             handle.write(f"gs_per_pixel_sqrt: {factor}\n")
             handle.write(f"render_size: {render_size}\n")
+            # What was measured, so two runs can be shown to be the same measurement before their
+            # numbers are compared. scenes is the count that matters: a row is one scene.
+            handle.write(f"scenes: {len(sample_rows)}\n")
+            handle.write(f"batches_scored: {batches_scored}\n")
+            handle.write(f"max_batches: {max_batches}\n")
+            handle.write(f"data_repeat_ignored: {inherited_repeat}\n")
+            handle.write(f"render_video: {want_video}\n")
             handle.write(f"mse: {mse:.8f}\n")
             handle.write(f"psnr: {psnr:.4f}\n")
             if has_lowres:

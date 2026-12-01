@@ -805,8 +805,15 @@ class ERayZer(nn.Module):
         want_gaussian_objects = bool(
             create_visual or render_video or self.config.inference or self.config.get("evaluation", False)
         )
+        # The fly through is thirty interpolated frames of the whole scene, per batch element, and
+        # it is the single most expensive thing in this forward pass: at five target views it draws
+        # six times as many frames as the ones being scored, and with u*u Gaussians per pixel it
+        # draws them out of four times as many Gaussians. Only a caller that is going to LOOK at it
+        # asks for it now. A metric evaluation never reads result.render_video, so running an
+        # evaluation no longer pays for it; `evaluate.py` passes render_video=True when its config
+        # asks, and the viewer sets create_visual, so both keep what they had.
         vis_only_results = None
-        if want_gaussian_objects:
+        if create_visual or render_video or self.config.inference:
             with torch.no_grad():
                 vis_only_results = self.render_images_video(gaussian_attrs, c2w_target, fxfycxcy_target, normalized=False, step_back=self.config.get('evaluation_step_back_distance', 0))
                 # vis_only_results_input = self.render_images_video(gaussian_attrs, c2w_input, fxfycxcy_input, normalized=False)

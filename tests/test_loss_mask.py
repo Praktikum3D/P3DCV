@@ -79,8 +79,11 @@ def test_training_and_evaluation_use_the_same_mask(camera_model):
         result, batch = loss_inputs(fxfycxcy)
         out = train.compute_loss(result, batch, loss_config(camera_model, renderer), edict())
         assert out.mask_fraction.item() == pytest.approx(evaluation.mean().item())
+    # The argument, not the word: `exact=True` is what would ask render_mask for a mask the
+    # renderers do not fill. Matching the bare word made an ordinary English comment fail this.
     source = inspect.getsource(evaluate.main)
-    assert "exact" not in source, "evaluation asks for a mask the renderers do not fill"
+    assert "exact=" not in source, "evaluation asks for a mask the renderers do not fill"
+    assert "exact =" not in source
 
 
 @pytest.mark.parametrize("camera_model", ["fisheye", "ucm"])
