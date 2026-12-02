@@ -488,9 +488,38 @@ class TartanAirDataset(Dataset):
             e = int(np.argmin(violation))
             if best is None or violation[e] < best[0]:
                 best = (float(violation[e]), start, e + n_views - 1)
-        if best is None or bool(sel.get("strict", False)):
+        # Random windows missed (fast camera motion, e.g. Data_hard): search every
+        # start for the shortest window (num_views consecutive frames) that fits,
+        # pick one at random and extend it as far as the angle allows.
+        tight = self._tight_window_angles(traj_idx)
+        ok = np.flatnonzero((tight >= min_angle) & (tight <= max_angle)) if len(tight) else []
+        if len(ok):
+            start = int(ok[rng.randrange(len(ok))])
+            stop = min(num_frames - 1, start + max_fd)
+            ang = rotation_angles_deg(c2w[start : stop + 1])
+            running = np.maximum.accumulate(np.tril(ang).max(axis=1))
+            ends = [e for e in range(n_views - 1, len(ang)) if min_angle <= running[e] <= max_angle]
+            return self._window_indices(start, start + ends[-1], rng)
+        if bool(sel.get("strict", False)):
             return []
-        return self._window_indices(best[1], best[1] + best[2], rng)
+        if len(tight):  # nothing fits anywhere: the closest shortest window
+            violation = np.maximum(tight - max_angle, min_angle - tight)
+            close = np.flatnonzero(violation <= violation.min() + 1e-6)
+            start = int(close[rng.randrange(len(close))])
+            return self._window_indices(start, start + n_views - 1, rng)
+        return [] if best is None else self._window_indices(best[1], best[1] + best[2], rng)
+
+    def _tight_window_angles(self, traj_idx: int) -> np.ndarray:
+        """[P3DCV-CURRICULUM] For every start frame, the largest pairwise rotation
+        angle of the num_views consecutive frames from there (cached per trajectory)."""
+        cache = self.__dict__.setdefault("_tight_cache", {})
+        if traj_idx not in cache:
+            c2w = self._load_poses(traj_idx)
+            n, k = len(c2w), self.num_views
+            cache[traj_idx] = np.array(
+                [rotation_angles_deg(c2w[s : s + k]).max() for s in range(max(0, n - k + 1))], dtype=np.float32
+            )
+        return cache[traj_idx]
 
     def _window_indices(self, start: int, end: int, rng) -> List[int]:
         middle = sorted(rng.sample(range(start + 1, end), self.num_views - 2))
