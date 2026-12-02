@@ -19,6 +19,12 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 import erayzer_core  # noqa: F401
 from erayzer_core.utils.camera_eval import evaluate_camera_pose_metrics
+from erayzer_core.model.camera_metrics import (  # [P3DCV-KB]
+    CAMERA_METRIC_KEYS,
+    camera_metrics,
+    family_averages,
+    save_psi_plot,
+)
 from training.datasets import build_dataset as build_config_dataset
 
 
@@ -154,6 +160,7 @@ def main() -> None:
     mse_sum = torch.tensor(0.0, device=device)
     image_count = torch.tensor(0.0, device=device)
     sample_rows: list[dict[str, Any]] = []
+    psi_plots_saved = 0  # [P3DCV-KB]
 
     with torch.no_grad():
         for batch_idx, batch in enumerate(dataloader):
@@ -197,6 +204,8 @@ def main() -> None:
             image_count += mse_per_image.numel()
             psnr_per_image = -10.0 * torch.log10(mse_per_image.clamp_min(1e-8))
 
+            # [P3DCV-KB] camera metrics (ray-angle and FOV error, predicted camera)
+            cam_rows = camera_metrics(result, batch, config.model.target_image)
             for sample_idx in range(pred.shape[0]):
                 scene_id = int(batch["index"][sample_idx, 0, 1].detach().cpu().item())
                 sample_mse = float(mse_per_image[sample_idx].mean().detach().cpu().item())
@@ -205,12 +214,19 @@ def main() -> None:
                     batch["c2w"][sample_idx].detach(),
                     result.c2w[sample_idx].detach(),
                 )
+                cam_row = cam_rows[sample_idx]
+                if rank == 0 and psi_plots_saved < 20:  # [P3DCV-KB] optional psi(theta) plot
+                    plot_dir = os.path.join(out_dir, "psi_plots")
+                    os.makedirs(plot_dir, exist_ok=True)
+                    if save_psi_plot(cam_row, os.path.join(plot_dir, f"{scene_id:06d}.png")):
+                        psi_plots_saved += 1
                 sample_rows.append(
                     {
                         "basename": f"{scene_id:06d}",
                         "mse": sample_mse,
                         "psnr": sample_psnr,
                         **rpa,
+                        **{key: cam_row[key] for key in CAMERA_METRIC_KEYS},  # [P3DCV-KB]
                     }
                 )
 
@@ -257,9 +273,16 @@ def main() -> None:
             handle.write(f"RPA@15: {avg_rpa['RPA@15']:.6f}\n")
             handle.write(f"RPA@30: {avg_rpa['RPA@30']:.6f}\n")
             handle.write(f"num_images: {num_images}\n")
+            # [P3DCV-KB] camera metrics, overall and per camera family
+            if sample_rows:
+                for key in ["ray_err_deg", "fov_err_deg", "theta_e_deg", "f_px"]:
+                    handle.write(f"{key}: {float(np.nanmean([row[key] for row in sample_rows])):.4f}\n")
+                for family, avg in family_averages(sample_rows).items():
+                    for key, value in avg.items():
+                        handle.write(f"{key}[{family}]: {value:.4f}\n")
         csv_path = os.path.join(out_dir, "summary.csv")
         with open(csv_path, "w", encoding="utf-8", newline="") as handle:
-            fieldnames = ["basename", "mse", "psnr", "RPA@5", "RPA@15", "RPA@30"]
+            fieldnames = ["basename", "mse", "psnr", "RPA@5", "RPA@15", "RPA@30"] + CAMERA_METRIC_KEYS  # [P3DCV-KB]
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
             for row in sample_rows:
@@ -271,6 +294,7 @@ def main() -> None:
                         "RPA@5": f"{row['RPA@5']:.6f}",
                         "RPA@15": f"{row['RPA@15']:.6f}",
                         "RPA@30": f"{row['RPA@30']:.6f}",
+                        **{key: f"{float(row[key]):.6f}" for key in CAMERA_METRIC_KEYS},  # [P3DCV-KB]
                     }
                 )
             handle.write("\n")
@@ -284,6 +308,11 @@ def main() -> None:
                     "RPA@30": f"{avg_rpa['RPA@30']:.6f}",
                 }
             )
+            # [P3DCV-KB] camera metric averages per camera family
+            for family, avg in family_averages(sample_rows).items():
+                writer.writerow(
+                    {"basename": f"average_{family}", **{k: f"{v:.6f}" for k, v in avg.items() if k in fieldnames}}
+                )
         print(f"Evaluation written to {out_dir}")
         print(f"mse={mse:.8f}, psnr={psnr:.4f}, num_images={num_images}")
 

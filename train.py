@@ -7,6 +7,7 @@ import math
 import os
 import random
 import time
+import uuid  # [P3DCV-WANDB]
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, Tuple
 
@@ -123,6 +124,14 @@ def build_model(config: edict, device: torch.device, rank: int) -> torch.nn.Modu
             print(f"Missing keys: {len(missing)}")
         if unexpected and is_rank0(rank):
             print(f"Unexpected keys: {len(unexpected)}")
+        # [P3DCV-KB] warm start of the KB camera head from the pinhole head, only
+        # when the checkpoint has no KB head (resuming a kb run keeps its head)
+        pose_predictor = getattr(model, "pose_predictor", None)
+        if getattr(pose_predictor, "camera_model", "pinhole") == "kb":
+            if any(key.startswith("pose_predictor.kb_head.") for key in missing):
+                pose_predictor.init_kb_head_from_pinhole()
+                if is_rank0(rank):
+                    print("[P3DCV-KB] KB camera head initialised from the pinhole head and the prior camera")
     return model
 
 
@@ -240,7 +249,9 @@ def build_loss_modules(config: edict, device: torch.device) -> edict:
     return modules
 
 
-def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict) -> edict:
+def compute_loss(
+    result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict, step: int = 0
+) -> edict:
     pred = result.render.clamp(0.0, 1.0)
     target = result.get("target_image", batch["image"])
     if pred.shape[-2:] != target.shape[-2:]:
@@ -281,13 +292,174 @@ def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, l
     loss = loss + float(config.training.get("l1_loss_weight", 0.0)) * l1
     loss = loss + float(config.training.get("perceptual_loss_weight", 0.0)) * perceptual
     psnr = -10.0 * torch.log10(mse.clamp_min(1e-8))
-    return edict(
+    metrics = edict(
         loss=loss,
         mse=mse.detach(),
         l1=l1.detach(),
         perceptual=perceptual.detach(),
         psnr=psnr.detach(),
     )
+    # [P3DCV-KB] regularisers of the predicted KB camera (kb mode only):
+    # monotone psi up to the image corner, and k~ towards the prior with a
+    # weight that decays linearly from prior_weight_start to prior_weight_end.
+    camera_reg = result.get("camera_reg")
+    if camera_reg is not None:
+        reg_cfg = config.training.get("camera_reg", None) or {}
+        start = float(reg_cfg.get("prior_weight_start", 1.0e-2))
+        end = float(reg_cfg.get("prior_weight_end", 1.0e-4))
+        decay = max(1, int(reg_cfg.get("prior_decay_steps", 15000)))
+        frac = min(max(float(step) / decay, 0.0), 1.0)
+        prior_weight = start + (end - start) * frac
+        mono_weight = float(reg_cfg.get("mono_weight", 1.0))
+        metrics.loss = metrics.loss + mono_weight * camera_reg.monotone + prior_weight * camera_reg.prior
+        metrics.cam_mono = camera_reg.monotone.detach()
+        metrics.cam_prior = camera_reg.prior.detach()
+        metrics.cam_prior_weight = prior_weight
+    return metrics
+
+
+def format_camera_log(result: edict, batch: Dict[str, torch.Tensor], metrics: edict) -> str:
+    """[P3DCV-KB] Log line of the predicted KB camera: mean theta_e (degrees),
+    f (pixels), k~1..k~4, the regularisers, and the same means per camera_family."""
+    width = batch["image"].shape[-1]
+
+    def summary(sel):
+        theta = math.degrees(float(result.theta_e[sel].float().mean()))
+        f_px = float(result.camera_f[sel].float().mean()) * width
+        kt = result.k_tilde[sel].float().mean(dim=0).tolist()
+        return f"theta_e={theta:.2f}deg f={f_px:.1f}px k~=[" + ", ".join(f"{x:+.4f}" for x in kt) + "]"
+
+    everything = torch.ones_like(result.theta_e, dtype=torch.bool)
+    line = (
+        f"camera: {summary(everything)} "
+        f"cam_mono={float(metrics.cam_mono):.6f} cam_prior={float(metrics.cam_prior):.6f}"
+    )
+    family = batch.get("camera_family")
+    if torch.is_tensor(family):
+        family = family.reshape(family.shape[0], -1)[:, 0].to(result.theta_e.device)
+        for fam in sorted(set(family.tolist())):
+            name = {0: "pinhole", 1: "kb"}.get(int(fam), str(fam))
+            line += f" | {name}: {summary(family == fam)}"
+    return line
+
+
+# ---------------------------------------------------------------- [P3DCV-WANDB]
+# Optional Weights & Biases logging, rank 0 only. Config block:
+#   training.wandb: {enabled, project, entity, run_name, image_every, tags, mode}
+# The API key is never read from the config: wandb takes it from the
+# WANDB_API_KEY environment variable (set by slurm/train_overfit.sh from
+# ~/.config/wandb/api_key). Without a key, or if wandb is missing, training
+# goes on with a warning. WANDB_MODE=disabled / offline also work.
+
+
+def init_wandb(config: edict, checkpoint_dir: str, rank: int):
+    cfg = config.training.get("wandb", None) or {}
+    if not is_rank0(rank) or not bool(cfg.get("enabled", False)):
+        return None
+    try:
+        import wandb
+    except ImportError:
+        print("WARNING: training.wandb.enabled but wandb is not installed, not logging")
+        return None
+    mode = cfg.get("mode") or os.environ.get("WANDB_MODE") or "online"
+    if mode == "online" and not os.environ.get("WANDB_API_KEY") and not os.path.exists(
+        os.path.expanduser("~/.netrc")
+    ):
+        print("WARNING: no WANDB_API_KEY found, W&B logs offline into the checkpoint folder")
+        mode = "offline"
+    # Resume the same W&B run when the job continues in the same checkpoint folder.
+    id_file = os.path.join(checkpoint_dir, "wandb_run_id.txt")
+    if os.path.exists(id_file):
+        with open(id_file, "r", encoding="utf-8") as handle:
+            run_id = handle.read().strip()
+    else:
+        run_id = uuid.uuid4().hex[:8]
+        with open(id_file, "w", encoding="utf-8") as handle:
+            handle.write(run_id)
+    try:
+        run = wandb.init(
+            project=cfg.get("project") or os.environ.get("WANDB_PROJECT") or "p3dcv-erayzer",
+            entity=cfg.get("entity") or os.environ.get("WANDB_ENTITY") or None,
+            name=cfg.get("run_name") or os.path.basename(os.path.normpath(checkpoint_dir)),
+            id=run_id,
+            resume="allow",
+            dir=checkpoint_dir,
+            mode=mode,
+            tags=list(cfg.get("tags", []) or []),
+            config=_to_plain(config),
+        )
+    except Exception as exc:  # never kill a training job because of logging
+        print(f"WARNING: wandb.init failed ({exc}), not logging")
+        return None
+    print(f"W&B run: {getattr(run, 'url', None) or run_id} (mode={mode})")
+    return run
+
+
+def _gt_theta_e(batch: Dict[str, torch.Tensor]):
+    """Ground-truth theta_e (radians) per sample from the dataset's fxfycxcy and
+    camera_family: equidistant fisheye psi = theta -> 0.5 / fx; pinhole
+    psi = tan(theta) -> atan(0.5 / fx). fx is normalised by the width."""
+    fxfycxcy, family = batch.get("fxfycxcy"), batch.get("camera_family")
+    if not torch.is_tensor(fxfycxcy) or not torch.is_tensor(family):
+        return None
+    fx = fxfycxcy[:, 0, 0].float()
+    family = family.reshape(family.shape[0], -1)[:, 0].to(fx.device)
+    return torch.where(family == 1, 0.5 / fx, torch.atan(0.5 / fx))
+
+
+def wandb_log_step(
+    run, step: int, metrics: edict, result: edict, batch: Dict[str, torch.Tensor], lr: float,
+    grad_norm: float, param_update_step: int, elapsed: float, config: edict,
+) -> None:
+    if run is None:
+        return
+    log = {
+        "train/loss": float(metrics.loss),
+        "train/mse": float(metrics.mse),
+        "train/l1": float(metrics.l1),
+        "train/perceptual": float(metrics.perceptual),
+        "train/psnr": float(metrics.psnr),
+        "train/lr": lr,
+        "train/param_update_step": param_update_step,
+        "time/elapsed_s": elapsed,
+    }
+    if math.isfinite(grad_norm):
+        log["train/grad_norm"] = grad_norm
+    if result.get("theta_e") is not None:  # [P3DCV-KB] predicted camera
+        width = batch["image"].shape[-1]
+        theta = result.theta_e.detach().float().reshape(-1)
+        log["camera/theta_e_deg"] = math.degrees(float(theta.mean()))
+        log["camera/f_px"] = float(result.camera_f.detach().float().mean()) * width
+        for i, kt in enumerate(result.k_tilde.detach().float().reshape(-1, 4).mean(dim=0).tolist(), start=1):
+            log[f"camera/k_tilde{i}"] = kt
+        if "cam_mono" in metrics:
+            log["camera/reg_mono"] = float(metrics.cam_mono)
+            log["camera/reg_prior"] = float(metrics.cam_prior)
+            log["camera/reg_prior_weight"] = float(metrics.cam_prior_weight)
+        gt = _gt_theta_e(batch)
+        if gt is not None and len(gt) == len(theta):
+            gt = gt.to(theta.device)
+            log["camera/theta_e_gt_deg"] = math.degrees(float(gt.mean()))
+            log["camera/theta_e_abs_err_deg"] = math.degrees(float((theta - gt).abs().mean()))
+    image_every = int((config.training.get("wandb", None) or {}).get("image_every", 0) or 0)
+    if image_every > 0 and (step == 1 or step % image_every == 0):
+        try:
+            import wandb
+
+            render = result.render[0].detach().float().clamp(0, 1).cpu()  # [v, 3, h, w]
+            target = result.get("target_image", batch["image"])[0].detach().float().cpu()
+            if target.shape[-2:] != render.shape[-2:]:
+                target = F.interpolate(target, size=render.shape[-2:], mode="bilinear", align_corners=False)
+            grid = torch.cat([torch.cat(list(target), dim=-1), torch.cat(list(render), dim=-1)], dim=-2)
+            log["images/target_top_render_bottom"] = wandb.Image(
+                grid.permute(1, 2, 0).numpy(), caption=f"step {step}: target (top), render (bottom)"
+            )
+        except Exception as exc:
+            print(f"WARNING: could not log images to W&B ({exc})")
+    try:
+        run.log(log, step=step)
+    except Exception as exc:
+        print(f"WARNING: wandb log failed ({exc})")
 
 
 def save_checkpoint(
@@ -392,6 +564,7 @@ def main() -> None:
     if is_rank0(rank):
         with open(os.path.join(checkpoint_dir, "config.yaml"), "w", encoding="utf-8") as handle:
             yaml.safe_dump(_to_plain(config), handle, sort_keys=False)
+    wandb_run = init_wandb(config, checkpoint_dir, rank)  # [P3DCV-WANDB]
     model.train()
     optimizer.zero_grad(set_to_none=True)
     start_time = time.time()
@@ -433,7 +606,7 @@ def main() -> None:
             with sync_ctx:
                 with autocast_ctx:
                     result = model(batch, iter=step)
-                    metrics = compute_loss(result, batch, config, loss_modules)
+                    metrics = compute_loss(result, batch, config, loss_modules, step=step)  # [P3DCV-KB] step
                     loss = metrics.loss / grad_accum
                 scaler.scale(loss).backward()
 
@@ -478,6 +651,12 @@ def main() -> None:
                     f"grad_norm={float(grad_norm):.3f} "
                     f"time={elapsed:.1f}s"
                 )
+                if result.get("theta_e") is not None:  # [P3DCV-KB]
+                    print(format_camera_log(result, batch, metrics))
+                wandb_log_step(  # [P3DCV-WANDB]
+                    wandb_run, step, metrics, result, batch, optimizer.param_groups[0]["lr"],
+                    float(grad_norm), param_update_step, elapsed, config,
+                )
 
             if is_rank0(rank) and step % int(config.training.get("checkpoint_every", 2000)) == 0:
                 save_checkpoint(
@@ -503,6 +682,8 @@ def main() -> None:
             param_update_step,
             config,
         )
+    if wandb_run is not None:  # [P3DCV-WANDB]
+        wandb_run.finish()
     cleanup_distributed()
 
 

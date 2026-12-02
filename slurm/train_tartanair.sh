@@ -15,10 +15,13 @@
 # Example:
 #   sbatch --export=ALL,RUN_NAME=tartanair-fish slurm/train_tartanair.sh
 #   sbatch slurm/train_tartanair.sh -s training.lr 0.00005
+#   sbatch --export=ALL,CONFIG=config/erayzer_train_kb_tartanair.yaml,RUN_NAME=kb-tartanair slurm/train_tartanair.sh
+#   ([P3DCV-KB] CONFIG selects the config file, relative to the repository)
 set -euo pipefail
 source "${REPO_DIR:-/mnt/home/$USER/code/P3DCV}/slurm/common.sh"
 
 RUN_NAME="${RUN_NAME:-tartanair-finetune}"
+CONFIG="${CONFIG:-config/erayzer_train_tartanair.yaml}"  # [P3DCV-KB]
 RUN_DIR="${RUN_DIR:-$RUNS_DIR/$RUN_NAME}"
 INIT_CKPT="${INIT_CKPT:-$PRETRAINED_DIR/erayzer_multi.pt}"
 DATA_PATH="${DATA_PATH:-$DATA_DIR/tartanair}"
@@ -79,6 +82,6 @@ EXTRA_ARGS=(
 )
 
 in_container bash -c "cd '$REPO_DIR' && torchrun --standalone --nproc_per_node 1 train.py \
-    --config config/erayzer_train_tartanair.yaml $(printf '%q ' "${EXTRA_ARGS[@]}")"
+    --config '$CONFIG' $(printf '%q ' "${EXTRA_ARGS[@]}")"
 
 prune_checkpoints

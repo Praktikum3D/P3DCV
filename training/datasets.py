@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from easydict import EasyDict as edict
 from torch.utils.data import Dataset
 
 from training.dl3dv_dataset import DL3DVDataset
+from training.mixed_dataset import MixedDataset  # [P3DCV-KB]
 from training.tartanair_dataset import TartanAirDataset
 
 
@@ -84,11 +86,28 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             num_input_views=int(training.num_input_views),
             view_selector=dict(training.view_selector),
             camera_name=dataset.get("camera_name"),
+            trajectories=dataset.get("trajectories"),  # [P3DCV-OVERFIT]
             center_crop=bool(training.get("center_crop", True)),
             random_shuffle=bool(training.get("random_shuffle", False)),
             max_resample_tries=int(training.get("max_resample_tries", 100)),
             data_repeat=int(config.get("data_repeat", 1)),
             is_eval=split == "eval",
         )
+
+    if dataset_name == "mixed":
+        # [P3DCV-KB] config.dataset.mix: {<source>: {weight: w, <that source's dataset keys>}}.
+        # The source key is the dataset name unless the entry sets "name".
+        mix = dataset.get("mix") or {}
+        if not mix:
+            raise ValueError("config.dataset.mix is required for dataset.name: mixed")
+        datasets, weights = {}, {}
+        for source, entry in mix.items():
+            entry = dict(entry)
+            weights[source] = float(entry.pop("weight", 1.0))
+            entry.setdefault("name", source)
+            sub_config = copy.deepcopy(config)
+            sub_config.dataset = edict(entry)
+            datasets[source] = build_dataset(sub_config, split=split)
+        return MixedDataset(datasets, weights, seed=int(dataset.get("mix_seed", 0)))
 
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")

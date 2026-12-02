@@ -30,6 +30,8 @@ class Renderer(nn.Module):
         C2W,
         fxfycxcy,
         deferred=True,
+        camera_model="pinhole",
+        radial_coeffs=None,
     ):
         """
         xyz: [b, n_gaussians, 3]
@@ -42,9 +44,23 @@ class Renderer(nn.Module):
         width: int
         C2W: [b, v, 4, 4]
         fxfycxcy: [b, v, 4]
+        camera_model: [P3DCV-KB] "pinhole" (default) or "kb" (Kannala-Brandt,
+            gsplat path of our fork only)
+        radial_coeffs: [P3DCV-KB] [b, v, 4] KB coefficients, only with camera_model="kb"
 
         output: [b, v, 3, height, width]
         """
+        # [P3DCV-KB] the KB camera only exists in the gsplat path
+        if camera_model != "pinhole":
+            if self.config.model.get("use_deferred_rendering", False):
+                raise ValueError(
+                    f"camera_model={camera_model!r} is not supported with model.use_deferred_rendering=true; "
+                    "set it to false (the KB camera is rendered by gsplat only)"
+                )
+            if not self.config.model.get("use_gsplat", True):
+                raise ValueError(
+                    f"camera_model={camera_model!r} needs model.use_gsplat=true (our gsplat fork)"
+                )
 
         # if deferred:
         if self.config.model.get("use_deferred_rendering", False):
@@ -77,10 +93,18 @@ class Renderer(nn.Module):
                 )
                 if self.config.model.get("use_gsplat", True): # False
                     near_plane = self.config.model.get("near_plane", 0.2)
-                    buffers = render_opencv_cam_gsplat(
-                        pc, height, width, C2W[i], fxfycxcy[i], self.sh_degree,
-                        near_plane=near_plane
-                    )
+                    if camera_model == "pinhole":
+                        buffers = render_opencv_cam_gsplat(
+                            pc, height, width, C2W[i], fxfycxcy[i], self.sh_degree,
+                            near_plane=near_plane
+                        )
+                    else:  # [P3DCV-KB]
+                        buffers = render_opencv_cam_gsplat(
+                            pc, height, width, C2W[i], fxfycxcy[i], self.sh_degree,
+                            near_plane=near_plane,
+                            camera_model=camera_model,
+                            radial_coeffs=None if radial_coeffs is None else radial_coeffs[i],
+                        )
                     renderings[i] = buffers["render"]
                     if "depth" in buffers and buffers["depth"] is not None:
                         depth[i] = buffers["depth"]

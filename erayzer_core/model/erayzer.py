@@ -17,6 +17,7 @@ from .utils_pe import get_2d_sincos_pos_embed
 from .utils_rot import rot6d2mat, quat2mat
 from .utils_gaussian import get_point_range_func, Renderer
 from .utils_vis import build_stepback_c2ws
+from . import camera_head  # [P3DCV-KB]
 
 
 def build_transformer_blocks(
@@ -133,6 +134,19 @@ class ERayZer(nn.Module):
             "freeze_focal_steps",
             self.config.training.get("no_pass_steps", 0),
         )
+        # [P3DCV-KB] camera model of the predicted cameras (pinhole | kb)
+        self.camera_model = str(camera_head.camera_config(self.config.model).model)
+        # [P3DCV-KB] gradient routes of the KB camera (testing aid, see tests/kb_head)
+        self.kb_grad_routes = {"tokens", "placement", "render"}
+        if (
+            self.camera_model == "kb"
+            and int(self.freeze_focal_steps or 0) > 0
+            and self.config.training.get("camera_schedule", None)
+        ):
+            print(
+                "WARNING: [P3DCV-KB] training.freeze_focal_steps is ignored with "
+                "model.camera.model=kb; training.camera_schedule controls the camera."
+            )
  
         # image tokenizer
         self.image_tokenizer = nn.Sequential(
@@ -401,11 +415,20 @@ class ERayZer(nn.Module):
 
         # get se3 poses and intrinsics
         cam_tokens = cam_tokens[:, 0]                                             # [b*v_all, d]
-        cam_info = self.pose_predictor(cam_tokens, v_all)                 # [b*v_all, num_pose_element+3+4], rot, 3d trans, 4d fxfycxcy
+        kb = self.camera_model == "kb"  # [P3DCV-KB]
+        kb_cam = None
+        if kb:
+            # [P3DCV-KB] one KB camera per sequence, pooled over the real (not padded) views
+            cam_info, kb_cam = self.pose_predictor(
+                cam_tokens, v_all, num_real_views=min(int(data.get("num_real_views", v)), v),
+                iter=iter, aspect_wh=w / h,
+            )
+        else:
+            cam_info = self.pose_predictor(cam_tokens, v_all)                 # [b*v_all, num_pose_element+3+4], rot, 3d trans, 4d fxfycxcy
         pred_c2w, pred_fxfycxcy = get_cam_se3(cam_info) # [b*v_all, 4, 4], [b*v_all, 4]
         pred_c2w = rearrange(pred_c2w, '(b v) n d -> b v n d', b=b)
         pred_fxfycxcy = rearrange(pred_fxfycxcy, '(b v) d -> b v d', b=b)
-        if iter < self.freeze_focal_steps:
+        if iter < self.freeze_focal_steps and not kb:  # [P3DCV-KB] kb: camera_schedule instead
             pred_fxfycxcy = pred_fxfycxcy.detach()
         normalized = True
         num_real_views = int(data.get("num_real_views", v))
@@ -433,8 +456,33 @@ class ERayZer(nn.Module):
             input_pixel_valid = pixel_valid_all[batch_idx, input_idx]             # [b, v_input, 1, h, w]
             target_pixel_valid = pixel_valid_all[batch_idx, target_idx]           # [b, v_target, 1, h, w]
             geom_token_valid = image_mask.patch_valid_mask(input_pixel_valid, self.ph)  # [b, v_input, n]
-    
-        plucker_rays_input = cam_info_to_plucker(c2w_input, fxfycxcy_input, self.config.model.target_image, normalized=normalized, return_moment=True)
+
+        # [P3DCV-KB] KB coefficients of the input / target views, the ray-valid masks
+        rc_all = rc_input = rc_target = None
+        ray_valid_input = None
+        if kb:
+            rc_all = kb_cam.radial_coeffs_views                                     # [b, v_all, 4]
+            rc_input = rc_all[batch_idx, input_idx]                                 # [b, v_input, 4]
+            rc_target = rc_all[batch_idx, target_idx]                               # [b, v_target, 4]
+            with torch.no_grad(), camera_head.float32_no_autocast(device.type):
+                # pixels the predicted target camera cannot represent get no loss
+                _, ray_valid_target = cam_info_to_plucker(
+                    c2w_target.float(), fxfycxcy_target.float(), self.config.model.target_image,
+                    normalized=normalized, return_moment=False, radial_coeffs=rc_target, return_valid_mask=True,
+                )
+            ray_valid_target = rearrange(ray_valid_target, '(b v) c h w -> b v c h w', b=b)
+            if target_pixel_valid is not None:
+                ray_valid_target = ray_valid_target & target_pixel_valid
+            target_pixel_valid = None if bool(ray_valid_target.all()) else ray_valid_target
+
+        if kb:
+            # [P3DCV-KB] KB rays for the Plücker tokens, float32; invalid rays -> 0
+            plucker_rays_input, ray_valid_input = self._kb_plucker(
+                c2w_input, fxfycxcy_input, rc_input, normalized, True, "tokens"
+            )
+            plucker_rays_input = plucker_rays_input * ray_valid_input
+        else:
+            plucker_rays_input = cam_info_to_plucker(c2w_input, fxfycxcy_input, self.config.model.target_image, normalized=normalized, return_moment=True)
         plucker_rays_input = rearrange(plucker_rays_input, '(b v) c h w -> b v h w c', b=b, v=v_input)
         plucker_emb_input = self.input_pose_tokenizer(plucker_rays_input)                                     # [b*v_input, n, d]
         if self.use_pe_embedding_layer:
@@ -467,6 +515,12 @@ class ERayZer(nn.Module):
             pw=self.pw,
         )
         xyz, features, scaling, rotation, opacity = self.upsampler.to_gs(img_aligned_gaussians)
+        if kb:
+            # [P3DCV-KB] no Gaussians from pixels the predicted camera cannot represent
+            ray_valid_in = rearrange(ray_valid_input, '(b v) c h w -> b v c h w', b=b)
+            if input_pixel_valid is not None:
+                ray_valid_in = ray_valid_in & input_pixel_valid
+            input_pixel_valid = None if bool(ray_valid_in.all()) else ray_valid_in
         if input_pixel_valid is not None:
             # no Gaussians from the empty border: invisible and without gradient
             gs_valid = image_mask.gaussian_valid_mask(input_pixel_valid, self.ph)       # [b, v_input*h*w, 1]
@@ -484,7 +538,12 @@ class ERayZer(nn.Module):
         if self.config.model.hard_pixelalign:
             img_aligned_xyz = img_aligned_xyz.mean(dim=2, keepdim=True)
             img_aligned_xyz = self.range_func(img_aligned_xyz)
-            plucker_rays_input = cam_info_to_plucker(c2w_input, fxfycxcy_input, self.config.model.target_image, normalized=normalized, return_moment=False)
+            if kb:  # [P3DCV-KB] KB rays for the placement x = o + t d
+                plucker_rays_input, _ = self._kb_plucker(
+                    c2w_input, fxfycxcy_input, rc_input, normalized, False, "placement"
+                )
+            else:
+                plucker_rays_input = cam_info_to_plucker(c2w_input, fxfycxcy_input, self.config.model.target_image, normalized=normalized, return_moment=False)
             plucker_rays_input = rearrange(plucker_rays_input, '(b v) c h w -> b v c h w', b=b)
             ray_o, ray_d = plucker_rays_input.split([3, 3], dim=2)
             img_aligned_xyz = ray_o + img_aligned_xyz * ray_d
@@ -513,17 +572,36 @@ class ERayZer(nn.Module):
             fxfycxcy_target[..., 1] *= height
             fxfycxcy_target[..., 2] *= width
             fxfycxcy_target[..., 3] *= height
-        render = self.renderer(
-            xyz,
-            features,
-            scaling,
-            rotation,
-            opacity,
-            height,
-            width,
-            C2W=c2w_target,
-            fxfycxcy=fxfycxcy_target,
-        )
+        if kb:
+            # [P3DCV-KB] render the target views with the predicted KB camera
+            fxfycxcy_render, rc_render = fxfycxcy_target, rc_target
+            if "render" not in self.kb_grad_routes:
+                fxfycxcy_render, rc_render = fxfycxcy_render.detach(), rc_render.detach()
+            render = self.renderer(
+                xyz,
+                features,
+                scaling,
+                rotation,
+                opacity,
+                height,
+                width,
+                C2W=c2w_target,
+                fxfycxcy=fxfycxcy_render,
+                camera_model="kb",
+                radial_coeffs=rc_render,
+            )
+        else:
+            render = self.renderer(
+                xyz,
+                features,
+                scaling,
+                rotation,
+                opacity,
+                height,
+                width,
+                C2W=c2w_target,
+                fxfycxcy=fxfycxcy_target,
+            )
         render_results = edict(
             rendered_images=render.render
         )
@@ -531,7 +609,8 @@ class ERayZer(nn.Module):
         vis_only_results = None
         if create_visual or render_video or self.config.inference or self.config.get("evaluation", False):
             with torch.no_grad():
-                vis_only_results = self.render_images_video(gaussian_attrs, c2w_target, fxfycxcy_target, normalized=False, step_back=self.config.get('evaluation_step_back_distance', 0))
+                vis_only_results = self.render_images_video(gaussian_attrs, c2w_target, fxfycxcy_target, normalized=False, step_back=self.config.get('evaluation_step_back_distance', 0),
+                                                            radial_coeffs_all=rc_target)  # [P3DCV-KB]
                 # vis_only_results_input = self.render_images_video(gaussian_attrs, c2w_input, fxfycxcy_input, normalized=False)
 
         gaussians = []
@@ -602,11 +681,43 @@ class ERayZer(nn.Module):
             input_mask=input_pixel_valid,
             target_mask=target_pixel_valid,
         )
+        if kb:
+            # [P3DCV-KB] predicted KB camera and its regularisers (float32)
+            result.radial_coeffs = rearrange(rc_all, 'b v d -> (b v) d')
+            result.radial_coeffs_input = rc_input
+            result.radial_coeffs_target = rc_target
+            result.theta_e = kb_cam.theta_e
+            result.k_tilde = kb_cam.k_tilde
+            result.camera_f = kb_cam.f
+            result.camera_raw = kb_cam.raw
+            reg_cfg = self.config.training.get("camera_reg", None) or {}
+            with camera_head.float32_no_autocast(device.type):
+                # psi' >= eps up to the image corner (and at least up to theta_e)
+                theta_hi = camera_head.kb_penalty_theta_hi(kb_cam.theta_e, kb_cam.f, kb_cam.radial_coeffs, w / h)
+                monotone = camera_head.kb_monotone_penalty(
+                    kb_cam.radial_coeffs, theta_hi, eps=float(reg_cfg.get("mono_eps", 0.05))
+                )
+                prior = ((kb_cam.k_tilde.float() - self.pose_predictor.kb_k_tilde_prior) ** 2).mean()
+            result.camera_reg = edict(monotone=monotone, prior=prior)
 
         if vis_only_results is not None:
             result.render_video = vis_only_results.rendered_images_video.detach().clamp(0, 1)
 
         return result
+
+    def _kb_plucker(self, c2w, fxfycxcy, radial_coeffs, normalized, return_moment, route):
+        """[P3DCV-KB] cam_info_to_plucker with the KB camera, float32 with autocast
+        disabled. Returns (plucker [(b v), 6, h, w], valid [(b v), 1, h, w]).
+        route ("tokens" / "placement") is a testing aid: if it is not in
+        self.kb_grad_routes, the camera is detached for this route."""
+        if route not in self.kb_grad_routes:
+            fxfycxcy, radial_coeffs = fxfycxcy.detach(), radial_coeffs.detach()
+        with camera_head.float32_no_autocast(c2w.device.type):
+            return cam_info_to_plucker(
+                c2w.float(), fxfycxcy.float(), self.config.model.target_image,
+                normalized=normalized, return_moment=return_moment,
+                radial_coeffs=radial_coeffs.float(), return_valid_mask=True,
+            )
 
     def _pixel_valid_mask(self, data, image_data_all, v_all):
         """Valid-pixel mask [b, v_all, 1, h, w] bool, or None if every pixel is valid.
@@ -752,12 +863,15 @@ class ERayZer(nn.Module):
             return concat_nerf_img_tokens
         return custom_forward
 
-    def render_images_video(self, gaussian_attrs, c2w_all, fxfycxcy_all, normalized=False, step_back=0):
+    def render_images_video(self, gaussian_attrs, c2w_all, fxfycxcy_all, normalized=False, step_back=0,
+                            radial_coeffs_all=None):
         '''
         points_input_all  : [b, v_input, h_rend_input, w_rend_input, 3]
         features_input_all: [b, v_input, h_rend_input, w_rend_input, c]
         c2w_all           : [b*v, 4, 4]
         fxfycxcy_all      : [b*v, 4]
+        radial_coeffs_all : [P3DCV-KB] None (pinhole) or [b, v, 4] KB coefficients;
+                            one camera per sequence, so view 0's are used for all frames
         '''
         with torch.no_grad():
             xyz = gaussian_attrs.xyz.detach()
@@ -815,6 +929,13 @@ class ERayZer(nn.Module):
                     batch_c2w = frame_c2ws[start:end].unsqueeze(0)  # [1, batch_size, 4, 4]
                     batch_fx = frame_fxfycxcy[start:end].unsqueeze(0)  # [1, batch_size, 4]
 
+                    # [P3DCV-KB] KB camera of this sequence for every frame
+                    kb_kwargs = {}
+                    if radial_coeffs_all is not None:
+                        kb_kwargs = dict(
+                            camera_model="kb",
+                            radial_coeffs=radial_coeffs_all[i, :1].detach().expand(1, end - start, 4),
+                        )
                     # Call renderer on minibatch
                     rendered_images_batch = self.renderer(
                         xyz,
@@ -826,6 +947,7 @@ class ERayZer(nn.Module):
                         self.config.model.image_tokenizer.image_size,
                         C2W=batch_c2w,
                         fxfycxcy=batch_fx,
+                        **kb_kwargs,
                     ).render.squeeze(0)  # [batch_size, H, W, 3]
 
                     renderings.append(rendered_images_batch)
@@ -1028,10 +1150,89 @@ class PoseEstimator(nn.Module):
 
         self.f_bias = 1.25
 
-    def forward(self, x, v):
+        # [P3DCV-KB] Kannala-Brandt camera head (config.model.camera.model: kb).
+        # In pinhole mode (the default) nothing is added, so the module tree,
+        # the random initialisation and the outputs stay as before.
+        self.camera_cfg = camera_head.camera_config(config.model)
+        self.camera_model = str(self.camera_cfg.model)
+        if self.camera_model == "kb":
+            d = config.model.transformer.d
+            self.kb_theta_min = math.radians(float(self.camera_cfg.theta_e_min_deg))
+            self.kb_theta_max = math.radians(float(self.camera_cfg.theta_e_max_deg))
+            self.kb_k_bound = float(self.camera_cfg.k_tilde_bound)
+            self.kb_head = camera_head.KBIntrinsicsHead(d)
+            self.kb_head.apply(_init_weights)
+            theta_e0, k_tilde0 = camera_head.prior_camera(self.camera_cfg)
+            raw0 = camera_head.raw_from_kb(theta_e0, k_tilde0, self.kb_theta_min, self.kb_theta_max, self.kb_k_bound)
+            # not saved in checkpoints (derived from the config)
+            self.register_buffer("kb_raw_prior", raw0.float(), persistent=False)
+            self.register_buffer("kb_k_tilde_prior", k_tilde0.float(), persistent=False)
+            self.kb_theta_e_prior = theta_e0
+            camera_head.init_head_to_prior(
+                self.kb_head, theta_e0, k_tilde0, self.kb_theta_min, self.kb_theta_max, self.kb_k_bound
+            )
+            self.kb_schedule = camera_head.parse_camera_schedule(config.training.get("camera_schedule", None))
+        elif self.camera_model != "pinhole":
+            raise ValueError(f"Unknown model.camera.model: {self.camera_model!r} (pinhole | kb)")
+
+    @torch.no_grad()
+    def init_kb_head_from_pinhole(self):
+        """[P3DCV-KB] Warm start of the KB head after a pinhole checkpoint was loaded:
+        copy the first Linear of canonical_k_head, then set the last layer so that
+        the head outputs exactly the prior camera."""
+        assert self.camera_model == "kb"
+        self.kb_head.first.weight.copy_(self.canonical_k_head[0].weight)
+        self.kb_head.first.bias.copy_(self.canonical_k_head[0].bias)
+        theta_e0, k_tilde0 = camera_head.prior_camera(self.camera_cfg)
+        camera_head.init_head_to_prior(
+            self.kb_head, theta_e0, k_tilde0, self.kb_theta_min, self.kb_theta_max, self.kb_k_bound
+        )
+
+    def _canonical_f(self, x):
+        """Pinhole focal length of the old head ([..., 1]). [P3DCV-KB] In kb mode
+        canonical_k_head is not used; a placeholder is returned and the four
+        fxfycxcy columns are overwritten by the KB camera in forward()."""
+        if self.camera_model == "kb":
+            return x.new_zeros(*x.shape[:-1], 1)
+        return self.canonical_k_head(x) + self.f_bias
+
+    def predict_kb_camera(self, x, num_real_views, iter=None, aspect_wh=1.0):
+        """[P3DCV-KB] One KB camera per sequence from the camera tokens x [b, v, d],
+        pooled (mean) over the first num_real_views views (padded copies excluded).
+        float32 with autocast disabled. In training mode the outputs that the
+        camera schedule does not learn yet are replaced by their prior value (a
+        constant) before the activations."""
+        v_real = max(1, min(int(num_real_views), x.shape[1]))
+        with camera_head.float32_no_autocast(x.device.type):
+            pooled = x[:, :v_real].float().mean(dim=1)                      # [b, d]
+            raw = self.kb_head(pooled)                                       # [b, 5]
+            raw_used = raw
+            learn = None
+            if self.training and iter is not None:
+                learn = camera_head.schedule_learn_mask(self.kb_schedule, int(iter))
+            if learn is not None:
+                learn = learn.to(raw.device)
+                raw_used = torch.where(learn, raw, self.kb_raw_prior.to(raw))
+            cam = camera_head.kb_from_raw(
+                raw_used, self.kb_theta_min, self.kb_theta_max, self.kb_k_bound, aspect_wh
+            )
+        cam.raw = raw
+        cam.raw_used = raw_used
+        cam.learn_mask = learn
+        return cam
+
+    def forward(self, x, v, num_real_views=None, iter=None, aspect_wh=1.0):
         '''
         x: [b*v, d] or [b, v, d]
+        [P3DCV-KB] num_real_views, iter, aspect_wh are only used in kb mode. In kb
+        mode the return value is (cam_info, kb_camera) with the four fxfycxcy
+        columns of cam_info replaced by the KB camera's (same for every view)
+        and kb_camera an edict (radial_coeffs [b, v, 4], theta_e [b],
+        k_tilde [b, 4], f [b], raw [b, 5], ...). Pinhole mode returns exactly
+        what it returned before.
         '''
+        if self.camera_model == "kb":
+            return self._forward_kb(x, v, num_real_views, iter, aspect_wh)
 
         if x.ndim == 2:
             x = rearrange(x, '(b v) d -> b v d', v=v)
@@ -1048,6 +1249,30 @@ class PoseEstimator(nn.Module):
                 return self.forward_canonical(x, v, self.canonical, return_dim2)
         else:
             return self.forward_global(x, v, self.canonical, return_dim2)
+
+    def _forward_kb(self, x, v, num_real_views, iter, aspect_wh):
+        """[P3DCV-KB] Pose branch unchanged, intrinsics from the KB head."""
+        return_dim2 = x.ndim == 2
+        x3 = rearrange(x, '(b v) d -> b v d', v=v) if return_dim2 else x
+        b = x3.shape[0]
+        if self.is_pairwise:
+            if v == 1:
+                out = self.forward_canonical_single_view(x3, v, self.canonical, False)
+            else:
+                out = self.forward_canonical(x3, v, self.canonical, False)
+        else:
+            out = self.forward_global(x3, v, self.canonical, False)
+        pose_reg = None
+        if isinstance(out, tuple):  # pose-consistency regulariser
+            out, pose_reg = out
+        cam = self.predict_kb_camera(x3, v if num_real_views is None else num_real_views, iter, aspect_wh)
+        fxfycxcy = cam.fxfycxcy[:, None, :].expand(b, v, 4)
+        out = torch.cat([out[..., :-4].float(), fxfycxcy], dim=-1)           # [b, v, n]
+        cam.radial_coeffs_views = cam.radial_coeffs[:, None, :].expand(b, v, 4)
+        cam.pose_reg = pose_reg
+        if return_dim2:
+            out = rearrange(out, 'b v d -> (b v) d')
+        return out, cam
 
     def forward_global(self, x, v, canonical, return_dim2):
         '''
@@ -1087,7 +1312,7 @@ class PoseEstimator(nn.Module):
             rt_final = rt_canonical + extrinsics_offset * mask
 
         # Predict fx/fy per view
-        fxfy_per_view = self.canonical_k_head(x) + self.f_bias  # [b, v, 1]
+        fxfy_per_view = self._canonical_f(x)  # [b, v, 1]  [P3DCV-KB] was canonical_k_head(x) + f_bias
         fxfy_per_view = fxfy_per_view.repeat(1, 1, 2)           # [b, v, 2]
 
         # Average intrinsics across views
@@ -1121,7 +1346,7 @@ class PoseEstimator(nn.Module):
             raise NotImplementedError
 
         # Predict canonical intrinsics
-        fxfy_canonical = self.canonical_k_head(x_canonical[:, 0]) + self.f_bias  # [b, 1]
+        fxfy_canonical = self._canonical_f(x_canonical[:, 0])  # [b, 1]  [P3DCV-KB] was canonical_k_head(.) + f_bias
         fxfy_canonical = fxfy_canonical.unsqueeze(1).repeat(1, 1, 2)             # [b, 1, 2]
 
         # Identity canonical extrinsics
@@ -1161,7 +1386,7 @@ class PoseEstimator(nn.Module):
         x_canonical = x[:, 0:1]     # [b, 1, d]
 
         # Predict canonical intrinsics
-        fxfy_canonical = self.canonical_k_head(x_canonical[:, 0]) + self.f_bias  # [b, 1]
+        fxfy_canonical = self._canonical_f(x_canonical[:, 0])  # [b, 1]  [P3DCV-KB] was canonical_k_head(.) + f_bias
         fxfy_canonical = fxfy_canonical.unsqueeze(1).repeat(1, 1, 2)             # [b, 1, 2]
 
         # Identity canonical extrinsics

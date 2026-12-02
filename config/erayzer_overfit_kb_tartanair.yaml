@@ -1,0 +1,141 @@
+# [P3DCV-OVERFIT] Overfit E-RayZer with the KB camera head on ONE TartanAir
+# fisheye sequence: one trajectory, always the same 10 frames, the same
+# input/target split, no curriculum, camera learned from step 0. If the code
+# works, PSNR should climb steadily and theta_e should move from the pinhole
+# prior (21.8 deg) towards the true 97.5 deg of the 195 deg fisheye.
+# Launch: sbatch slurm/train_overfit.sh   (W&B key: ~/.config/wandb/api_key)
+data_repeat: 1000     # one "epoch" = 1000 copies of the single sample
+debug: false
+inference: false
+profile: false
+
+dataset:
+  name: tartanair
+  train_path: /mnt/projects/p3dcv/anycam/data/tartanair/ArchVizTinyHouseNight/Data_hard/image_lcam_fish.zip
+  camera_name: lcam_fish
+  trajectories: [P000]  # [P3DCV-OVERFIT] only this trajectory
+
+model:
+  class_name: erayzer_core.model.erayzer.ERayZer
+  image_tokenizer:
+    image_size: 256
+    patch_size: 16
+    in_channels: 3
+    use_off_the_shelf: false
+  input_with_pe: true
+  target_image:
+    height: 256
+    width: 256
+  transformer:
+    d: 768
+    d_head: 64
+    encoder_n_layer: 16
+    encoder_geom_n_layer: 16
+    decoder_n_layer: 8
+    neck_n_layer: 1
+    fix_decoder: false
+    special_init: true
+    depth_init: true
+    use_qk_norm: true
+  pose_latent:
+    length: 1
+    canonical: middle
+    mode: pairwise
+  use_deferred_rendering: false
+  use_gsplat: true
+  near_plane: 0.2
+  scaling_bias: -3.0
+  scaling_max: -2.0
+  gaussians:
+    n_gaussians: 1
+    range_setting:
+      far: 8
+      near: 0
+      type: linear_depth
+    sh_degree: 3
+    upsampler:
+      upsample_factor: 1
+  gs_per_pixel_sqrt: 1
+  hard_pixelalign: true
+  # lcam_fish is a 195 deg image circle inside a square image: its corners are
+  # black. Mask them: no attention to fully black patches, no Gaussians from
+  # black pixels, no loss on them (see erayzer_core/utils/image_mask.py).
+  # Only black regions connected to the image border are masked.
+  black_border_mask:
+    enabled: true
+    threshold: 0.01  # black: every channel <= threshold (images in [0, 1])
+    margin: 1        # also drop this many pixels of the blurred rim of the circle
+  # [P3DCV-KB] Kannala-Brandt camera head (docs/kb_camera_head.md): one camera
+  # per sequence, theta_e (half horizontal FOV) and the scaled coefficients k~1..k~4.
+  camera:
+    model: kb                    # pinhole | kb
+    theta_e_min_deg: 15
+    theta_e_max_deg: 110
+    k_tilde_bound: 0.8
+    prior: pretrained_pinhole    # pretrained_pinhole | equidistant
+    pretrained_f: 1.25
+    equidistant_theta_e_deg: 50
+
+training:
+  dataset: tartanair
+  checkpoint_dir: /mnt/projects/p3dcv/anycam/checkpoints/runs/overfit-kb  # overridden by slurm/train_overfit.sh
+  resume_ckpt: /mnt/projects/p3dcv/anycam/checkpoints/pretrained/erayzer_multi.pt
+  reset_training_state: true
+
+  batch_size_per_gpu: 1
+  num_workers: 2
+  max_fwdbwd_passes: 3000
+  checkpoint_every: 100000000   # no intermediate checkpoints, only last.pt
+  save_last: true
+  grad_checkpoint_every: 1
+  print_every: 10
+
+  num_views: 10
+  num_all_views: 10
+  num_input_views: 5
+  num_target_views: 5
+  center_crop: true
+  random_shuffle: false
+  random_split: false           # same input/target split every step
+  max_resample_tries: 100
+
+  view_selector:
+    type: fixed                 # [P3DCV-OVERFIT] 10 evenly spaced frames in [start, start + frame_dist]
+    start: 0
+    frame_dist: 20
+    use_curriculum: false
+
+  lr: 0.0001
+  beta1: 0.9
+  beta2: 0.95
+  weight_decay: 0.0             # no weight decay when overfitting
+  warmup: 100
+  scheduler_type: constant
+  grad_accum_steps: 1
+  grad_clip_norm: 1.0
+  freeze_focal_steps: 0         # ignored in kb mode
+  no_pass_steps: 0
+  l2_loss_weight: 1.0
+  l1_loss_weight: 0.0
+  perceptual_loss_weight: 0.2
+  perceptual_loss_weight_path: /mnt/projects/p3dcv/anycam/checkpoints/pretrained/imagenet-vgg-verydeep-19.mat
+  use_amp: true
+  amp_dtype: bf16
+  use_tf32: true
+  # no camera_schedule: all five camera outputs are learned from step 0
+  camera_reg:
+    mono_weight: 1.0
+    mono_eps: 0.05
+    prior_weight_start: 1.0e-3  # weak pull towards the pinhole prior
+    prior_weight_end: 1.0e-4
+    prior_decay_steps: 1000
+
+  # [P3DCV-WANDB] Weights & Biases (train.py). The API key is NOT here: it is
+  # read from ~/.config/wandb/api_key by slurm/train_overfit.sh.
+  wandb:
+    enabled: true
+    project: p3dcv-erayzer
+    entity: null                # null = your default W&B entity
+    run_name: null              # null = name of the checkpoint folder
+    image_every: 100            # target vs render image every N steps (0 = never)
+    tags: [overfit, kb, tartanair]

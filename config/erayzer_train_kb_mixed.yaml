@@ -1,0 +1,153 @@
+# [P3DCV-KB] erayzer_train_kb_tartanair.yaml on a TartanAir fisheye + DL3DV pinhole mixture.
+data_repeat: 100
+debug: false
+inference: false
+profile: false
+
+dataset:
+  # [P3DCV-KB] mixture of TartanAir fisheye and DL3DV pinhole sequences
+  # (training/mixed_dataset.py). Both sources must give the same image size and
+  # number of views. The DL3DV paths are placeholders copied from
+  # erayzer_train_dl3dv.yaml: point them to the cluster copy before training.
+  name: mixed
+  mix:
+    tartanair:
+      weight: 0.5
+      train_path: /mnt/projects/p3dcv/anycam/data/tartanair
+      eval_path: /mnt/projects/p3dcv/anycam/data/tartanair/ArchVizTinyHouseNight/Data_hard/image_lcam_fish.zip
+      camera_name: lcam_fish
+    dl3dv:
+      weight: 0.5
+      train_manifest_path: data/dl3dv_release/manifests/mini_train_100.txt      # placeholder
+      eval_manifest_path: data/dl3dv_release/manifests/test_full.txt            # placeholder (from erayzer_eval_dl3dv.yaml)
+      covisibility_root: data/dl3dv_release/covisibility/dl3dv                  # placeholder
+      feature_similarity_root: data/dl3dv_release/dino_similarity/dl3dv         # placeholder
+
+model:
+  class_name: erayzer_core.model.erayzer.ERayZer
+  image_tokenizer:
+    image_size: 256
+    patch_size: 16
+    in_channels: 3
+    use_off_the_shelf: false
+  input_with_pe: true
+  target_image:
+    height: 256
+    width: 256
+  transformer:
+    d: 768
+    d_head: 64
+    encoder_n_layer: 16
+    encoder_geom_n_layer: 16
+    decoder_n_layer: 8
+    neck_n_layer: 1
+    fix_decoder: false
+    special_init: true
+    depth_init: true
+    use_qk_norm: true
+  pose_latent:
+    length: 1
+    canonical: middle
+    mode: pairwise
+  use_deferred_rendering: false
+  use_gsplat: true
+  near_plane: 0.2
+  scaling_bias: -3.0
+  scaling_max: -2.0
+  gaussians:
+    n_gaussians: 1
+    range_setting:
+      far: 8
+      near: 0
+      type: linear_depth
+    sh_degree: 3
+    upsampler:
+      upsample_factor: 1
+  gs_per_pixel_sqrt: 1
+  hard_pixelalign: true
+  # lcam_fish is a 195 deg image circle inside a square image: its corners are
+  # black. Mask them: no attention to fully black patches, no Gaussians from
+  # black pixels, no loss on them (see erayzer_core/utils/image_mask.py).
+  # Only black regions connected to the image border are masked.
+  black_border_mask:
+    enabled: true
+    threshold: 0.01  # black: every channel <= threshold (images in [0, 1])
+    margin: 1        # also drop this many pixels of the blurred rim of the circle
+  # [P3DCV-KB] Kannala-Brandt camera head (docs/kb_camera_head.md): one camera
+  # per sequence, theta_e (half horizontal FOV) and the scaled coefficients k~1..k~4.
+  camera:
+    model: kb                    # pinhole | kb
+    theta_e_min_deg: 15
+    theta_e_max_deg: 110
+    k_tilde_bound: 0.8
+    prior: pretrained_pinhole    # pretrained_pinhole | equidistant
+    pretrained_f: 1.25
+    equidistant_theta_e_deg: 50
+
+training:
+  dataset: mixed
+  checkpoint_dir: /mnt/projects/p3dcv/anycam/checkpoints/runs/erayzer-kb-mixed  # [P3DCV-KB]
+  resume_ckpt: /mnt/projects/p3dcv/anycam/checkpoints/pretrained/erayzer_multi.pt
+  reset_training_state: true
+
+  batch_size_per_gpu: 2
+  num_workers: 4
+  max_fwdbwd_passes: 20000
+  checkpoint_every: 1000
+  save_last: true
+  grad_checkpoint_every: 1
+  print_every: 20
+
+  num_views: 10
+  num_all_views: 10
+  num_input_views: 5
+  num_target_views: 5
+  center_crop: true
+  random_shuffle: false
+  random_split: true
+  max_resample_tries: 100
+
+  view_selector:
+    type: two_frame
+    min_frame_dist: 15
+    max_frame_dist: 45
+    use_curriculum: true
+    curriculum_iter: 10000
+    curriculum_start_min_frame_dist: 12
+    curriculum_start_max_frame_dist: 20
+
+  lr: 0.0001
+  beta1: 0.9
+  beta2: 0.95
+  weight_decay: 0.05
+  warmup: 500
+  scheduler_type: cosine
+  grad_accum_steps: 4
+  grad_clip_norm: 1.0
+  freeze_focal_steps: 0          # [P3DCV-KB] ignored in kb mode (camera_schedule)
+  no_pass_steps: 0
+  l2_loss_weight: 1.0
+  l1_loss_weight: 0.0
+  perceptual_loss_weight: 0.2
+  perceptual_loss_weight_path: /mnt/projects/p3dcv/anycam/checkpoints/pretrained/imagenet-vgg-verydeep-19.mat
+  use_amp: true
+  amp_dtype: bf16
+  use_tf32: true
+  # [P3DCV-KB] which camera outputs are learned from which step; the others are
+  # held at the prior. Absent = all five learned from step 0.
+  camera_schedule:
+    - from_step: 0
+      learn: []
+    - from_step: 1000
+      learn: [theta_e]
+    - from_step: 3000
+      learn: [theta_e, k1, k2]
+    - from_step: 8000
+      learn: [theta_e, k1, k2, k3, k4]
+  # [P3DCV-KB] regularisers of the KB camera
+  camera_reg:
+    mono_weight: 1.0
+    mono_eps: 0.05
+    prior_weight_start: 1.0e-2
+    prior_weight_end: 1.0e-4
+    prior_decay_steps: 15000     # linear from start to end

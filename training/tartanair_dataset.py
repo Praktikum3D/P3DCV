@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import math
 import os
 import random
 import zipfile
@@ -19,6 +20,19 @@ _R_CV_FROM_NED = np.array(
     [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
     dtype=np.float64,
 )
+
+
+# [P3DCV-KB] TartanAir V2 fisheye cameras (camera names containing "fish", e.g.
+# lcam_fish): "Linear Spherical" = equidistant r = f theta, 195 degree field of
+# view, f = W / fov_rad (293.80 px at W = 1000), principal point W / 2, H / 2
+# with pixel i centred at i + 0.5 (castacks/mvs_utils camera_models.py,
+# LinearSphere). That is the convention of cam_info_to_plucker (x + 0.5), so
+# cx = cy = 500.0 here (the same point as 499.5 in an "integer centre" convention).
+TARTANAIR_FISHEYE_FOV_DEG = 195.0
+
+# [P3DCV-KB] camera_family values (integers, so that they collate)
+CAMERA_FAMILY_PINHOLE = 0
+CAMERA_FAMILY_KB = 1
 
 
 @dataclass(frozen=True)
@@ -181,10 +195,20 @@ class TartanAirDataset(Dataset):
         normalize_intrinsics: bool = True,
         data_repeat: int = 1,
         is_eval: bool = False,
+        trajectories: Optional[Sequence[str]] = None,
     ) -> None:
         self.dataset_path = os.path.abspath(os.path.expanduser(dataset_path))
         self.camera_name = camera_name
         self.trajectories = _discover_trajectories(self.dataset_path, camera_name=camera_name)
+        # [P3DCV-OVERFIT] keep only the listed trajectories, matched against the
+        # last part of the record name (e.g. "P000") or the whole name.
+        if trajectories:
+            wanted = {str(t) for t in trajectories}
+            self.trajectories = [
+                r for r in self.trajectories if r.name in wanted or r.name.rsplit("/", 1)[-1] in wanted
+            ]
+            if not self.trajectories:
+                raise ValueError(f"None of the trajectories {sorted(wanted)} found under {self.dataset_path}")
 
         self.image_size = int(image_size)
         self.patch_size = int(patch_size)
@@ -249,12 +273,17 @@ class TartanAirDataset(Dataset):
             image = Image.open(entry).convert("RGB")
 
         width, height = image.size
-        # TartanAir-V2 pinhole (90 deg FoV): fx = fy = W/2, cx = W/2, cy = H/2.
-        # Kept as nominal values for fisheye until a non-pinhole camera head is introduced.
-        fx = width * 0.5
-        fy = height * 0.5
-        cx = width * 0.5
-        cy = height * 0.5
+        if self._entry_is_fisheye(entry):
+            # [P3DCV-KB] true fisheye intrinsics (equidistant, see TARTANAIR_FISHEYE_FOV_DEG)
+            fx = fy = width / math.radians(TARTANAIR_FISHEYE_FOV_DEG)
+            cx = width * 0.5
+            cy = height * 0.5
+        else:
+            # TartanAir-V2 pinhole (90 deg FoV): fx = fy = W/2, cx = W/2, cy = H/2.
+            fx = width * 0.5
+            fy = height * 0.5
+            cx = width * 0.5
+            cy = height * 0.5
 
         if height < width:
             resize_y = self.image_size
@@ -294,11 +323,26 @@ class TartanAirDataset(Dataset):
         tensor = torch.from_numpy(array).permute(2, 0, 1).contiguous()
         return tensor, intr
 
+    def _entry_is_fisheye(self, entry: str) -> bool:
+        """[P3DCV-KB] Fisheye if the camera name contains "fish": the configured
+        camera_name, else the image folder of the frame (image_<camera>/...)."""
+        camera = self.camera_name or Path(entry).parent.name.removeprefix("image_")
+        return "fish" in camera
+
     def _select_views(self, num_frames: int) -> List[int]:
         if num_frames < self.num_views:
             return []
 
         selector_type = str(self.view_selector.get("type", "two_frame"))
+        if selector_type == "fixed":
+            # [P3DCV-OVERFIT] always the same frames: num_views evenly spaced in
+            # [start, start + frame_dist], for overfitting one sequence.
+            start = int(self.view_selector.get("start", 0))
+            span = int(self.view_selector.get("frame_dist", self.num_views - 1))
+            end = min(start + max(span, self.num_views - 1), num_frames - 1)
+            start = max(0, end - max(span, self.num_views - 1))
+            return np.linspace(start, end, self.num_views).round().astype(int).tolist()
+
         if selector_type == "uniform":
             return np.linspace(0, num_frames - 1, self.num_views, dtype=int).tolist()
 
@@ -375,11 +419,19 @@ class TartanAirDataset(Dataset):
 
             image_indices = torch.tensor(indices, dtype=torch.long).unsqueeze(-1)
             scene_indices = torch.full_like(image_indices, traj_idx)
+            # [P3DCV-KB] ground-truth camera model, for evaluation and logging only
+            # (never fed to the model): KB coefficients (zeros = equidistant for
+            # the fisheye, unused for pinhole) and the camera family.
+            is_fish = self._entry_is_fisheye(record.frame_entries[indices[0]])
             return {
                 "image": torch.stack(images, dim=0),
                 "fxfycxcy": torch.stack(intrinsics, dim=0),
                 "c2w": torch.stack(c2ws, dim=0),
                 "index": torch.cat([image_indices, scene_indices], dim=-1),
+                "gt_radial_coeffs": torch.zeros(len(indices), 4, dtype=torch.float32),
+                "camera_family": torch.tensor(
+                    CAMERA_FAMILY_KB if is_fish else CAMERA_FAMILY_PINHOLE, dtype=torch.long
+                ),
             }
 
         raise RuntimeError(

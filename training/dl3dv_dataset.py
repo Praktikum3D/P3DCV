@@ -204,6 +204,10 @@ class DL3DVDataset(Dataset):
             "fxfycxcy": torch.stack(intrinsics, dim=0),
             "c2w": torch.stack(c2ws, dim=0),
             "index": torch.cat([image_indices, scene_indices], dim=-1),
+            # [P3DCV-KB] ground-truth camera model, for evaluation and logging only
+            # (never fed to the model): pinhole, family 0
+            "gt_radial_coeffs": torch.zeros(len(selection.indices), 4, dtype=torch.float32),
+            "camera_family": torch.tensor(0, dtype=torch.long),
         }
 
     def _load_and_transform_image(
