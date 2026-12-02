@@ -55,14 +55,35 @@ def _get_tartanair_path(config: edict, split: str) -> str:
     )
 
 
+def _curriculum_stages(training: edict, split: str) -> list:
+    """[P3DCV-CURRICULUM] training.curriculum.stages, for the train split only."""
+    if split != "train":
+        return []
+    curriculum = training.get("curriculum", None) or {}
+    return [dict(stage) for stage in (curriculum.get("stages", None) or [])]
+
+
+def _data_repeat(config: edict, split: str) -> int:
+    """data_repeat for train; [P3DCV-CURRICULUM] validation.samples_per_trajectory
+    (different deterministic samples of each held-out trajectory) for val; 1 for eval."""
+    if split == "train":
+        return int(config.get("data_repeat", 1))
+    if split == "val":
+        return int((_get_section(config, "validation") or {}).get("samples_per_trajectory", 4))
+    return 1
+
+
 def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
+    """split: "train", "eval" (dataset.eval_path / eval manifest, as before) or
+    [P3DCV-CURRICULUM] "val" (the held-out trajectories of the training data,
+    deterministic samples)."""
     dataset_name = _get_dataset_name(config)
     dataset = _get_section(config, "dataset")
     training = _get_section(config, "training")
 
     if dataset_name == "dl3dv":
         return DL3DVDataset(
-            _get_manifest_path(config, split),
+            _get_manifest_path(config, "eval" if split == "val" else split),
             image_size=int(config.model.image_tokenizer.image_size),
             patch_size=int(config.model.image_tokenizer.patch_size),
             num_views=int(training.num_views),
@@ -73,13 +94,15 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             center_crop=bool(training.get("center_crop", True)),
             random_shuffle=bool(training.get("random_shuffle", False)),
             max_resample_tries=int(training.get("max_resample_tries", 100)),
-            data_repeat=int(config.get("data_repeat", 1)),
-            is_eval=split == "eval",
+            data_repeat=_data_repeat(config, split),
+            is_eval=split in ("eval", "val"),
         )
 
     if dataset_name == "tartanair":
+        # [P3DCV-CURRICULUM] the val split reads the training data and keeps the held-out trajectories
+        has_holdout = bool(dataset.get("holdout_trajectories")) or float(dataset.get("holdout_fraction", 0) or 0) > 0
         return TartanAirDataset(
-            _get_tartanair_path(config, split),
+            _get_tartanair_path(config, "train" if split == "val" else split),
             image_size=int(config.model.image_tokenizer.image_size),
             patch_size=int(config.model.image_tokenizer.patch_size),
             num_views=int(training.num_views),
@@ -90,8 +113,15 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             center_crop=bool(training.get("center_crop", True)),
             random_shuffle=bool(training.get("random_shuffle", False)),
             max_resample_tries=int(training.get("max_resample_tries", 100)),
-            data_repeat=int(config.get("data_repeat", 1)),
-            is_eval=split == "eval",
+            data_repeat=_data_repeat(config, split),
+            is_eval=split in ("eval", "val"),
+            # [P3DCV-CURRICULUM]
+            curriculum=_curriculum_stages(training, split),
+            holdout_trajectories=dataset.get("holdout_trajectories"),
+            holdout_fraction=float(dataset.get("holdout_fraction", 0) or 0),
+            holdout_role="val" if split == "val" else ("train" if split == "train" and has_holdout else None),
+            eval_seed=int(dataset.get("eval_seed", 0)),
+            zoom=dataset.get("zoom"),
         )
 
     if dataset_name == "mixed":
@@ -108,6 +138,48 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             sub_config = copy.deepcopy(config)
             sub_config.dataset = edict(entry)
             datasets[source] = build_dataset(sub_config, split=split)
-        return MixedDataset(datasets, weights, seed=int(dataset.get("mix_seed", 0)))
+        return MixedDataset(
+            datasets, weights, seed=int(dataset.get("mix_seed", 0)),
+            stages=_curriculum_stages(training, split),  # [P3DCV-CURRICULUM] per-stage mix_weights
+        )
 
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")
+
+
+def build_validation_datasets(config: edict) -> "dict[str, Dataset[Any]]":
+    """[P3DCV-CURRICULUM] One deterministic validation set per level (and per
+    source for a mixed dataset), from config.validation:
+
+        validation:
+          levels:
+            - {name: easy, type: angle, min_frame_dist: 9, max_frame_dist: 15, max_angle_deg: 10}
+            - {name: hard, type: angle, min_frame_dist: 20, max_frame_dist: 45, min_angle_deg: 15, max_angle_deg: 60}
+
+    A level's keys replace training.view_selector; "zoom" (a number) zooms the
+    images. Returns {"<level>" or "<level>/<source>": dataset}."""
+    validation = _get_section(config, "validation")
+    levels = validation.get("levels", None) or [{"name": "default"}]
+    dataset = _get_section(config, "dataset")
+    out = {}
+    for level in levels:
+        level = dict(level)
+        name = str(level.pop("name"))
+        zoom = level.pop("zoom", None)
+        sub = copy.deepcopy(config)
+        sub.training.view_selector = edict({**dict(config.training.view_selector), **level, "use_curriculum": False})
+        sub.training.curriculum = None
+        sources = (
+            {src: dict(entry) for src, entry in (dataset.get("mix") or {}).items()}
+            if _get_dataset_name(config) == "mixed"
+            else {None: None}
+        )
+        for source, entry in sources.items():
+            cfg = copy.deepcopy(sub)
+            if entry is not None:
+                entry.pop("weight", None)
+                entry.setdefault("name", source)
+                cfg.dataset = edict(entry)
+            if zoom is not None:
+                cfg.dataset.zoom = [float(zoom), float(zoom)]
+            out[name if source is None else f"{name}/{source}"] = build_dataset(cfg, split="val")
+    return out

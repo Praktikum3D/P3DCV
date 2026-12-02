@@ -28,7 +28,13 @@ def _signature(sample: Mapping[str, Any]) -> Dict[str, Tuple]:
 
 
 class MixedDataset(Dataset):
-    def __init__(self, datasets: Mapping[str, Dataset], weights: Mapping[str, float], seed: int = 0) -> None:
+    def __init__(
+        self,
+        datasets: Mapping[str, Dataset],
+        weights: Mapping[str, float],
+        seed: int = 0,
+        stages: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
         if not datasets:
             raise ValueError("MixedDataset needs at least one dataset")
         missing = set(datasets) - set(weights)
@@ -41,6 +47,12 @@ class MixedDataset(Dataset):
             raise ValueError(f"MixedDataset: weights must be >= 0 with a positive sum, got {dict(weights)}")
         total = sum(w)
         self.weights = [x / total for x in w]
+        self.base_weights = list(self.weights)
+        # [P3DCV-CURRICULUM] stages with "mix_weights: {source: w}" change the mix
+        # from their from_step on (sources not listed keep their base weight).
+        self.stages = sorted(
+            (dict(s) for s in (stages or []) if s.get("mix_weights")), key=lambda s: int(s.get("from_step", 0))
+        )
         self.seed = int(seed)
         self._reference: Optional[Dict[str, Tuple]] = None
         self._reference_source: Optional[str] = None
@@ -51,6 +63,13 @@ class MixedDataset(Dataset):
         return sum(len(d) for d in self.datasets.values())
 
     def update_iteration(self, iteration: int) -> None:
+        weights = list(self.base_weights)
+        for stage in self.stages:
+            if int(stage.get("from_step", 0)) <= int(iteration):
+                mix = {str(k): float(v) for k, v in dict(stage["mix_weights"]).items()}
+                weights = [mix.get(n, base) for n, base in zip(self.names, self.base_weights)]
+        if sum(weights) > 0:
+            self.weights = [x / sum(weights) for x in weights]
         for dataset in self.datasets.values():
             if hasattr(dataset, "update_iteration"):
                 dataset.update_iteration(iteration)

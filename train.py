@@ -23,6 +23,8 @@ from torch.utils.data import DataLoader, DistributedSampler
 import erayzer_core  # noqa: F401  # registers model.* and utils.* aliases
 from erayzer_core.losses import PerceptualLoss
 from training.datasets import build_dataset as build_config_dataset
+from training.datasets import build_validation_datasets  # [P3DCV-CURRICULUM]
+from training.validation import format_validation, run_validation  # [P3DCV-CURRICULUM]
 
 
 def _to_edict(value: Any) -> Any:
@@ -424,11 +426,12 @@ def _gt_theta_e(batch: Dict[str, torch.Tensor]):
 
 def wandb_log_step(
     run, step: int, metrics: edict, result: edict, batch: Dict[str, torch.Tensor], lr: float,
-    grad_norm: float, param_update_step: int, elapsed: float, config: edict,
+    grad_norm: float, param_update_step: int, elapsed: float, config: edict, extra: Dict[str, Any] = None,
 ) -> None:
     if run is None:
         return
     log = {
+        **(extra or {}),
         "train/loss": float(metrics.loss),
         "train/mse": float(metrics.mse),
         "train/l1": float(metrics.l1),
@@ -485,6 +488,27 @@ def wandb_log_step(
         run.log(log, step=step)
     except Exception as exc:
         print(f"WARNING: wandb log failed ({exc})")
+
+
+def curriculum_stage(dataset) -> int:
+    """[P3DCV-CURRICULUM] Current curriculum stage index of the training dataset (-1: none)."""
+    if hasattr(dataset, "current_stage"):
+        return int(dataset.current_stage()[0])
+    for sub in getattr(dataset, "datasets", {}).values():
+        if hasattr(sub, "current_stage"):
+            return int(sub.current_stage()[0])
+    return -1
+
+
+def batch_view_angle_deg(batch: Dict[str, torch.Tensor]) -> float:
+    """[P3DCV-CURRICULUM] Largest rotation angle between two views of a sample, batch mean."""
+    c2w = batch.get("c2w")
+    if not torch.is_tensor(c2w):
+        return float("nan")
+    rot = c2w[..., :3, :3].float()
+    rel = torch.einsum("bvji,bwjk->bvwik", rot, rot)
+    cos = ((rel.diagonal(dim1=-2, dim2=-1).sum(-1) - 1.0) * 0.5).clamp(-1.0, 1.0)
+    return math.degrees(float(torch.acos(cos).flatten(1).max(dim=1).values.mean()))
 
 
 def save_checkpoint(
@@ -591,6 +615,59 @@ def main() -> None:
         with open(os.path.join(checkpoint_dir, "config.yaml"), "w", encoding="utf-8") as handle:
             yaml.safe_dump(_to_plain(config), handle, sort_keys=False)
     wandb_run = init_wandb(config, checkpoint_dir, rank)  # [P3DCV-WANDB]
+    # [P3DCV-CURRICULUM] held-out validation sets (rank 0 only)
+    val_cfg = config.get("validation", None) or {}
+    val_every = int(val_cfg.get("every", 0) or 0) if bool(val_cfg.get("enabled", False)) else 0
+    val_sets = {}
+    if val_every > 0 and is_rank0(rank):
+        val_sets = build_validation_datasets(config)
+        for name, val_set in val_sets.items():
+            print(f"[P3DCV-CURRICULUM] validation set {name}: {len(val_set)} samples "
+                  f"from {len(getattr(val_set, 'trajectories', []))} held-out trajectories")
+    best_val = None
+
+    def validate(at_step: int) -> None:
+        nonlocal best_val
+        if not val_sets:
+            if world_size > 1 and val_every > 0:
+                dist.barrier()
+            return
+        val_metrics = run_validation(
+            model, val_sets, config, device, amp_dtype, amp_enabled,
+            loss_fn=lambda res, bat, st: compute_loss(res, bat, config, loss_modules, step=st), step=at_step,
+        )
+        images = val_metrics.pop("_images", {})
+        print(format_validation(at_step, val_metrics))
+        key = str(val_cfg.get("best_metric", ""))
+        if key and key in val_metrics:
+            better = best_val is None or val_metrics[key] > best_val
+            if better:
+                best_val = val_metrics[key]
+                val_metrics["val/best_" + key.split("/", 1)[1].replace("/", "_")] = best_val
+                if bool(val_cfg.get("save_best", False)):
+                    save_checkpoint(os.path.join(checkpoint_dir, "best.pt"), model, optimizer, lr_scheduler,
+                                    at_step, param_update_step, config)
+                    print(f"[P3DCV-CURRICULUM] new best {key}={best_val:.4f}, saved best.pt")
+        if wandb_run is not None:
+            try:
+                import wandb
+
+                for level, grid in images.items():
+                    val_metrics[f"val_images/{level}"] = wandb.Image(
+                        grid, caption=f"step {at_step} {level}: target (top), render (bottom), brightened"
+                    )
+                wandb_run.log(val_metrics, step=max(at_step, 1))
+            except Exception as exc:
+                print(f"WARNING: wandb validation log failed ({exc})")
+        if world_size > 1:
+            dist.barrier()
+
+    if val_every > 0 and bool(val_cfg.get("at_start", True)):
+        if is_rank0(rank):
+            validate(step)
+        elif world_size > 1:
+            dist.barrier()
+    last_stage = None
     model.train()
     optimizer.zero_grad(set_to_none=True)
     start_time = time.time()
@@ -608,7 +685,11 @@ def main() -> None:
         if hasattr(dataloader.sampler, "set_epoch"):
             dataloader.sampler.set_epoch(cur_epoch)
         epoch_step_limit = len(dataloader)
-        if bool(config.training.view_selector.get("use_curriculum", False)):
+        stage = curriculum_stage(dataset)  # [P3DCV-CURRICULUM]
+        if is_rank0(rank) and stage != last_stage:
+            print(f"[P3DCV-CURRICULUM] step {step}: curriculum stage {stage}")
+            last_stage = stage
+        if bool(config.training.view_selector.get("use_curriculum", False)) or stage >= 0:
             epoch_step_limit = min(epoch_step_limit, int(config.training.get("max_iter_epoch", 100)))
 
         epoch_steps = 0
@@ -682,6 +763,7 @@ def main() -> None:
                 wandb_log_step(  # [P3DCV-WANDB]
                     wandb_run, step, metrics, result, batch, optimizer.param_groups[0]["lr"],
                     float(grad_norm), param_update_step, elapsed, config,
+                    extra={"train/curriculum_stage": stage, "train/view_angle_max_deg": batch_view_angle_deg(batch)},
                 )
 
             if is_rank0(rank) and step % int(config.training.get("checkpoint_every", 2000)) == 0:
@@ -694,6 +776,12 @@ def main() -> None:
                     param_update_step,
                     config,
                 )
+
+            if val_every > 0 and step % val_every == 0:  # [P3DCV-CURRICULUM]
+                if is_rank0(rank):
+                    validate(step)
+                elif world_size > 1:
+                    dist.barrier()
 
             if step >= max_steps or epoch_steps >= epoch_step_limit:
                 break

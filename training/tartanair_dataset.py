@@ -171,6 +171,50 @@ def _discover_trajectories(
     return records
 
 
+def _name_matches(name: str, wanted: Sequence[str]) -> bool:
+    """[P3DCV-CURRICULUM] A trajectory name like "Env/Data_hard/image_lcam_fish/P000"
+    matches an entry equal to the whole name, to its last part ("P000"), or to a
+    leading part of it ("Env", "Env/Data_hard")."""
+    for item in wanted:
+        item = str(item).strip("/")
+        if name == item or name.rsplit("/", 1)[-1] == item or name.startswith(item + "/"):
+            return True
+    return False
+
+
+def split_holdout(
+    records: Sequence[_TrajectoryRecord],
+    holdout_trajectories: Optional[Sequence[str]] = None,
+    holdout_fraction: float = 0.0,
+) -> Tuple[List[_TrajectoryRecord], List[_TrajectoryRecord]]:
+    """[P3DCV-CURRICULUM] (train, val) split of the trajectories. Explicit
+    holdout_trajectories (names, "P00x", or whole environments) win; otherwise
+    every k-th trajectory in sorted order with k = round(1 / holdout_fraction),
+    at least one, never all. Deterministic: the same data gives the same split."""
+    records = sorted(records, key=lambda r: r.name)
+    if holdout_trajectories:
+        val = [r for r in records if _name_matches(r.name, holdout_trajectories)]
+        if not val:
+            raise ValueError(f"No trajectory matches holdout_trajectories={list(holdout_trajectories)}")
+    elif holdout_fraction and holdout_fraction > 0 and len(records) > 1:
+        k = max(2, int(round(1.0 / float(holdout_fraction))))
+        val = [r for i, r in enumerate(records) if i % k == k - 1] or [records[-1]]
+    else:
+        return list(records), []
+    val_names = {r.name for r in val}
+    train = [r for r in records if r.name not in val_names]
+    if not train:
+        raise ValueError("The holdout would leave no trajectory for training")
+    return train, val
+
+
+def rotation_angles_deg(c2w: np.ndarray) -> np.ndarray:
+    """[P3DCV-CURRICULUM] Pairwise rotation angles (degrees) between cameras, [n, n]."""
+    rot = c2w[:, :3, :3].astype(np.float64)
+    rel_trace = np.einsum("aji,bjk->abik", rot, rot).trace(axis1=2, axis2=3)
+    return np.degrees(np.arccos(np.clip((rel_trace - 1.0) * 0.5, -1.0, 1.0)))
+
+
 class TartanAirDataset(Dataset):
     """PyTorch dataset for TartanAir V2 trajectories (pinhole or fisheye).
 
@@ -196,6 +240,12 @@ class TartanAirDataset(Dataset):
         data_repeat: int = 1,
         is_eval: bool = False,
         trajectories: Optional[Sequence[str]] = None,
+        curriculum: Optional[Sequence[Dict[str, Any]]] = None,
+        holdout_trajectories: Optional[Sequence[str]] = None,
+        holdout_fraction: float = 0.0,
+        holdout_role: Optional[str] = None,
+        eval_seed: int = 0,
+        zoom: Optional[Sequence[float]] = None,
     ) -> None:
         self.dataset_path = os.path.abspath(os.path.expanduser(dataset_path))
         self.camera_name = camera_name
@@ -209,6 +259,23 @@ class TartanAirDataset(Dataset):
             ]
             if not self.trajectories:
                 raise ValueError(f"None of the trajectories {sorted(wanted)} found under {self.dataset_path}")
+        # [P3DCV-CURRICULUM] held-out validation trajectories: holdout_role "train"
+        # drops them, "val" keeps only them, None ignores the holdout.
+        if holdout_role is not None:
+            train_records, val_records = split_holdout(self.trajectories, holdout_trajectories, holdout_fraction)
+            if holdout_role == "train":
+                self.trajectories = train_records
+            elif holdout_role == "val":
+                if not val_records:
+                    raise ValueError("Validation needs dataset.holdout_trajectories or dataset.holdout_fraction")
+                self.trajectories = val_records
+            else:
+                raise ValueError(f"holdout_role must be train, val or None, got {holdout_role!r}")
+        # [P3DCV-CURRICULUM] stages: the stage whose from_step is the largest one <= the
+        # current iteration overrides view_selector keys (and "zoom").
+        self.curriculum = sorted((dict(s) for s in (curriculum or [])), key=lambda s: int(s.get("from_step", 0)))
+        self.zoom = tuple(float(z) for z in zoom) if zoom else None
+        self.eval_seed = int(eval_seed)
 
         self.image_size = int(image_size)
         self.patch_size = int(patch_size)
@@ -232,6 +299,19 @@ class TartanAirDataset(Dataset):
 
     def update_iteration(self, iteration: int) -> None:
         self.current_iteration = int(iteration)
+
+    def current_stage(self) -> Tuple[int, Dict[str, Any]]:
+        """[P3DCV-CURRICULUM] (stage index, view selector of that stage incl. "zoom")."""
+        selector = dict(self.view_selector)
+        if self.zoom is not None:
+            selector["zoom"] = self.zoom
+        stage_idx = -1
+        for i, stage in enumerate(self.curriculum):
+            if int(stage.get("from_step", 0)) <= self.current_iteration:
+                stage_idx = i
+        if stage_idx >= 0:
+            selector.update({k: v for k, v in self.curriculum[stage_idx].items() if k != "from_step"})
+        return stage_idx, selector
 
     def _get_zip(self, archive_path: str) -> zipfile.ZipFile:
         key = (os.getpid(), archive_path)
@@ -263,7 +343,7 @@ class TartanAirDataset(Dataset):
         return c2w
 
     def _load_image_and_intrinsics(
-        self, record: _TrajectoryRecord, frame_idx: int
+        self, record: _TrajectoryRecord, frame_idx: int, zoom: float = 1.0
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         entry = record.frame_entries[frame_idx]
         if record.archive_path is not None:
@@ -311,6 +391,21 @@ class TartanAirDataset(Dataset):
             cx -= left
             cy -= top
 
+        # [P3DCV-CURRICULUM] zoom < 1: keep the central zoom * size square and resize
+        # it back. A different camera (smaller FOV, f / zoom) from the same image:
+        # equidistant stays equidistant (k = 0), pinhole stays pinhole.
+        if zoom < 1.0:
+            width, height = image.size
+            crop_w = max(self.patch_size, int(round(width * zoom)))
+            crop_h = max(self.patch_size, int(round(height * zoom)))
+            left = (width - crop_w) // 2
+            top = (height - crop_h) // 2
+            image = image.crop((left, top, left + crop_w, top + crop_h))
+            image = image.resize((width, height), Image.Resampling.LANCZOS)
+            sx, sy = width / crop_w, height / crop_h
+            fx, fy = fx * sx, fy * sy
+            cx, cy = (cx - left) * sx, (cy - top) * sy
+
         if self.normalize_intrinsics:
             intr = torch.tensor(
                 [fx / self.image_size, fy / self.image_size, cx / self.image_size, cy / self.image_size],
@@ -329,11 +424,16 @@ class TartanAirDataset(Dataset):
         camera = self.camera_name or Path(entry).parent.name.removeprefix("image_")
         return "fish" in camera
 
-    def _select_views(self, num_frames: int) -> List[int]:
+    def _select_views(self, num_frames: int, traj_idx: Optional[int] = None, rng=None) -> List[int]:
         if num_frames < self.num_views:
             return []
 
         selector_type = str(self.view_selector.get("type", "two_frame"))
+        if self.curriculum or selector_type == "angle":
+            _, selector = self.current_stage()
+            selector_type = str(selector.get("type", selector_type))
+            if selector_type == "angle":
+                return self._select_angle(num_frames, traj_idx, selector, rng or random)
         if selector_type == "fixed":
             # [P3DCV-OVERFIT] always the same frames: num_views evenly spaced in
             # [start, start + frame_dist], for overfitting one sequence.
@@ -356,6 +456,48 @@ class TartanAirDataset(Dataset):
             return self._select_two_frame(num_frames)
 
         raise ValueError(f"Unsupported view_selector.type for TartanAir: {selector_type!r}")
+
+    def _select_angle(self, num_frames: int, traj_idx: int, sel: Dict[str, Any], rng) -> List[int]:
+        """[P3DCV-CURRICULUM] num_views frames from a window of min..max_frame_dist
+        frames whose largest pairwise rotation angle lies in [min_angle_deg,
+        max_angle_deg]. The window end is pulled in (down to num_views - 1 frames)
+        until the angle fits. If no window fits after `tries` attempts, the window
+        closest to the range is used (largest pairwise angle nearest to
+        [min_angle_deg, max_angle_deg]), unless `strict: true`, which returns [] so
+        that __getitem__ tries another trajectory."""
+        n_views = self.num_views
+        min_fd = max(n_views - 1, int(sel.get("min_frame_dist", n_views - 1)))
+        max_fd = min(max(min_fd, int(sel.get("max_frame_dist", min_fd))), num_frames - 1)
+        if max_fd < n_views - 1:
+            return []
+        min_fd = min(min_fd, max_fd)
+        max_angle = float(sel.get("max_angle_deg", 180.0))
+        min_angle = float(sel.get("min_angle_deg", 0.0))
+        c2w = self._load_poses(traj_idx)
+        best = None  # (violation in degrees, start, end offset)
+        for _ in range(int(sel.get("tries", 10))):
+            frame_dist = rng.randint(min_fd, max_fd)
+            start = rng.randint(0, num_frames - 1 - frame_dist)
+            ang = rotation_angles_deg(c2w[start : start + frame_dist + 1])
+            # running max of the pairwise angle of the window [start, start + e]
+            running = np.maximum.accumulate(np.tril(ang).max(axis=1))
+            ends = [e for e in range(n_views - 1, len(ang)) if min_angle <= running[e] <= max_angle]
+            if ends:
+                return self._window_indices(start, start + ends[-1], rng)
+            violation = np.maximum(running[n_views - 1 :] - max_angle, min_angle - running[n_views - 1 :])
+            e = int(np.argmin(violation))
+            if best is None or violation[e] < best[0]:
+                best = (float(violation[e]), start, e + n_views - 1)
+        if best is None or bool(sel.get("strict", False)):
+            return []
+        return self._window_indices(best[1], best[1] + best[2], rng)
+
+    def _window_indices(self, start: int, end: int, rng) -> List[int]:
+        middle = sorted(rng.sample(range(start + 1, end), self.num_views - 2))
+        indices = [start, *middle, end]
+        if self.random_shuffle:
+            rng.shuffle(indices)
+        return indices
 
     def _select_two_frame(self, num_frames: int) -> List[int]:
         use_curriculum = bool(self.view_selector.get("use_curriculum", False))
@@ -395,14 +537,25 @@ class TartanAirDataset(Dataset):
         return indices
 
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
+        # [P3DCV-CURRICULUM] evaluation / validation: a generator seeded by the
+        # index, so every sample is the same each time it is drawn.
+        rng = random.Random(self.eval_seed * 1_000_003 + int(index)) if self.is_eval else random
+        zoom_range = self.current_stage()[1].get("zoom") if (self.curriculum or self.zoom) else None
+        if zoom_range is None:
+            zoom = 1.0
+        elif isinstance(zoom_range, (int, float)):
+            zoom = float(zoom_range)
+        else:
+            zoom = rng.uniform(float(zoom_range[0]), float(zoom_range[1]))
+        zoom = min(max(zoom, 0.1), 1.0)
         for attempt in range(self.max_resample_tries):
             traj_idx = (
                 index % len(self.trajectories)
                 if attempt == 0
-                else random.randrange(len(self.trajectories))
+                else rng.randrange(len(self.trajectories))
             )
             record = self.trajectories[traj_idx]
-            indices = self._select_views(len(record.frame_entries))
+            indices = self._select_views(len(record.frame_entries), traj_idx, rng)
             if len(indices) < self.num_views:
                 continue
 
@@ -412,7 +565,7 @@ class TartanAirDataset(Dataset):
             c2ws: List[torch.Tensor] = []
 
             for frame_idx in indices:
-                img, intr = self._load_image_and_intrinsics(record, frame_idx)
+                img, intr = self._load_image_and_intrinsics(record, frame_idx, zoom)
                 images.append(img)
                 intrinsics.append(intr)
                 c2ws.append(torch.from_numpy(poses[frame_idx]).float())
