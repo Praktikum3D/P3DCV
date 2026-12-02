@@ -94,7 +94,8 @@ def _bright_grid(result, batch) -> np.ndarray:
         sample = lit[torch.randperm(lit.numel())[:200000]]
         lo, hi = torch.quantile(sample, 0.01), torch.quantile(sample, 0.99)
         grid = ((grid - lo) / (hi - lo).clamp_min(1e-3)).clamp(0, 1)
-    return grid.permute(1, 2, 0).numpy()
+    # uint8: wandb.Image casts float arrays to uint8 without x255 (all black)
+    return (grid.clamp(0, 1) * 255.0).round().to(torch.uint8).permute(1, 2, 0).numpy()
 
 
 @torch.no_grad()

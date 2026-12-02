@@ -412,6 +412,12 @@ def init_wandb(config: edict, checkpoint_dir: str, rank: int):
     return run
 
 
+def _to_uint8_image(chw: torch.Tensor):
+    """[3, h, w] float in [0, 1] -> [h, w, 3] uint8. wandb.Image only casts float
+    arrays to uint8 (no x255), so floats in [0, 1] would come out black."""
+    return (chw.clamp(0, 1) * 255.0).round().to(torch.uint8).permute(1, 2, 0).numpy()
+
+
 def _gt_theta_e(batch: Dict[str, torch.Tensor]):
     """Ground-truth theta_e (radians) per sample from the dataset's fxfycxcy and
     camera_family: equidistant fisheye psi = theta -> 0.5 / fx; pinhole
@@ -470,7 +476,7 @@ def wandb_log_step(
                 target = F.interpolate(target, size=render.shape[-2:], mode="bilinear", align_corners=False)
             grid = torch.cat([torch.cat(list(target), dim=-1), torch.cat(list(render), dim=-1)], dim=-2)
             log["images/target_top_render_bottom"] = wandb.Image(
-                grid.permute(1, 2, 0).numpy(), caption=f"step {step}: target (top), render (bottom)"
+                _to_uint8_image(grid), caption=f"step {step}: target (top), render (bottom)"
             )
             # Same grid, contrast-stretched (1st..99th percentile of the non-black
             # pixels, shared by target and render) so that dark scenes are visible.
@@ -480,7 +486,7 @@ def wandb_log_step(
                 lo, hi = torch.quantile(sample, 0.01), torch.quantile(sample, 0.99)
                 bright = ((grid - lo) / (hi - lo).clamp_min(1e-3)).clamp(0, 1)
                 log["images/target_top_render_bottom_bright"] = wandb.Image(
-                    bright.permute(1, 2, 0).numpy(), caption=f"step {step}: brightened, target (top), render (bottom)"
+                    _to_uint8_image(bright), caption=f"step {step}: brightened, target (top), render (bottom)"
                 )
         except Exception as exc:
             print(f"WARNING: could not log images to W&B ({exc})")
