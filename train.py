@@ -173,14 +173,29 @@ def configure_optimizer(
     weight_decay: float,
     learning_rate: float,
     betas: tuple[float, float],
+    camera_lr_mult: float = 1.0,
 ) -> torch.optim.Optimizer:
     param_dict = {name: param for name, param in model.named_parameters() if param.requires_grad}
-    decay_params = [param for param in param_dict.values() if param.dim() >= 2]
-    nodecay_params = [param for param in param_dict.values() if param.dim() < 2]
+    # [P3DCV-KB] the KB camera head can get its own learning rate
+    # (training.camera_lr_mult x lr). Its parameters go into separate groups;
+    # with the default 1.0 they stay in the usual groups.
+    camera_names = set()
+    if camera_lr_mult != 1.0:
+        camera_names = {name for name in param_dict if ".kb_head." in f".{name}"}
+    decay_params = [p for n, p in param_dict.items() if p.dim() >= 2 and n not in camera_names]
+    nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2 and n not in camera_names]
     optim_groups = [
         {"params": decay_params, "weight_decay": weight_decay},
         {"params": nodecay_params, "weight_decay": 0.0},
     ]
+    if camera_names:
+        optim_groups += [
+            {"params": [param_dict[n] for n in sorted(camera_names) if param_dict[n].dim() >= 2],
+             "weight_decay": weight_decay, "lr": learning_rate * camera_lr_mult},
+            {"params": [param_dict[n] for n in sorted(camera_names) if param_dict[n].dim() < 2],
+             "weight_decay": 0.0, "lr": learning_rate * camera_lr_mult},
+        ]
+        print(f"[P3DCV-KB] camera head: {len(camera_names)} tensors at lr x {camera_lr_mult}")
     fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
     try:
         first_param = next(model.parameters())
@@ -454,6 +469,16 @@ def wandb_log_step(
             log["images/target_top_render_bottom"] = wandb.Image(
                 grid.permute(1, 2, 0).numpy(), caption=f"step {step}: target (top), render (bottom)"
             )
+            # Same grid, contrast-stretched (1st..99th percentile of the non-black
+            # pixels, shared by target and render) so that dark scenes are visible.
+            lit = grid[grid > 0.01]
+            if lit.numel() > 100:
+                sample = lit[torch.randperm(lit.numel())[:200000]]
+                lo, hi = torch.quantile(sample, 0.01), torch.quantile(sample, 0.99)
+                bright = ((grid - lo) / (hi - lo).clamp_min(1e-3)).clamp(0, 1)
+                log["images/target_top_render_bottom_bright"] = wandb.Image(
+                    bright.permute(1, 2, 0).numpy(), caption=f"step {step}: brightened, target (top), render (bottom)"
+                )
         except Exception as exc:
             print(f"WARNING: could not log images to W&B ({exc})")
     try:
@@ -529,6 +554,7 @@ def main() -> None:
         float(config.training.get("weight_decay", 0.05)),
         float(config.training.lr),
         (float(config.training.get("beta1", 0.9)), float(config.training.get("beta2", 0.95))),
+        camera_lr_mult=float(config.training.get("camera_lr_mult", 1.0)),  # [P3DCV-KB]
     )
     lr_scheduler = configure_lr_scheduler(
         optimizer,
