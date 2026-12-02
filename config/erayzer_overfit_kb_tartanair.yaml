@@ -113,6 +113,10 @@ training:
   scheduler_type: constant
   grad_accum_steps: 1
   grad_clip_norm: 1.0
+  # [P3DCV-OVERFIT] train.py skips the optimizer step when grad_norm > grad_clip_norm *
+  # allowed_gradnorm_factor (default 2). With one fixed sample the gradient is the same
+  # every step (~3.35 at the start), so it would skip forever. Clipping to 1.0 still applies.
+  allowed_gradnorm_factor: 1000.0
   freeze_focal_steps: 0         # ignored in kb mode
   no_pass_steps: 0
   l2_loss_weight: 1.0
@@ -134,8 +138,8 @@ training:
   # read from ~/.config/wandb/api_key by slurm/train_overfit.sh.
   wandb:
     enabled: true
-    project: p3dcv-erayzer
-    entity: null                # null = your default W&B entity
+    project: P3DCV
+    entity: kdblender-technical-university-of-munich
     run_name: null              # null = name of the checkpoint folder
     image_every: 100            # target vs render image every N steps (0 = never)
     tags: [overfit, kb, tartanair]
