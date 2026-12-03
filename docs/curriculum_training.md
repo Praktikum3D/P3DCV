@@ -68,14 +68,21 @@ on the cluster with the real model.
   parameters whose name starts with a prefix are trained; the others keep the
   `erayzer_multi.pt` weights and are left out of the optimizer. Gradients still
   flow through frozen layers. Default: `pose_predictor.kb_head`,
-  `input_pose_tokenizer`, `pe_embedder_plucker`, `mlp_fuse` (4.73M of 246.4M
-  parameters). The log prints `[P3DCV-FREEZE] trainable ...` at the start.
+  `input_pose_tokenizer`, `pe_embedder_plucker`, `mlp_fuse`, `camera_token` and
+  the last 4 pose-encoder blocks `transformer_encoder.12`-`.15` (33.05M of
+  246.4M parameters). The log prints `[P3DCV-FREEZE] trainable ...` at the start.
+  Run 1 (`kb-frozen-dl3dv`) trained only the first four groups (4.73M): it
+  learned the DL3DV pinhole (θₑ 29.8° vs GT 31.3°) but gave fisheye and pinhole
+  the same θₑ (~29°, fisheye GT 97.5°), because the frozen encoder's camera
+  tokens do not separate the two cameras. Run 2 (`kb-frozen-dl3dv-enc`, the
+  script's default now) also trains the encoder blocks that make those tokens.
 * **DL3DV as a third source** (`dataset.mix.dl3dv`, weight 0.3 in every stage).
   The script unpacks `data/dl3dv/benchmark_fd96.zip` to the node and keeps 20
   of its 140 scenes for validation (`val/dl3dv/<metric>`,
   `$RUN_DIR/holdout_scenes.txt`). A mix entry can now bring its own
   `view_selector`; it then ignores the curriculum stages.
-* θₑ learns from step 0 (camera_schedule), lr 2e-4.
+* θₑ learns from step 0 (camera_schedule). lr 1e-4, KB head 5e-4
+  (`camera_lr_mult: 5`); run 1 used 2e-4 for everything.
 
 Tested on CPU: parameter counts, that only the four trainable groups get
 gradients (with a stand-in renderer) and the frozen ones none, the three-source

@@ -167,10 +167,16 @@ training:
   # [P3DCV-FREEZE] Only parameters whose name starts with one of these prefixes
   # are trained; everything else keeps the erayzer_multi.pt weights. Gradients
   # still flow through the frozen layers (render -> geometry encoder -> rays ->
-  # camera head). The four entries are the camera head plus the "ray
-  # interface" that turns the KB rays into tokens: 4.73M of 246.4M parameters (1.9%).
+  # camera head).
+  # Run 1 (camera head + ray interface only, 4.73M) learned the DL3DV pinhole
+  # but predicted the same theta_e (~29 deg) for fisheye and pinhole: the frozen
+  # pose encoder gives the head camera tokens that do not separate the two. So
+  # the camera token and the last 4 blocks of the pose encoder (2 frame + 2
+  # global attention, 28.3M) that produce those tokens are trained too:
+  # ~33.1M of 246.4M parameters (13%). The pose head (rel_head) stays frozen,
+  # but the poses can move through the shared encoder blocks: watch RPA.
   # For the camera head alone, keep only pose_predictor.kb_head. Other names:
-  # pose_predictor.rel_head (poses), transformer_encoder (pose encoder),
+  # pose_predictor.rel_head (poses), transformer_encoder.<0-15> (pose encoder),
   # transformer_encoder_geom, image_token_decoder.
   freeze:
     enabled: true
@@ -179,10 +185,16 @@ training:
       - input_pose_tokenizer
       - pe_embedder_plucker
       - mlp_fuse
+      - camera_token
+      - transformer_encoder.12
+      - transformer_encoder.13
+      - transformer_encoder.14
+      - transformer_encoder.15
 
-  # Few trainable weights: a higher learning rate than the full fine-tune (1e-4).
-  lr: 0.0002
-  camera_lr_mult: 1.0            # [P3DCV-KB] lr of the KB camera head = lr x this
+  # Pretrained encoder blocks are trained now, so the base lr goes back to the
+  # full fine-tune value; the new KB head gets 5x that.
+  lr: 0.0001
+  camera_lr_mult: 5.0            # [P3DCV-KB] lr of the KB camera head = lr x this
   beta1: 0.9
   beta2: 0.95
   weight_decay: 0.05

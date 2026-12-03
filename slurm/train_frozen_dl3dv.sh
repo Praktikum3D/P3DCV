@@ -31,7 +31,7 @@ set -euo pipefail
 source "${REPO_DIR:-/mnt/home/$USER/code/P3DCV}/slurm/common.sh"
 
 if [[ "${1:-}" != "--inside" ]]; then
-    RUN_NAME="${RUN_NAME:-kb-frozen-dl3dv}"
+    RUN_NAME="${RUN_NAME:-kb-frozen-dl3dv-enc}"  # run 1 (head only) was kb-frozen-dl3dv
     RUN_DIR="${RUN_DIR:-$RUNS_DIR/$RUN_NAME}"
     WHEEL_CACHE="${WHEEL_CACHE:-/mnt/home/$USER/.cache/p3dcv-gsplat-kb}"
     WANDB_KEY_FILE="${WANDB_KEY_FILE:-/mnt/home/$USER/.config/wandb/api_key}"
