@@ -245,6 +245,7 @@ class TartanAirDataset(Dataset):
         holdout_fraction: float = 0.0,
         holdout_role: Optional[str] = None,
         eval_seed: int = 0,
+        test_trajectories: Optional[Sequence[str]] = None,
         zoom: Optional[Sequence[float]] = None,
     ) -> None:
         self.dataset_path = os.path.abspath(os.path.expanduser(dataset_path))
@@ -259,9 +260,22 @@ class TartanAirDataset(Dataset):
             ]
             if not self.trajectories:
                 raise ValueError(f"None of the trajectories {sorted(wanted)} found under {self.dataset_path}")
+        # [P3DCV-TEST] test trajectories (names, "P00x" or whole environments) are
+        # never trained on and never validated on: holdout_role "test" keeps only
+        # them, every other role drops them first.
+        if test_trajectories:
+            is_test = [_name_matches(r.name, test_trajectories) for r in self.trajectories]
+            if holdout_role == "test":
+                self.trajectories = [r for r, t in zip(self.trajectories, is_test) if t]
+                if not self.trajectories:
+                    raise ValueError(f"No trajectory matches test_trajectories={list(test_trajectories)}")
+            else:
+                self.trajectories = [r for r, t in zip(self.trajectories, is_test) if not t]
+        elif holdout_role == "test":
+            raise ValueError("The test split needs dataset.test_trajectories")
         # [P3DCV-CURRICULUM] held-out validation trajectories: holdout_role "train"
         # drops them, "val" keeps only them, None ignores the holdout.
-        if holdout_role is not None:
+        if holdout_role is not None and holdout_role != "test":
             train_records, val_records = split_holdout(self.trajectories, holdout_trajectories, holdout_fraction)
             if holdout_role == "train":
                 self.trajectories = train_records

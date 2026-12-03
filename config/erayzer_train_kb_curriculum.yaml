@@ -28,6 +28,11 @@ dataset:
       train_path: /mnt/projects/p3dcv/anycam/data/tartanair
       camera_name: lcam_fish
       holdout_trajectories: &holdout [ArchVizTinyHouseDay, ArchVizTinyHouseNight, HongKong, RetroOffice]
+      # [P3DCV-TEST] TEST environments: never trained on, never validated on (no
+      # model selection), only for the final numbers (scripts/evaluate_test.py)
+      # and the notebook (scripts/export_test_scenes.py). Indoor + outdoor, and
+      # neither has a sibling environment in training (unlike the OldTown ones).
+      test_trajectories: &test [AmericanDiner, DesertGasStation]
       eval_seed: 0
     tartanair_front:
       name: tartanair
@@ -35,6 +40,7 @@ dataset:
       train_path: /mnt/projects/p3dcv/anycam/data/tartanair
       camera_name: lcam_front
       holdout_trajectories: *holdout
+      test_trajectories: *test
       eval_seed: 0
 
 model:

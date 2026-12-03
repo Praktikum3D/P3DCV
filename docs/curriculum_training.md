@@ -58,3 +58,55 @@ On CPU only, with a fake TartanAir archive and a stand-in model: the holdout
 split, angle selection per stage, zoom intrinsics, deterministic validation
 samples, the stage changes, validation logging and W&B (offline). Not yet run
 on the cluster with the real model.
+
+## Frozen backbone + DL3DV
+
+`config/erayzer_train_kb_frozen_dl3dv.yaml`, launched with
+`sbatch slurm/train_frozen_dl3dv.sh`. Changed code is marked `[P3DCV-FREEZE]`.
+
+* **`training.freeze`**: `{enabled: true, trainable: [prefix, ...]}`. Only
+  parameters whose name starts with a prefix are trained; the others keep the
+  `erayzer_multi.pt` weights and are left out of the optimizer. Gradients still
+  flow through frozen layers. Default: `pose_predictor.kb_head`,
+  `input_pose_tokenizer`, `pe_embedder_plucker`, `mlp_fuse` (4.73M of 246.4M
+  parameters). The log prints `[P3DCV-FREEZE] trainable ...` at the start.
+* **DL3DV as a third source** (`dataset.mix.dl3dv`, weight 0.3 in every stage).
+  The script unpacks `data/dl3dv/benchmark_fd96.zip` to the node and keeps 20
+  of its 140 scenes for validation (`val/dl3dv/<metric>`,
+  `$RUN_DIR/holdout_scenes.txt`). A mix entry can now bring its own
+  `view_selector`; it then ignores the curriculum stages.
+* θₑ learns from step 0 (camera_schedule), lr 2e-4.
+
+Tested on CPU: parameter counts, that only the four trainable groups get
+gradients (with a stand-in renderer) and the frozen ones none, the three-source
+mix per stage, and the DL3DV preparation and validation set on a fake archive.
+
+## Test set (slides and report)
+
+Three-way split, the same for every run (`[P3DCV-TEST]`):
+
+| | TartanAir (fisheye + pinhole) | DL3DV |
+|---|---|---|
+| Train | the other 9 environments | 100 scenes |
+| Validation (model selection) | ArchVizTinyHouseDay/Night, HongKong, RetroOffice | 20 scenes |
+| **Test** (never trained, never validated) | **AmericanDiner, DesertGasStation** (`test_trajectories`) | **20 scenes** (`prepare_dl3dv_train.py --test 20`) |
+
+`sbatch --export=ALL,RUNS="name=<run folder or .pt> ..." slurm/evaluate_test.sh`:
+
+1. The first time, writes the test set to `data/test_set_v1` as plain folders
+   (`scripts/export_test_scenes.py`): every validation level (easy, medium,
+   hard, zoom06) × camera on the test environments, 4 windows per trajectory,
+   plus the DL3DV test scenes; 10 images + `meta.json` (GT camera, poses) each.
+   After that the set stays fixed.
+2. Evaluates each run and bare E-RayZer (`erayzer_multi.pt`, pinhole head) on
+   those folders (`scripts/evaluate_test.py`): inputs 0, 2, 4, 6, 9, held-out
+   targets 1, 3, 5, 7, 8. Writes `summary.md` (one table per metric, runs as
+   columns), `summary.csv`, `per_sample.csv` and target/render images to
+   `~/runs/test_eval/<date>-<job>/`.
+
+The notebook opens any test sample with `TEST_SCENE = "<folder>"`
+(`TEST_SCENE = "list"` lists them) and prints the GT camera next to the prediction.
+
+Since the curriculum run started before this split, it has trained on
+AmericanDiner and DesertGasStation: its test numbers on TartanAir are not
+clean. Runs started from now on are.

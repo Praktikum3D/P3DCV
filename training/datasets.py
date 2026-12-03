@@ -68,7 +68,7 @@ def _data_repeat(config: edict, split: str) -> int:
     (different deterministic samples of each held-out trajectory) for val; 1 for eval."""
     if split == "train":
         return int(config.get("data_repeat", 1))
-    if split == "val":
+    if split in ("val", "test"):  # [P3DCV-TEST] the test split samples like validation
         return int((_get_section(config, "validation") or {}).get("samples_per_trajectory", 4))
     return 1
 
@@ -83,7 +83,7 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
 
     if dataset_name == "dl3dv":
         return DL3DVDataset(
-            _get_manifest_path(config, "eval" if split == "val" else split),
+            _get_manifest_path(config, "eval" if split == "val" else split),  # [P3DCV-TEST] test: test_manifest_path
             image_size=int(config.model.image_tokenizer.image_size),
             patch_size=int(config.model.image_tokenizer.patch_size),
             num_views=int(training.num_views),
@@ -94,15 +94,17 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             center_crop=bool(training.get("center_crop", True)),
             random_shuffle=bool(training.get("random_shuffle", False)),
             max_resample_tries=int(training.get("max_resample_tries", 100)),
-            data_repeat=_data_repeat(config, split),
-            is_eval=split in ("eval", "val"),
+            # [P3DCV-TEST] val / test: every scene once (a DL3DV scene has exactly 10 images,
+            # so repeats would be identical samples)
+            data_repeat=1 if split in ("val", "test") else _data_repeat(config, split),
+            is_eval=split in ("eval", "val", "test"),
         )
 
     if dataset_name == "tartanair":
         # [P3DCV-CURRICULUM] the val split reads the training data and keeps the held-out trajectories
         has_holdout = bool(dataset.get("holdout_trajectories")) or float(dataset.get("holdout_fraction", 0) or 0) > 0
         return TartanAirDataset(
-            _get_tartanair_path(config, "train" if split == "val" else split),
+            _get_tartanair_path(config, "train" if split in ("val", "test") else split),
             image_size=int(config.model.image_tokenizer.image_size),
             patch_size=int(config.model.image_tokenizer.patch_size),
             num_views=int(training.num_views),
@@ -114,13 +116,16 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             random_shuffle=bool(training.get("random_shuffle", False)),
             max_resample_tries=int(training.get("max_resample_tries", 100)),
             data_repeat=_data_repeat(config, split),
-            is_eval=split in ("eval", "val"),
+            is_eval=split in ("eval", "val", "test"),
             # [P3DCV-CURRICULUM]
             curriculum=_curriculum_stages(training, split),
             holdout_trajectories=dataset.get("holdout_trajectories"),
             holdout_fraction=float(dataset.get("holdout_fraction", 0) or 0),
-            holdout_role="val" if split == "val" else ("train" if split == "train" and has_holdout else None),
+            holdout_role=(
+                split if split in ("val", "test") else ("train" if split == "train" and has_holdout else None)
+            ),
             eval_seed=int(dataset.get("eval_seed", 0)),
+            test_trajectories=dataset.get("test_trajectories"),  # [P3DCV-TEST]
             zoom=dataset.get("zoom"),
         )
 
@@ -136,6 +141,12 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             weights[source] = float(entry.pop("weight", 1.0))
             entry.setdefault("name", source)
             sub_config = copy.deepcopy(config)
+            # [P3DCV-FREEZE] a source can bring its own view selector (e.g. DL3DV,
+            # which has no "angle" selector); it then ignores the curriculum stages
+            own_selector = entry.pop("view_selector", None)
+            if own_selector:
+                sub_config.training.view_selector = edict(dict(own_selector))
+                sub_config.training.curriculum = None
             sub_config.dataset = edict(entry)
             datasets[source] = build_dataset(sub_config, split=split)
         return MixedDataset(
@@ -146,7 +157,7 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")
 
 
-def build_validation_datasets(config: edict) -> "dict[str, Dataset[Any]]":
+def build_validation_datasets(config: edict, split: str = "val") -> "dict[str, Dataset[Any]]":
     """[P3DCV-CURRICULUM] One deterministic validation set per level (and per
     source for a mixed dataset), from config.validation:
 
@@ -156,7 +167,8 @@ def build_validation_datasets(config: edict) -> "dict[str, Dataset[Any]]":
             - {name: hard, type: angle, min_frame_dist: 20, max_frame_dist: 45, min_angle_deg: 15, max_angle_deg: 60}
 
     A level's keys replace training.view_selector; "zoom" (a number) zooms the
-    images. Returns {"<level>" or "<level>/<source>": dataset}."""
+    images. Returns {"<level>" or "<level>/<source>": dataset}.
+    [P3DCV-TEST] split="test": the same levels on the test trajectories / scenes."""
     validation = _get_section(config, "validation")
     levels = validation.get("levels", None) or [{"name": "default"}]
     dataset = _get_section(config, "dataset")
@@ -178,8 +190,20 @@ def build_validation_datasets(config: edict) -> "dict[str, Dataset[Any]]":
             if entry is not None:
                 entry.pop("weight", None)
                 entry.setdefault("name", source)
+                own_selector = entry.pop("view_selector", None)
+                if own_selector:
+                    # [P3DCV-FREEZE] a source with its own view selector (DL3DV) is
+                    # validated once, with that selector, as "val/<source>/..."
+                    if source in out:
+                        continue
+                    cfg = copy.deepcopy(config)
+                    cfg.training.view_selector = edict({**dict(own_selector), "use_curriculum": False})
+                    cfg.training.curriculum = None
+                    cfg.dataset = edict(entry)
+                    out[source] = build_dataset(cfg, split=split)
+                    continue
                 cfg.dataset = edict(entry)
             if zoom is not None:
                 cfg.dataset.zoom = [float(zoom), float(zoom)]
-            out[name if source is None else f"{name}/{source}"] = build_dataset(cfg, split="val")
+            out[name if source is None else f"{name}/{source}"] = build_dataset(cfg, split=split)
     return out

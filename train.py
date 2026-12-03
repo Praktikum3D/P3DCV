@@ -134,7 +134,44 @@ def build_model(config: edict, device: torch.device, rank: int) -> torch.nn.Modu
                 pose_predictor.init_kb_head_from_pinhole()
                 if is_rank0(rank):
                     print("[P3DCV-KB] KB camera head initialised from the pinhole head and the prior camera")
+    apply_freeze(model, config, rank)  # [P3DCV-FREEZE]
     return model
+
+
+def apply_freeze(model: torch.nn.Module, config: edict, rank: int = 0) -> None:
+    """[P3DCV-FREEZE] training.freeze: {enabled: true, trainable: [prefix, ...]}.
+    Every parameter whose name does not start with one of the prefixes gets
+    requires_grad=False, so the optimizer (built from requires_grad parameters)
+    never sees it. Gradients still flow THROUGH frozen layers to the trainable
+    ones, e.g. from the render through the frozen geometry encoder to the
+    camera head. A prefix matches a whole name component ("mlp_fuse" matches
+    "mlp_fuse.1.weight", not "mlp_fuse2.weight")."""
+    freeze = config.training.get("freeze", None) or {}
+    if not bool(freeze.get("enabled", False)):
+        return
+    trainable = freeze.get("trainable", None) or []
+    if isinstance(trainable, str):  # from the command line: -s training.freeze.trainable a,b
+        trainable = trainable.strip("[]").split(",")
+    prefixes = [str(p).strip().rstrip(".") for p in trainable if str(p).strip()]
+    names = [name for name, _ in model.named_parameters()]
+    unknown = [p for p in prefixes if not any(n == p or n.startswith(p + ".") for n in names)]
+    if unknown:
+        raise ValueError(f"training.freeze.trainable: no parameter starts with {unknown}")
+    counts = {"trainable": 0, "frozen": 0}
+    per_prefix = {p: 0 for p in prefixes}
+    for name, param in model.named_parameters():
+        match = next((p for p in prefixes if name == p or name.startswith(p + ".")), None)
+        param.requires_grad_(match is not None)
+        counts["trainable" if match else "frozen"] += param.numel()
+        if match:
+            per_prefix[match] += param.numel()
+    if is_rank0(rank):
+        total = counts["trainable"] + counts["frozen"]
+        print(
+            f"[P3DCV-FREEZE] trainable {counts['trainable'] / 1e6:.2f}M of {total / 1e6:.1f}M parameters "
+            f"({100.0 * counts['trainable'] / max(total, 1):.1f}%): "
+            + ", ".join(f"{p}={n / 1e6:.2f}M" for p, n in per_prefix.items())
+        )
 
 
 def make_dataloader(
