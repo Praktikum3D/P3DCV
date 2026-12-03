@@ -58,3 +58,16 @@ The model runs in bf16 through xformers, which needs CUDA compute capability
 in `24g` and the H200 nodes. The job scripts request them with
 `--gres=gpu:1,ccc:86`. On an RTX 2080 Ti the model fails with
 `bf16 is only supported on A100+ GPUs`.
+
+## Trained runs on unseen views (notebook)
+
+`notebooks/infer_unseen_views.ipynb` tests a training run (also a KB one) on a
+folder of images of one scene: held-out renders with PSNR (inputs 0, 2, 4, 6, 9,
+held out 1, 3, 5, 7, 8), renders at all 10 predicted cameras, the predicted
+camera and the interactive splat viewer. Set `RUN_DIR`, `CKPT` and
+`IMAGES_DIR` in the first cell. Start Jupyter with
+
+```bash
+sbatch ~/code/P3DCV/slurm/jupyter_kb.sh   # like jupyter.sh, plus the gsplat fork for KB cameras
+cat ~/runs/jupyter-kb-*.out               # the URL
+```
