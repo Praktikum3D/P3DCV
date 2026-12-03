@@ -18,6 +18,11 @@
 #   * remap (default): the 195 degree image_lcam_fish.zip of $ENV_NAME resampled to every test camera,
 #   * front: the real image_lcam_front.zip of $ENV_NAME as it is, a 90 degree pinhole.
 #
+# REFINE=1 switches on the per scene camera refinement before the scoring, which adds the columns
+# fov_pred_refined and fov_err_refined to cameras.csv. REFINE_STEPS, REFINE_IMAGE_WEIGHT and
+# REFINE_LOG_F_LIMIT override its settings; without REFINE nothing about it runs and the output is
+# the usual one.
+#
 # IMAGE picks the container image and defaults to the shared one, see slurm/common.sh.
 # Everything after the script name is passed on to camera_benchmark.py.
 #
@@ -26,6 +31,7 @@
 #   sbatch --export=ALL,RUN_NAME=b90-ucm-long,ENV_NAME=Office,CAMERA_SET=front slurm/camera_benchmark.sh
 #   sbatch --export=ALL,RUN_NAME=erayzer-multi,CKPT=/mnt/projects/p3dcv/anycam/checkpoints/pretrained/erayzer_multi.pt,\
 #          CAMERA_MODEL=pinhole,ENV_NAME=HongKong slurm/camera_benchmark.sh
+#   sbatch --export=ALL,RUN_NAME=we-combo-aug-line,ENV_NAME=Restaurant,REFINE=1 slurm/camera_benchmark.sh
 set -euo pipefail
 source "${REPO_DIR:-/mnt/home/$USER/code/P3DCV}/slurm/common.sh"
 
@@ -81,6 +87,13 @@ BENCH_ARGS=(
 if [[ -n "${FRONT_FOV:-}" ]]; then BENCH_ARGS+=(--front-fov "$FRONT_FOV"); fi
 if [[ -n "${BASELINE_CSV:-}" ]]; then BENCH_ARGS+=(--baseline-csv "$BASELINE_CSV"); fi
 if [[ -n "${CAMERAS:-}" ]]; then BENCH_ARGS+=(--cameras "$CAMERAS"); fi
+# The refinement, off unless REFINE is set to something other than 0.
+if [[ -n "${REFINE:-}" && "$REFINE" != "0" ]]; then
+    BENCH_ARGS+=(--refine)
+    if [[ -n "${REFINE_STEPS:-}" ]]; then BENCH_ARGS+=(--refine-steps "$REFINE_STEPS"); fi
+    if [[ -n "${REFINE_IMAGE_WEIGHT:-}" ]]; then BENCH_ARGS+=(--refine-image-weight "$REFINE_IMAGE_WEIGHT"); fi
+    if [[ -n "${REFINE_LOG_F_LIMIT:-}" ]]; then BENCH_ARGS+=(--refine-log-f-limit "$REFINE_LOG_F_LIMIT"); fi
+fi
 # Camera settings of the released checkpoint, which has no run config to read them from.
 if [[ -n "${CAMERA_MODEL:-}" ]]; then BENCH_ARGS+=(-s model.camera_model "$CAMERA_MODEL"); fi
 if [[ -n "${F_SCALE:-}" ]]; then BENCH_ARGS+=(-s model.f_scale "$F_SCALE"); fi

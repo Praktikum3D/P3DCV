@@ -84,12 +84,12 @@ this module is in the repository convention, so the half pixel is added here, on
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-import torch
 
 DEFAULT_NUM_SAMPLES = 8
 """Pixels sampled along each segment, endpoints included."""
@@ -149,6 +149,19 @@ class LineSegments:
         return int(self.endpoints.shape[0])
 
 
+def _is_tensor(value) -> bool:
+    """Whether this is a torch tensor, WITHOUT importing torch to find out.
+
+    Detection itself is numpy, OpenCV and PIL; torch appears here only to accept the tensors the
+    dataset happens to hold. Importing it costs a few hundred megabytes of resident memory per
+    process, which is affordable once in a training job and fatal in sixteen detector workers: the
+    first precompute job was OOM killed for exactly that. Nothing that was never imported can be
+    the type of an argument, so consulting `sys.modules` is not a trick, it is the whole question.
+    """
+    torch = sys.modules.get("torch")
+    return torch is not None and isinstance(value, torch.Tensor)
+
+
 def _lsd_available() -> bool:
     """Whether this OpenCV build can construct a Line Segment Detector.
 
@@ -190,7 +203,7 @@ def to_gray_uint8(image) -> np.ndarray:
     Accepts torch [3, h, w] or [1, h, w] float (the layout the dataset and the model use), numpy
     [h, w, 3] or [h, w] in uint8 or in float [0, 1], and passes through an already gray uint8 image.
     """
-    if isinstance(image, torch.Tensor):
+    if _is_tensor(image):
         array = image.detach().to("cpu").float().numpy()
         if array.ndim == 3:
             array = np.transpose(array, (1, 2, 0))
@@ -218,7 +231,7 @@ def _mask_array(mask, shape: Tuple[int, int]) -> Optional[np.ndarray]:
     """A boolean H x W mask from a torch [1, h, w] / [h, w] tensor or a numpy array, or None."""
     if mask is None:
         return None
-    if isinstance(mask, torch.Tensor):
+    if _is_tensor(mask):
         array = mask.detach().to("cpu").numpy()
     else:
         array = np.asarray(mask)
@@ -556,6 +569,8 @@ def detect_lines_in_views(
     every sample, not the largest count found, because the default collate of the data loader can
     only stack samples of equal shape.
     """
+    import torch  # only this function builds tensors, see _is_tensor for why it is not global
+
     views = list(images)
     mask_list: Sequence = [None] * len(views) if masks is None else list(masks)
     if len(mask_list) != len(views):
@@ -586,7 +601,7 @@ def draw_segments(image, lines: np.ndarray, color: Tuple[int, int, int] = (255, 
     `lines` is either [n, 4] chord endpoints or [n, K, 2] sampled pixels; pass the sampled pixels of
     a chained detection, they follow the curve, while the chord is a straight shortcut across it.
     """
-    if isinstance(image, torch.Tensor):
+    if _is_tensor(image):
         array = image.detach().to("cpu").float().numpy()
         if array.ndim == 3:
             array = np.transpose(array, (1, 2, 0))
