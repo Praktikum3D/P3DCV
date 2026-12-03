@@ -192,7 +192,10 @@ training:
   grad_clip_norm: 1.0
   # The optimizer step is skipped when grad_norm > grad_clip_norm x this. The
   # default 2 skipped every step of the overfit (grad norm ~3.35 at the start).
-  allowed_gradnorm_factor: 5.0
+  # kb-curriculum (factor 5) skipped ~60% of its updates (1884 of 5000; grad norms
+  # 20-40 late in training). Clipping to 1.0 already bounds every step, so only
+  # skip real outliers here.
+  allowed_gradnorm_factor: 100.0
   freeze_focal_steps: 0          # ignored in kb mode (camera_schedule)
   no_pass_steps: 0
   l2_loss_weight: 1.0

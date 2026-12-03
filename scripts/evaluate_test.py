@@ -91,8 +91,12 @@ def run_config(name: str, path: str, baseline_config: str):
         ckpt, run_dir = os.path.join(path, "last.pt"), path
     else:
         ckpt, run_dir = path, os.path.dirname(path)
+    if not os.path.isfile(ckpt):
+        raise FileNotFoundError(f"run {name}: no checkpoint {ckpt}")
     cfg_path = os.path.join(run_dir, "config.yaml")
-    if name == "erayzer" or not os.path.exists(cfg_path):  # bare E-RayZer: pinhole camera head
+    if name != "erayzer" and not os.path.exists(cfg_path):
+        raise FileNotFoundError(f"run {name}: no config.yaml next to {ckpt} (needed for its camera model)")
+    if name == "erayzer":  # bare E-RayZer: pinhole camera head
         config = load_config(baseline_config, [("model.camera.model", "pinhole")])
     else:
         with open(cfg_path, encoding="utf-8") as handle:
@@ -211,12 +215,18 @@ def main() -> None:
     samples = load_samples(args.test_dir, args.max_per_set)
     print(f"{len(samples)} test samples from {args.test_dir}; runs: {[n for n, _ in runs]}")
 
+    # check every run before spending GPU time on any of them
+    configs = [(name,) + run_config(name, path, args.baseline_config) for name, path in runs]
     all_rows = []
-    for name, path in runs:
-        config, ckpt = run_config(name, path, args.baseline_config)
+    for name, config, ckpt in configs:
         print(f"== {name}: {ckpt} (camera {config.model.get('camera', {}).get('model', 'pinhole')})")
         all_rows += evaluate_run(name, config, samples, args.test_dir, args.out, args.images, device, torch.bfloat16)
+        write_results(all_rows, [n for n, _ in runs if any(r["run"] == n for r in all_rows)], runs, args)  # after every run
 
+    print(open(os.path.join(args.out, "summary.md"), encoding="utf-8").read())
+
+
+def write_results(all_rows, run_names, runs, args) -> None:
     keys = ["run", "set", "folder", "scene", "camera_family"] + METRICS
     with open(os.path.join(args.out, "per_sample.csv"), "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=keys, extrasaction="ignore")
@@ -227,10 +237,9 @@ def main() -> None:
         writer = csv.DictWriter(handle, fieldnames=["run", "set", "n"] + METRICS)
         writer.writeheader()
         writer.writerows(summary)
-    write_markdown(summary, [n for n, _ in runs], os.path.join(args.out, "summary.md"))
+    write_markdown(summary, run_names, os.path.join(args.out, "summary.md"))
     with open(os.path.join(args.out, "runs.json"), "w", encoding="utf-8") as handle:
         json.dump({"test_dir": args.test_dir, "runs": dict(runs)}, handle, indent=1)
-    print(open(os.path.join(args.out, "summary.md"), encoding="utf-8").read())
 
 
 if __name__ == "__main__":
