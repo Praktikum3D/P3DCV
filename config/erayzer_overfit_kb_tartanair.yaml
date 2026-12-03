@@ -144,3 +144,5 @@ training:
     run_name: null              # null = name of the checkpoint folder
     image_every: 100            # target vs render image every N steps (0 = never)
     tags: [overfit, kb, tartanair]
+    verbose: false              # true: log every metric (losses, k~1..4, f, regularisers, ...)
+    system_metrics: false       # true: also GPU / CPU / memory charts

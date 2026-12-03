@@ -404,12 +404,50 @@ def init_wandb(config: edict, checkpoint_dir: str, rank: int):
             mode=mode,
             tags=list(cfg.get("tags", []) or []),
             config=_to_plain(config),
+            settings=_wandb_settings(wandb, cfg),
         )
     except Exception as exc:  # never kill a training job because of logging
         print(f"WARNING: wandb.init failed ({exc}), not logging")
         return None
     print(f"W&B run: {getattr(run, 'url', None) or run_id} (mode={mode})")
     return run
+
+
+# [P3DCV-WANDB] Only these charts are sent to W&B unless training.wandb.verbose is
+# true. "{level}" matches any validation level (and level/source) name.
+WANDB_KEEP = {
+    "train/loss", "train/psnr", "train/lr", "train/grad_norm",
+    "train/curriculum_stage", "train/view_angle_max_deg",
+    "camera/theta_e_deg", "camera/theta_e_gt_deg", "camera/theta_e_abs_err_deg",
+    "images/target_top_render_bottom_bright",
+}
+WANDB_KEEP_VAL = {"psnr", "ssim", "RPA@15", "fov_err_deg"}
+
+
+def wandb_filter(log: Dict[str, Any], config: edict) -> Dict[str, Any]:
+    """[P3DCV-WANDB] Keep the important charts only (see WANDB_KEEP)."""
+    if bool((config.training.get("wandb", None) or {}).get("verbose", False)):
+        return log
+    out = {}
+    for key, value in log.items():
+        if key in WANDB_KEEP or key.startswith("val_images/") or key.startswith("val/best_"):
+            out[key] = value
+        elif key.startswith("val/") and key.rsplit("/", 1)[-1] in WANDB_KEEP_VAL:
+            out[key] = value
+    return out
+
+
+def _wandb_settings(wandb, cfg):
+    """[P3DCV-WANDB] No GPU/CPU/disk/network charts and no machine metadata unless
+    training.wandb.system_metrics is true (the setting name changed across versions)."""
+    if bool(cfg.get("system_metrics", False)):
+        return None
+    for kwargs in ({"x_disable_stats": True, "x_disable_meta": True}, {"_disable_stats": True, "_disable_meta": True}):
+        try:
+            return wandb.Settings(**kwargs)
+        except Exception:
+            continue
+    return None
 
 
 def _to_uint8_image(chw: torch.Tensor):
@@ -491,7 +529,7 @@ def wandb_log_step(
         except Exception as exc:
             print(f"WARNING: could not log images to W&B ({exc})")
     try:
-        run.log(log, step=step)
+        run.log(wandb_filter(log, config), step=step)
     except Exception as exc:
         print(f"WARNING: wandb log failed ({exc})")
 
@@ -662,7 +700,7 @@ def main() -> None:
                     val_metrics[f"val_images/{level}"] = wandb.Image(
                         grid, caption=f"step {at_step} {level}: target (top), render (bottom), brightened"
                     )
-                wandb_run.log(val_metrics, step=max(at_step, 1))
+                wandb_run.log(wandb_filter(val_metrics, config), step=max(at_step, 1))
             except Exception as exc:
                 print(f"WARNING: wandb validation log failed ({exc})")
         if world_size > 1:

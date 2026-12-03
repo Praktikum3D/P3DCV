@@ -189,6 +189,8 @@ training:
     run_name: null              # null = name of the checkpoint folder
     image_every: 500
     tags: [curriculum, kb, tartanair, fish+front]
+    verbose: false              # true: log every metric (losses, k~1..4, f, regularisers, ...)
+    system_metrics: false       # true: also GPU / CPU / memory charts
 
 # [P3DCV-CURRICULUM] Validation on the held-out trajectories (training/validation.py).
 # Every level is a fixed set of samples (same frames every time), so curves are
