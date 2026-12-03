@@ -376,18 +376,45 @@ FAKE_FX = 0.32
 """Normalised focal length the stub predicts, whatever it is shown. Fixed so the table is known."""
 
 
+class FakeRenderer:
+    """Stands in for the Gaussian rasterizer: an image that depends on the camera it is handed.
+
+    The rescoring renders the target views a second time with the refined camera, so a stub that
+    ignored its intrinsics would let a rescoring that never changed the camera pass unnoticed. This
+    one returns the model's own render scaled by the focal length factor it is given, which is
+    exactly one when the camera did not move; the second render then reproduces the first bit for
+    bit, which is what the harness side of the zero step control rests on.
+    """
+
+    def __init__(self, model):
+        self.model = model
+        self.calls = []
+
+    def __call__(self, xyz, features, scaling, rotation, opacity, height, width, C2W, fxfycxcy):
+        self.calls.append(
+            edict(fxfycxcy=fxfycxcy.detach().clone(), C2W=C2W.detach().clone(),
+                  xyz=xyz.detach().clone(), height=int(height), width=int(width))
+        )
+        factor = float(fxfycxcy[0, 0, 0]) / float(self.model.last_fx_px)
+        return edict(render=(self.model.last_render * factor).clamp(0, 1))
+
+
 class FakeModel:
     """Stands in for ERayZer: predicts one fixed camera and renders the input back, dimmed.
 
     xformers needs compute capability 8.0, so the real forward cannot run on this machine. What the
     stub has to reproduce is only the shape of the result the harness reads: the predicted
-    intrinsics, the predicted poses and a render next to its target.
+    intrinsics, the predicted poses, a render next to its target, and, for the rescoring, the frozen
+    scene and the camera of the target views in pixels.
     """
 
     def __init__(self, camera_model, views):
         self.camera_model = camera_model
         self.views = views
         self.seen = []
+        self.renderer = FakeRenderer(self)
+        self.last_render = None
+        self.last_fx_px = None
 
     def eval(self):
         return self
@@ -395,17 +422,31 @@ class FakeModel:
     def __call__(self, batch):
         images = batch["image"]
         b, v = images.shape[:2]
+        size = int(images.shape[-1])
         self.seen.append(images.detach().clone())
         width = {"ucm": 5, "eucm": 6}.get(self.camera_model, 4)
         row = [FAKE_FX, FAKE_FX, 0.5, 0.5, 0.62, 1.0][:width]
+        # The same camera in pixels, which is the form the real model hands to its renderer.
+        row_px = [FAKE_FX * size, FAKE_FX * size, 0.5 * size, 0.5 * size, 0.62, 1.0][:width]
+        self.last_render = (images * 0.9).clamp(0, 1)
+        self.last_fx_px = row_px[0]
+        cloud = SimpleNamespace(
+            _xyz=torch.zeros(2, 3), get_features=torch.zeros(2, 16, 3), _scaling=torch.zeros(2, 3),
+            _rotation=torch.zeros(2, 4), _opacity=torch.zeros(2, 1),
+        )
         return edict(
-            render=(images * 0.9).clamp(0, 1),
+            render=self.last_render,
             target_image=images,
             fxfycxcy=torch.tensor([row] * (b * v), dtype=torch.float32, device=images.device),
             c2w=batch["c2w"].clone(),
-            # Every view is an input view here. The real model draws a subset and the harness reads
-            # this field to gather the lines of a refinement onto it.
+            # Every view is an input view here, and every view is a target view too. The real model
+            # draws a subset and the harness reads this field to gather the lines of a refinement
+            # onto it.
             input_idx=torch.arange(v, device=images.device)[None],
+            target_idx=torch.arange(v, device=images.device)[None],
+            c2w_target=batch["c2w"].clone(),
+            fxfycxcy_target=torch.tensor([[row_px] * v], dtype=torch.float32, device=images.device),
+            gaussians=[cloud],
         )
 
 
@@ -545,6 +586,84 @@ def test_the_front_fov_can_be_overridden(tmp_path, monkeypatch):
     assert float(read_rows(out_dir)[0]["fov_true"]) == pytest.approx(85.5)
 
 
+def test_every_summary_names_what_drew_the_images(tmp_path, monkeypatch):
+    """The renderer and its tile mode are in the header of a plain run too, and they are read.
+
+    They decide whether anything is drawn more than 90 degrees off axis, so they decide what psnr
+    means on the wide cameras, and that is as true without `--refine` as with it. Checked on both
+    settings rather than on the text alone: a line that always said the same thing would be a
+    decoration, not a statement about the run.
+    """
+    plain_dir, _ = run_benchmark(tmp_path, monkeypatch)
+    plain = open(os.path.join(str(plain_dir), "summary.txt"), encoding="utf-8").read()
+    assert "  renderer gsplat, geer_tile_mode pbf\n" in plain
+    assert "  beyond_90_deg no, cut at 90 degrees off axis\n" in plain
+
+    wide_dir, _ = run_benchmark(
+        tmp_path, monkeypatch,
+        extra=("-s", "model.renderer", "geer", "-s", "model.geer_tile_mode", "projection"),
+    )
+    wide = open(os.path.join(str(wide_dir), "summary.txt"), encoding="utf-8").read()
+    assert "  renderer geer, geer_tile_mode projection\n" in wide
+    assert "  beyond_90_deg yes, the camera model's own range\n" in wide
+
+
+def test_a_plain_summary_differs_from_the_old_one_only_by_the_renderer_lines(tmp_path, monkeypatch):
+    """The one deliberate break in the byte identity of a plain run, pinned to its two lines.
+
+    `cameras.csv` is the data set every evaluation of this project reads, and it gains nothing
+    without `--refine`. `summary.txt` is read by people and gains exactly the two lines of
+    `RENDERER_FIELDS`. The old file is reconstructed rather than remembered: the header the run
+    really built, minus those two keys, is the header this script used to build, so removing the
+    two lines from the file has to give that text back character for character.
+
+    What that pins is the whole of the break and no more. The two lines exist once each, they sit
+    together at the end of the header block, nothing was reordered or pulled along with them, and
+    the data file gained nothing at all. What it cannot pin, because no self contained test can, is
+    a later rewording of the body of the summary, which would move both sides of the comparison
+    alike; the identity of a plain run against the version before this change was proven once with
+    a sha256 of both files and is recorded in the commit that made the break.
+    """
+    captured = {}
+    inner = bench.summary_text
+
+    def recording(rows, header, baseline, samples=None):
+        captured.update(rows=rows, header=dict(header), baseline=baseline, samples=samples)
+        return inner(rows, header, baseline, samples)
+
+    monkeypatch.setattr(bench, "summary_text", recording)
+    out_dir, _ = run_benchmark(tmp_path, monkeypatch)
+
+    # Nothing moved: the lines that were there before are in their old order, the two new ones sit
+    # behind them, and `main` asserts that pairing against RENDERER_FIELDS itself.
+    assert list(captured["header"]) == [
+        "checkpoint", "config", "data", "camera_model", "camera_set", "samples", "seed", "mask",
+        "image_size", "source", "renderer", "beyond_90_deg",
+    ]
+
+    text = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    lines = text.splitlines(True)
+    added = [f"  {key} {captured['header'][key]}\n" for key in bench.RENDERER_FIELDS]
+    assert len(added) == 2
+    first = lines.index(added[0])
+    assert lines[first + 1] == added[1], "the two lines are adjacent"
+    assert lines[first + 2] == "\n", "and they close the header block"
+
+    for line in added:
+        assert lines.count(line) == 1, f"added once, not scattered through the file: {line!r}"
+        lines.remove(line)
+    old_header = {
+        key: value for key, value in captured["header"].items() if key not in bench.RENDERER_FIELDS
+    }
+    assert "".join(lines) == inner(
+        captured["rows"], old_header, captured["baseline"], captured["samples"]
+    ), "the rest of a plain summary.txt is the text it always was"
+
+    # And the file the evaluations read is untouched, which is the half of the identity that stays.
+    with open(os.path.join(str(out_dir), "cameras.csv"), encoding="utf-8", newline="") as handle:
+        assert csv.DictReader(handle).fieldnames == bench.CSV_FIELDS
+
+
 def test_a_subset_of_cameras_can_be_selected(tmp_path, monkeypatch):
     out_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--cameras", "pinhole_090,ucm_190_a062"))
     assert [row["camera"] for row in read_rows(out_dir)] == ["pinhole_090", "ucm_190_a062"]
@@ -553,6 +672,22 @@ def test_a_subset_of_cameras_can_be_selected(tmp_path, monkeypatch):
 # --- the optional refinement --------------------------------------------------------------------
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA renderer")
+
+
+def fake_outcome(factor=1.0, camera_model="ucm", **kwargs):
+    """What a refinement of this focal length factor would hand back, without running one.
+
+    The factor is what the rescoring reads out of the result, so a stub that left the two
+    intrinsics at zero would have the reported field of view and the re rendered camera disagree,
+    and every test built on it would be testing a contradiction.
+    """
+    initial = torch.ones(1, 4)
+    moved = initial.clone()
+    moved[:, 0] *= float(factor)
+    moved[:, 1] *= float(factor)
+    return bench.RefineResult(
+        fxfycxcy=moved, initial_fxfycxcy=initial, camera_model=camera_model, history=[], **kwargs
+    )
 
 
 def test_the_refined_columns_exist_only_when_the_refinement_ran(tmp_path):
@@ -566,12 +701,21 @@ def test_the_refined_columns_exist_only_when_the_refinement_ran(tmp_path):
     assert list(plain) == bench.CSV_FIELDS, "an unrefined row carries exactly the old fields"
     assert bench.csv_fields([plain]) == bench.CSV_FIELDS
 
-    refined_record = dict(sample_record(180.0), fov_refined=193.0)
+    refined_record = dict(sample_record(180.0), fov_refined=193.0, psnr_refined=21.5,
+                          ssim_refined=0.82, circle_drawn=1.0, circle_drawn_refined=0.94)
     refined = bench.summarise_camera(camera, "fisheye_195", [refined_record])
     assert bench.csv_fields([refined]) == bench.CSV_FIELDS + bench.REFINE_FIELDS
     assert refined["fov_pred_refined"] == pytest.approx(193.0)
     assert refined["fov_err_refined"] == pytest.approx(2.0)
     assert refined["fov_err"] == pytest.approx(15.0), "the unrefined error stays what it was"
+    assert refined["psnr_refined"] == pytest.approx(21.5)
+    assert refined["ssim_refined"] == pytest.approx(0.82)
+    assert refined["psnr"] == pytest.approx(20.0), "and the unrefined psnr stays what it was"
+    assert refined["ssim"] == pytest.approx(0.8)
+    assert refined["n_finite_psnr_refined"] == 1
+    assert "n_finite_psnr_refined" in bench.REFINE_FIELDS, "a column, not a remark in the summary"
+    assert refined["circle_drawn"] == pytest.approx(1.0)
+    assert refined["circle_drawn_refined"] == pytest.approx(0.94)
 
     path = str(tmp_path / "cameras.csv")
     bench.write_csv(path, [refined], bench.csv_fields([refined]))
@@ -586,21 +730,18 @@ def test_the_refined_columns_exist_only_when_the_refinement_ran(tmp_path):
     assert "after the refinement" in text and "fov_err_refined" in text
 
 
-def test_a_refined_run_adds_the_two_columns_and_touches_nothing_else(tmp_path, monkeypatch):
+def test_a_refined_run_adds_the_refined_columns_and_touches_nothing_else(tmp_path, monkeypatch):
     """The headline property, measured through the whole harness: everything else is identical.
 
     The refinement itself is replaced by a fixed answer here, because the real one needs a CUDA
-    renderer and because what is under test is the harness around it: that switching it on adds two
-    columns and leaves every other character of the table exactly as it was.
+    renderer and because what is under test is the harness around it: that switching it on adds the
+    refined columns and leaves every other character of the table exactly as it was.
     """
     plain_dir, _ = run_benchmark(tmp_path, monkeypatch)
 
     def fake_refine(result, camera_model, config, *, steps, image_weight, name="", **kwargs):
         fov, _ = bench.predicted_camera(result.fxfycxcy, camera_model)
-        return fov + 3.0, bench.RefineResult(
-            fxfycxcy=torch.zeros(1, 4), initial_fxfycxcy=torch.zeros(1, 4),
-            camera_model=camera_model, history=[], num_lines=7,
-        )
+        return fov + 3.0, fake_outcome(0.97, camera_model, num_lines=7)
 
     monkeypatch.setattr(bench, "refine_prediction", fake_refine)
     refined_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--refine",))
@@ -627,6 +768,125 @@ def test_a_refined_run_adds_the_two_columns_and_touches_nothing_else(tmp_path, m
     )
     summary = open(os.path.join(str(refined_dir), "summary.txt"), encoding="utf-8").read()
     assert "after the refinement" in summary and "refine 200 steps" in summary
+    assert "mean psnr after the refinement" in summary
+    assert "rescore the target views rendered again with the refined camera" in summary
+    # The caveat that lives in the docstring of `rescore_refined` has to reach the file that is
+    # read, because a reader of this table will otherwise take d_psnr for a verdict.
+    assert "d_psnr is not a verdict on the refinement" in summary
+    assert "changing the camera alone costs psnr even when the camera is right" in summary
+    assert "gain positive means the camera got closer to the truth" in summary
+    assert "share of the scored image circle the render camera can draw" in summary
+
+
+def test_the_rescoring_renders_the_target_views_with_the_refined_camera(tmp_path, monkeypatch):
+    """What the second render is handed: the refined camera, the predicted poses, the frozen scene.
+
+    The refinement moves the focal length and nothing else, so fx and fy of the target views have to
+    come out scaled by its factor while the principal point and alpha stay where they were. A
+    rescoring that quietly re-rendered with the PREDICTED camera would reproduce `psnr` exactly and
+    look perfectly healthy in the table, which is why the intrinsics of the call are checked here
+    and not just the number that falls out of it.
+    """
+    factor = 0.8
+    monkeypatch.setattr(
+        bench, "refine_prediction",
+        lambda result, camera_model, config, **kwargs: (
+            bench.predicted_camera(
+                bench.refined_intrinsics(result.fxfycxcy, fake_outcome(factor, camera_model)),
+                camera_model,
+            )[0],
+            fake_outcome(factor, camera_model, num_lines=5),
+        ),
+    )
+    out_dir, model = run_benchmark(
+        tmp_path, monkeypatch, extra=("--refine", "--cameras", "fisheye_150")
+    )
+
+    assert len(model.renderer.calls) == 1, "one second render per sample and test camera"
+    call = model.renderer.calls[0]
+    assert call.height == call.width == 32
+    predicted = torch.tensor([[FAKE_FX * 32, FAKE_FX * 32, 16.0, 16.0, 0.62]] * 4)[None]
+    assert torch.allclose(call.fxfycxcy[..., :2], predicted[..., :2] * factor, atol=1e-5)
+    assert torch.equal(call.fxfycxcy[..., 2:], predicted[..., 2:]), "cx, cy and alpha do not move"
+    assert call.C2W.shape == (1, 4, 4, 4), "the predicted poses of the target views, all of them"
+
+    row = read_rows(out_dir)[0]
+    # The stub renderer dims the image in proportion to the focal length it is given, so a camera
+    # that really changed has to show up as a different score.
+    assert float(row["psnr_refined"]) < float(row["psnr"])
+    assert float(row["ssim_refined"]) != float(row["ssim"])
+    # And the diagnostic, which is about the cameras and not about the stub: the refined camera is
+    # shorter, so its image circle reaches further out and a UCM camera draws less of the circle it
+    # is scored on. Both shares are real numbers from `render_mask`, not placeholders.
+    assert 0.0 < float(row["circle_drawn_refined"]) < float(row["circle_drawn"]) <= 1.0
+    summary = open(os.path.join(str(out_dir), "summary.txt"), encoding="utf-8").read()
+    assert "cameras that cannot draw all of it" in summary
+    assert (
+        f"{'fisheye_150':<18}{float(row['circle_drawn']):>9.4f}"
+        f"{float(row['circle_drawn_refined']):>15.4f}" in summary
+    ), "the camera is named in the summary with the numbers the table carries"
+
+
+def test_both_scorings_of_a_sample_use_the_very_same_mask(tmp_path, monkeypatch):
+    """The pixel set of the refined score is the pixel set of the unrefined one, element for element.
+
+    This is the decision the whole column rests on, so it is pinned at the only place it can be
+    pinned: the mask that reaches `evaluate.image_metrics`. The scoring mask belongs to the TEST
+    camera, the camera the target images were resampled into, and the refinement does not touch
+    that camera, so both scorings see the same tensor. A mask that followed the rendering camera
+    would let a wider refined camera drop the pixels it fills with background and win the
+    comparison by scoring less, which is the trap `training/camera_refine.py` freezes its own pixel
+    set against.
+    """
+    masks = []
+    inner = evaluate.image_metrics
+
+    def recording(pred, target, mask):
+        masks.append(None if mask is None else mask.detach().clone())
+        return inner(pred, target, mask)
+
+    monkeypatch.setattr(evaluate, "image_metrics", recording)
+    monkeypatch.setattr(
+        bench, "refine_prediction",
+        lambda result, camera_model, config, **kwargs: (
+            160.0, fake_outcome(0.8, camera_model, num_lines=5)
+        ),
+    )
+    out_dir, _ = run_benchmark(
+        tmp_path, monkeypatch, extra=("--refine", "--cameras", "fisheye_150")
+    )
+
+    assert len(masks) == 2, "one scoring before the refinement and one after it"
+    assert masks[0] is not None and masks[1] is not None
+    assert torch.equal(masks[0], masks[1])
+    # And it really is the mask of the test camera, not an all ones stand in that would agree with
+    # itself just as happily: a 150 degree fisheye does not fill the corners of its frame.
+    assert 0.0 < float(masks[0].mean()) < 1.0
+    assert float(read_rows(out_dir)[0]["mask_fraction"]) == pytest.approx(float(masks[0].mean()))
+
+
+def test_a_refinement_that_moves_nothing_reproduces_the_unrefined_scores(tmp_path, monkeypatch):
+    """The harness half of the zero step control, and it is string equality on purpose.
+
+    With a factor of one the refined camera IS the predicted camera, so the second render is the
+    first render and the two pairs of columns have to carry the same characters. Anything that
+    differed here would be a second render path rather than the same one, and the difference
+    between `psnr` and `psnr_refined` on a real run would be partly that difference.
+    """
+    monkeypatch.setattr(
+        bench, "refine_prediction",
+        lambda result, camera_model, config, **kwargs: (
+            bench.predicted_camera(result.fxfycxcy, camera_model)[0],
+            fake_outcome(1.0, camera_model, num_lines=6),
+        ),
+    )
+    out_dir, _ = run_benchmark(tmp_path, monkeypatch, extra=("--refine",))
+    rows = read_rows(out_dir)
+    assert len(rows) == 15
+    for row in rows:
+        assert row["psnr_refined"] == row["psnr"], row["camera"]
+        assert row["ssim_refined"] == row["ssim"], row["camera"]
+        assert row["fov_pred_refined"] == row["fov_pred_mean"], row["camera"]
 
 
 HORIZONTAL_CHAIN = np.array([[[480.0, 500.0], [500.0, 500.0], [520.0, 500.0]]], dtype=np.float32)
@@ -788,6 +1048,73 @@ def test_samples_pinned_at_the_focal_length_limit_are_counted_too():
     assert "samples that ended at the focal length trust region 1 of 2" in text
 
 
+def test_a_refined_psnr_that_rests_on_fewer_samples_cannot_flatter_itself():
+    """The gain made of dropped samples, which is the way this column can lie and look healthy.
+
+    `_mean` drops the unusable samples of each column on its own, so a camera whose second render
+    fails on most of its samples would average `psnr_refined` over the one that survived and show a
+    gain against a `psnr` averaged over all of them. Constructed to the measured case: 17.33 over
+    three samples against 26.50 over one, a gain of 9.2 dB out of nothing at all. The row has to
+    carry the count as a column and has to come back from `unstable_rows`, naming itself.
+    """
+    camera = AugCamera("ucm", 190.0, 0.8)
+    records = [
+        dict(sample_record(188.0, psnr=12.0), fov_refined=189.0, psnr_refined=26.5,
+             ssim_refined=0.9, circle_drawn=0.97, circle_drawn_refined=0.91),
+        dict(sample_record(188.0, psnr=20.0), fov_refined=189.0, psnr_refined=float("nan"),
+             ssim_refined=float("nan"), circle_drawn=0.97, circle_drawn_refined=0.91),
+        dict(sample_record(188.0, psnr=20.0), fov_refined=189.0, psnr_refined=float("inf"),
+             ssim_refined=float("nan"), circle_drawn=0.97, circle_drawn_refined=0.91),
+    ]
+    row = bench.summarise_camera(camera, "ucm_190_a080", records)
+    assert row["n_finite_psnr"] == 3 and row["n_finite_psnr_refined"] == 1
+    assert float(row["psnr"]) == pytest.approx(17.3333, abs=1e-3)
+    assert float(row["psnr_refined"]) == pytest.approx(26.5)
+    assert float(row["psnr_refined"]) - float(row["psnr"]) > 9.0, "the flattering gain is there"
+
+    assert bench.unstable_rows([row]) == [row], "and the row is now reported as unstable"
+    text = bench.summary_text([row], {"checkpoint": "none"}, None)
+    assert "WARNING" in text
+    assert "psnr after the refinement 1 of 3" in text, "named per row, not only as a run total"
+    assert "n_finite_psnr_refined" in text
+
+    # And the count is in the file a reader parses, not only in the text a reader skims.
+    assert "n_finite_psnr_refined" in bench.csv_fields([row])
+
+    # The control: the same row with all three refined samples usable is not unstable at all.
+    healthy = bench.summarise_camera(
+        camera, "ucm_190_a080",
+        [dict(r, psnr_refined=26.5, ssim_refined=0.9) for r in records],
+    )
+    assert healthy["n_finite_psnr_refined"] == 3
+    assert bench.unstable_rows([healthy]) == []
+
+
+def test_the_drawable_share_of_the_circle_is_measured_and_not_assumed():
+    """The diagnostic: how much of the scored circle a rendering camera can draw at all.
+
+    A pinhole draws all of it whatever its focal length, which is what makes a number below one
+    meaningful on the wide cameras. An equidistant fisheye whose focal length is short enough
+    pushes the circle past the 90 degrees the renderer stops at, and then part of what it is scored
+    on is background it cannot reach, which is a cost of that camera and not a fault of the mask.
+    """
+    size = 64
+    centre = [size / 2.0, size / 2.0]
+    pinhole = torch.tensor([[12.0, 12.0] + centre])
+    assert bench.drawable_circle_share(pinhole, size, size, "pinhole", False) == pytest.approx(1.0)
+
+    # theta at the rim of the circle is (w / 2) / f for an equidistant fisheye, so a focal length
+    # below w / pi puts the rim past 90 degrees off axis.
+    wide = torch.tensor([[12.0, 12.0] + centre])
+    narrow = torch.tensor([[40.0, 40.0] + centre])
+    assert 12.0 < size / math.pi < 40.0
+    assert bench.drawable_circle_share(narrow, size, size, "fisheye", False) == pytest.approx(1.0)
+    partial = bench.drawable_circle_share(wide, size, size, "fisheye", False)
+    assert 0.0 < partial < 1.0, "the rim of the circle is outside what this camera can draw"
+    # And with the renderer that really fills the image, the very same camera draws all of it.
+    assert bench.drawable_circle_share(wide, size, size, "fisheye", True) == pytest.approx(1.0)
+
+
 def test_a_count_the_run_did_not_record_is_reported_as_unknown():
     """The coverage block must never flatter itself by assuming the full sample count."""
     camera = AugCamera("fisheye", 195.0)
@@ -798,7 +1125,10 @@ def test_a_count_the_run_did_not_record_is_reported_as_unknown():
     assert bench._total([row], "n_refine_limited") == "?"
     text = bench.summary_text([row], {"checkpoint": "none"}, None)
     assert "samples the refinement had lines on ? of 1" in text
-    assert "? of 1" in text and "1 of 1" not in text
+    # Both coverage counts of the refinement, unknown and never silently full. Named one by one
+    # rather than by the absence of "1 of 1" anywhere, because the block now also carries counts
+    # the run really did record and those may say 1 of 1 with every right to.
+    assert "samples that ended at the focal length trust region ? of 1" in text
 
 
 def test_a_refinement_without_cuda_says_why_instead_of_failing_inside_the_renderer():
@@ -819,10 +1149,7 @@ def test_the_refinement_settings_reach_the_refinement_and_the_report(tmp_path, m
     def fake_refine(result, camera_model, config, **kwargs):
         seen.update(kwargs)
         fov, _ = bench.predicted_camera(result.fxfycxcy, camera_model)
-        return fov, bench.RefineResult(
-            fxfycxcy=torch.zeros(1, 4), initial_fxfycxcy=torch.zeros(1, 4),
-            camera_model=camera_model, history=[], num_lines=4, hit_focal_limit=True,
-        )
+        return fov, fake_outcome(1.0, camera_model, num_lines=4, hit_focal_limit=True)
 
     monkeypatch.setattr(bench, "refine_prediction", fake_refine)
     out_dir, _ = run_benchmark(
@@ -839,6 +1166,9 @@ def test_the_refinement_settings_reach_the_refinement_and_the_report(tmp_path, m
     assert "7 steps, image weight 0.25, focal length limit 0.5" in summary
     assert f"lines from the source frames at {FISH_SIZE} px" in summary
     assert "samples that ended at the focal length trust region 1 of 1" in summary
+    # What drew the images, which decides what psnr means on a camera wider than 180 degrees.
+    assert "renderer gsplat, geer_tile_mode pbf" in summary
+    assert "beyond_90_deg no, cut at 90 degrees off axis" in summary
 
 
 def test_a_line_cache_from_training_does_not_reach_the_refinement(tmp_path, monkeypatch):
@@ -848,10 +1178,9 @@ def test_a_line_cache_from_training_does_not_reach_the_refinement(tmp_path, monk
     full resolution detection without changing a word of the report. `main` therefore clears the
     setting; if it stopped doing so, `source_lines` would refuse and this run would fail.
     """
-    monkeypatch.setattr(bench, "refine_prediction", lambda *a, **k: (
-        180.0, bench.RefineResult(fxfycxcy=torch.zeros(1, 4), initial_fxfycxcy=torch.zeros(1, 4),
-                                  camera_model="ucm", history=[], num_lines=3)
-    ))
+    monkeypatch.setattr(
+        bench, "refine_prediction", lambda *a, **k: (180.0, fake_outcome(1.0, num_lines=3))
+    )
     out_dir, _ = run_benchmark(
         tmp_path, monkeypatch,
         extra=("--refine", "--cameras", "fisheye_150", "-s", "dataset.line_cache_dir", "/no/such/cache"),
@@ -865,10 +1194,7 @@ def test_the_front_set_says_that_its_lines_are_not_the_real_ones(tmp_path, monke
     def fake_refine(result, camera_model, config, **kwargs):
         assert kwargs["line_pixels"] is None, "nothing to hand in without a source frame"
         fov, _ = bench.predicted_camera(result.fxfycxcy, camera_model)
-        return fov, bench.RefineResult(
-            fxfycxcy=torch.zeros(1, 4), initial_fxfycxcy=torch.zeros(1, 4),
-            camera_model=camera_model, history=[], num_lines=2,
-        )
+        return fov, fake_outcome(1.0, camera_model, num_lines=2)
 
     monkeypatch.setattr(bench, "refine_prediction", fake_refine)
     out_dir, _ = run_benchmark(
@@ -893,7 +1219,9 @@ def fake_result(scene, factor=1.0):
     """One forward pass, as the benchmark receives it, predicting `scene`'s camera times `factor`.
 
     The intrinsics are normalised by the image size, which is the form the model predicts them in and
-    which `refine_scene` has to scale back to pixels.
+    which `refine_scene` has to scale back to pixels. The target views are the scene's own views
+    here, with their camera in PIXELS, which is the form `ERayZer.forward` leaves `fxfycxcy_target`
+    in and the form `rescore_refined` renders them from.
     """
     height, width = scene.image_hw
     views = scene.c2w.shape[0]
@@ -902,6 +1230,9 @@ def fake_result(scene, factor=1.0):
     normalised[:, 1] = normalised[:, 1] * factor / height
     normalised[:, 2] = normalised[:, 2] / width
     normalised[:, 3] = normalised[:, 3] / height
+    predicted_px = scene.fxfycxcy.clone()
+    predicted_px[:, 0] = predicted_px[:, 0] * factor
+    predicted_px[:, 1] = predicted_px[:, 1] * factor
     cloud = SimpleNamespace(
         _xyz=scene.xyz, get_features=scene.features, _scaling=scene.scaling,
         _rotation=scene.rotation, _opacity=scene.opacity,
@@ -909,10 +1240,14 @@ def fake_result(scene, factor=1.0):
     return edict(
         gaussians=[cloud],
         image=scene.images[None],
+        target_image=scene.images[None],
         c2w_input=scene.c2w[None],
+        c2w_target=scene.c2w[None],
         fxfycxcy_input=normalised[None],
+        fxfycxcy_target=predicted_px[None],
         fxfycxcy=normalised.clone(),
         input_idx=torch.arange(views, device=scene.device)[None],
+        target_idx=torch.arange(views, device=scene.device)[None],
     )
 
 
@@ -942,6 +1277,96 @@ def test_a_refinement_of_zero_steps_reports_the_prediction_unchanged():
     assert outcome.num_lines > 0, "the lines handed in have to be the ones it used"
     assert after == before, "a refinement of zero steps may not move the reported camera at all"
     assert len(outcome.history) == 1
+
+
+def circle_mask(scene):
+    """The scoring mask of a tiny scene, the circle spanning its width, [1, 1, h, w]."""
+    height, width = scene.image_hw
+    return evaluate.image_circle_disc(scene.fxfycxcy[:1].float().cpu(), height, width).to(scene.device)
+
+
+def render_target_views(scene, renderer, fxfycxcy):
+    """The target views as `ERayZer.forward` renders them, [1, v, 3, h, w] clamped into 0..1."""
+    from training.camera_refine import render_views
+
+    height, width = scene.image_hw
+    with torch.no_grad():
+        return render_views(scene, renderer, fxfycxcy, height, width)[None].float().clamp(0, 1)
+
+
+@needs_cuda
+def test_a_refinement_of_zero_steps_scores_the_very_same_image():
+    """The sharpest proof that the second render path is the first one: the scores are equal floats.
+
+    `rescore_refined` renders the target views again, through the renderer, with the camera the
+    refinement came back with. After zero steps that camera is the predicted camera bit for bit, so
+    the image is the first image bit for bit and psnr and ssim are the same floats, not numbers
+    that agree to four decimals. If the second path configured its own renderer, cast something
+    differently or slipped in a mask of its own, this is where it would show.
+    """
+    from training.camera_refine import renderer_for
+    from test_line_infra import synthetic_line_pixels
+    from test_line_opt import padded, tiny_scene
+
+    scene = tiny_scene(views=2, size=32, camera_model="fisheye")
+    result = fake_result(scene, factor=1.3)
+    lines = torch.stack([
+        padded(synthetic_line_pixels(scene.fxfycxcy[0].double().cpu(), "fisheye"))
+        for _ in range(scene.c2w.shape[0])
+    ])
+    renderer = renderer_for(scene)
+    mask = circle_mask(scene)
+
+    first = render_target_views(scene, renderer, result.fxfycxcy_target[0])
+    before = bench.image_scores(first, result.target_image.float(), mask)
+
+    _, outcome = bench.refine_prediction(
+        result, "fisheye", refine_config(scene), steps=0, image_weight=0.0, line_pixels=lines
+    )
+    assert torch.equal(
+        bench.refined_intrinsics(result.fxfycxcy_target, outcome), result.fxfycxcy_target.float()
+    ), "a refinement of zero steps may not move a single bit of the camera"
+
+    after = bench.rescore_refined(result, renderer, outcome, mask, "fisheye", True)
+    assert after["psnr_refined"] == before["psnr"]
+    assert after["ssim_refined"] == before["ssim"]
+    # The diagnostic follows the same camera, so after zero steps it cannot have moved either.
+    assert after["circle_drawn_refined"] == after["circle_drawn"]
+    # The negative control, so that the equality above is not the equality of two constants: the
+    # same scoring at a camera that really moved is a different number.
+    moved = bench.rescore_refined(result, renderer, fake_outcome(0.8, "fisheye"), mask, "fisheye", True)
+    assert moved["psnr_refined"] != before["psnr"]
+
+
+@needs_cuda
+def test_the_rescoring_rises_when_a_deliberately_wrong_camera_is_pulled_back():
+    """A camera that is corrected renders the target views better, measured end to end.
+
+    The images are rendered at the true camera and the prediction is a focal length twenty percent
+    too long, so the scene and the camera disagree and the refinement really has somewhere to go.
+    This is the outcome the benchmark asks about on real data, where the answer is open because the
+    Gaussians are pixel aligned under the predicted camera; here the Gaussians are not aligned to
+    anything, so a correction has to pay off in the image and the harness has to show it doing so.
+    """
+    from training.camera_refine import renderer_for
+    from test_line_opt import tiny_scene
+
+    scene = tiny_scene(views=3, size=64, fov_deg=150.0, camera_model="fisheye")
+    result = fake_result(scene, factor=1.2)
+    renderer = renderer_for(scene)
+    mask = circle_mask(scene)
+
+    first = render_target_views(scene, renderer, result.fxfycxcy_target[0])
+    before = bench.image_scores(first, result.target_image.float(), mask)
+    fov_before, _ = bench.predicted_camera(result.fxfycxcy, "fisheye")
+
+    fov_after, outcome = bench.refine_prediction(
+        result, "fisheye", refine_config(scene), steps=150, image_weight=1.0, detect_size=0
+    )
+    after = bench.rescore_refined(result, renderer, outcome, mask, "fisheye", True)
+    assert abs(fov_after - 150.0) < abs(fov_before - 150.0) / 2.0, "the camera has to get better"
+    assert after["psnr_refined"] > before["psnr"] + 1.0, f"{before['psnr']} -> {after['psnr_refined']}"
+    assert after["ssim_refined"] > before["ssim"]
 
 
 @needs_cuda
