@@ -71,6 +71,12 @@ _R_CV_FROM_NED = np.array(
 )
 
 
+# Environments that must never reach the training split. HongKong and Office are the old test
+# split, JapaneseAlley and Restaurant are the untouched holdout reserved on 2026-11-29 (never
+# trained on, evaluation only).
+HELD_OUT_ENVIRONMENTS = ("HongKong", "Office", "JapaneseAlley", "Restaurant")
+
+
 @dataclass(frozen=True)
 class _TrajectoryRecord:
     name: str
@@ -207,6 +213,48 @@ def _discover_trajectories(
     return records
 
 
+def _record_location(record: _TrajectoryRecord) -> str:
+    """Best available filesystem path of a trajectory, for the held out split check."""
+    if record.archive_path is not None:
+        return record.archive_path
+    if record.frame_entries:
+        return record.frame_entries[0]
+    return record.name
+
+
+def _assert_no_held_out_environments(records: Sequence[_TrajectoryRecord], data_path: str) -> None:
+    """Abort when a training trajectory lies in one of the held out environments.
+
+    Whole path components are compared, never substrings, so a training environment such as
+    `RetroOffice` is not mistaken for the held out `Office`.
+
+    Both spellings of a trajectory count, the one it was discovered under and the resolved one. An
+    absolute manifest entry keeps its own spelling, so only the resolved path catches a symlink
+    that points into a held out environment, while only the discovered path catches a backing
+    store that drops the environment name on the way, such as a flattened or content addressed
+    one. A guard has to fail closed in both directions.
+    """
+    blocked = {env: None for env in HELD_OUT_ENVIRONMENTS}
+    for record in records:
+        discovered = Path(_record_location(record))
+        for candidate in (discovered, discovered.resolve()):
+            for part in candidate.parts:
+                if part in blocked and blocked[part] is None:
+                    blocked[part] = str(candidate)
+
+    found = [(env, path) for env, path in blocked.items() if path is not None]
+    if not found:
+        return
+
+    details = ", ".join(f"{env} (for example {path})" for env, path in found)
+    raise ValueError(
+        f"TartanAir training split must not contain the held out environments {details}. "
+        f"The dataset path {data_path} reaches them. Point dataset.train_path at the manifest "
+        f"train_envs.txt that lists the training environments instead of at the directory that "
+        f"holds every environment, or drop the held out entries from that manifest."
+    )
+
+
 class TartanAirDataset(Dataset):
     """PyTorch dataset for TartanAir V2 trajectories (pinhole or fisheye).
 
@@ -273,6 +321,9 @@ class TartanAirDataset(Dataset):
         self.line_native_size = max(0, int(line_native_size))
 
         self.trajectories = _discover_trajectories(self.dataset_path, camera_name=camera_name)
+        # Evaluation is allowed to read the held out environments, training is not.
+        if not is_eval:
+            _assert_no_held_out_environments(self.trajectories, self.dataset_path)
 
         self.image_size = int(image_size)
         self.patch_size = int(patch_size)

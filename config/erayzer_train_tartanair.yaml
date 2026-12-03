@@ -6,8 +6,19 @@ profile: false
 dataset:
   name: tartanair
   # Path to a TartanAir root directory, a single image_*.zip archive, or a manifest .txt file.
-  train_path: /mnt/projects/p3dcv/anycam/data/tartanair
-  eval_path: /mnt/projects/p3dcv/anycam/data/tartanair/ArchVizTinyHouseNight/Data_hard/image_lcam_fish.zip
+  # Training reads the manifest of training environments, never the tartanair directory itself,
+  # because that directory also holds the held out environments.
+  train_path: /mnt/projects/p3dcv/anycam/data/tartanair/train_envs.txt
+  # Evaluation must not run on an environment that training sees, so this is a held out one.
+  # HongKong is the designated test split and the split guard in `training/tartanair_dataset.py`
+  # deliberately lets evaluation read held out environments. The two environments reserved on
+  # 2026-11-29, JapaneseAlley and Restaurant, stay an untouched measurement set for the camera
+  # criterion and would be spent by using them here, so they are not used.
+  # HongKong is clean only for runs started after the manifest fix of this branch. Every checkpoint
+  # trained before it has seen HongKong, and the project log marks the old HongKong and Office
+  # numbers accordingly, so a fresh number from `evaluate.py` must never be held against an old
+  # logged one without saying which of the two is contaminated.
+  eval_path: /mnt/projects/p3dcv/anycam/data/tartanair/HongKong/Data_hard/image_lcam_fish.zip
   camera_name: lcam_fish
 
 model:
