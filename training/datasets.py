@@ -6,7 +6,8 @@ from typing import Any
 from easydict import EasyDict as edict
 from torch.utils.data import Dataset
 
-from training.camera_dataset import CameraTartanAirDataset
+from training.camera_dataset import DL3DVCameraDataset
+from training.curriculum_camera_dataset import CurriculumCameraTartanAirDataset
 from training.dl3dv_dataset import DL3DVDataset
 from training.mixed_dataset import MixedDataset  # [P3DCV-KB]
 from training.tartanair_dataset import TartanAirDataset
@@ -141,6 +142,7 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             entry = dict(entry)
             weights[source] = float(entry.pop("weight", 1.0))
             entry.setdefault("name", source)
+            entry.setdefault("source_name", source)  # [P3DCV-GROUP] the source of each report row
             sub_config = copy.deepcopy(config)
             # [P3DCV-FREEZE] a source can bring its own view selector (e.g. DL3DV,
             # which has no "angle" selector); it then ignores the curriculum stages
@@ -159,7 +161,8 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
         # Group loader (docs/group_benchmark.md): TartanAir through any camera, on the group split.
         # split "eval" reads dataset.eval_split of the group split file (val unless set).
         group_split = split if split in ("train", "val", "test") else str(dataset.get("eval_split", "val"))
-        return CameraTartanAirDataset(
+        # [P3DCV-GROUP] this branch's subclass keeps the angle curriculum and the validation levels
+        return CurriculumCameraTartanAirDataset(
             str(dataset.get("data_path") or _get_tartanair_path(config, "train")),
             split=group_split,
             split_file=dataset.get("split_file"),
@@ -179,7 +182,15 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             random_shuffle=bool(training.get("random_shuffle", False)),
             max_resample_tries=int(training.get("max_resample_tries", 100)),
             data_repeat=int(config.get("data_repeat", 1)),
+            curriculum=_curriculum_stages(training, split),  # [P3DCV-CURRICULUM]
         )
+
+    if dataset_name == "dl3dv_cameras":
+        # [P3DCV-GROUP] DL3DV with the batch fields of the group loader (camera, data_mask, ids),
+        # so it can be mixed with tartanair_cameras sources.
+        sub = copy.deepcopy(config)
+        sub.dataset = edict({**dict(dataset), "name": "dl3dv"})
+        return DL3DVCameraDataset(build_dataset(sub, split=split), source_name=str(dataset.get("source_name", "dl3dv")))
 
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")
 
@@ -194,7 +205,8 @@ def build_validation_datasets(config: edict, split: str = "val") -> "dict[str, D
             - {name: hard, type: angle, min_frame_dist: 20, max_frame_dist: 45, min_angle_deg: 15, max_angle_deg: 60}
 
     A level's keys replace training.view_selector; "zoom" (a number) zooms the
-    images. Returns {"<level>" or "<level>/<source>": dataset}.
+    images (legacy tartanair only); [P3DCV-GROUP] "cameras" replaces the cameras of
+    the resampled tartanair_cameras sources (native ones keep theirs). Returns {"<level>" or "<level>/<source>": dataset}.
     [P3DCV-TEST] split="test": the same levels on the test trajectories / scenes."""
     validation = _get_section(config, "validation")
     levels = validation.get("levels", None) or [{"name": "default"}]
@@ -204,6 +216,7 @@ def build_validation_datasets(config: edict, split: str = "val") -> "dict[str, D
         level = dict(level)
         name = str(level.pop("name"))
         zoom = level.pop("zoom", None)
+        level_cameras = level.pop("cameras", None)  # [P3DCV-GROUP] e.g. {mode: list, list: [...]}
         sub = copy.deepcopy(config)
         sub.training.view_selector = edict({**dict(config.training.view_selector), **level, "use_curriculum": False})
         sub.training.curriculum = None
@@ -217,6 +230,7 @@ def build_validation_datasets(config: edict, split: str = "val") -> "dict[str, D
             if entry is not None:
                 entry.pop("weight", None)
                 entry.setdefault("name", source)
+                entry.setdefault("source_name", source)
                 own_selector = entry.pop("view_selector", None)
                 if own_selector:
                     # [P3DCV-FREEZE] a source with its own view selector (DL3DV) is
@@ -231,6 +245,10 @@ def build_validation_datasets(config: edict, split: str = "val") -> "dict[str, D
                     continue
                 cfg.dataset = edict(entry)
             if zoom is not None:
+                if cfg.dataset.get("name") == "tartanair_cameras":
+                    raise ValueError(f"validation level {name}: zoom does not apply to tartanair_cameras, give it cameras instead")
                 cfg.dataset.zoom = [float(zoom), float(zoom)]
+            if level_cameras is not None and cfg.dataset.get("cameras", "native") != "native":
+                cfg.dataset.cameras = level_cameras
             out[name if source is None else f"{name}/{source}"] = build_dataset(cfg, split=split)
     return out

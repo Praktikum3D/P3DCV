@@ -89,26 +89,35 @@ class ERayZerPredictor:
         ctx = torch.autocast(device_type=self.device.type, dtype=self.amp_dtype) if self.amp else nullcontext()
         with ctx:
             result = self.model(batch)
-        b, v = batch["image"].shape[:2]
-        fx = result.fxfycxcy.float().reshape(b, v, -1)
-        out: Dict[str, Any] = {
-            "render": result.render.float().clamp(0, 1),
-            "target_idx": result.target_idx,
-            "c2w": result.c2w.float().reshape(b, v, 4, 4),
-            "fxfycxcy": fx[..., :4],
-        }
-        params = torch.zeros(b, 4, device=fx.device)
-        model = self.camera_model
-        if result.get("radial_coeffs") is not None:  # colin-tests KB head
-            model = "kb"
-            params = result.radial_coeffs.float().reshape(b, v, -1)[:, :, :4].mean(1)
-        elif fx.shape[-1] >= 5 and model in ("ucm", "eucm"):  # alex-developer (E)UCM head
-            params[:, 0] = fx[:, :, 4].mean(1)
-            if fx.shape[-1] >= 6:
-                params[:, 1] = fx[:, :, 5].mean(1)
-        out["camera_model"] = model
-        out["camera_params"] = params
-        return out
+        return prediction_from_result(result, batch, self.camera_model)
+
+
+def prediction_from_result(result: Any, batch: Dict[str, Any], camera_model: str = "pinhole") -> Dict[str, Any]:
+    """The predictor dict of an ERayZer forward result, for any branch's camera head.
+
+    Also what training-time validation hands to `evaluation.group_test.score_batch`, so validation
+    and the group test compute the same numbers.
+    """
+    b, v = batch["image"].shape[:2]
+    fx = result.fxfycxcy.float().reshape(b, v, -1)
+    out: Dict[str, Any] = {
+        "render": result.render.float().clamp(0, 1),
+        "target_idx": result.target_idx,
+        "c2w": result.c2w.float().reshape(b, v, 4, 4),
+        "fxfycxcy": fx[..., :4],
+    }
+    params = torch.zeros(b, 4, device=fx.device)
+    model = camera_model
+    if result.get("radial_coeffs") is not None:  # colin-tests KB head
+        model = "kb"
+        params = result.radial_coeffs.float().reshape(b, v, -1)[:, :, :4].mean(1)
+    elif fx.shape[-1] >= 5 and model in ("ucm", "eucm"):  # alex-developer (E)UCM head
+        params[:, 0] = fx[:, :, 4].mean(1)
+        if fx.shape[-1] >= 6:
+            params[:, 1] = fx[:, :, 5].mean(1)
+    out["camera_model"] = model
+    out["camera_params"] = params
+    return out
 
 
 def load_predictor(spec: str, **kwargs: Any) -> Predictor:

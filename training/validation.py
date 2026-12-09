@@ -11,6 +11,11 @@ and runs are comparable. Per level it reports, averaged over the samples:
 * ray_err_deg, fov_err_deg, theta_e_deg, theta_e_gt_deg: camera metrics
   (erayzer_core/model/camera_metrics.py, kb mode and pinhole mode).
 
+[P3DCV-GROUP] With the group loader (dataset tartanair_cameras / dl3dv_cameras) the numbers come
+from evaluation.group_test.score_batch, i.e. erayzer_core/utils/metrics.py, the same code as the
+group test: psnr / ssim on data_mask, fov_err_deg, ray_err_deg, RPA, AUC@30, plus per true camera
+model under val_by_model/<level>/<model>/<metric>. Older datasets keep the metrics below.
+
 Runs on rank 0 only, on the unwrapped model, in eval mode, without gradients,
 with the fixed (not random) input / target split.
 """
@@ -28,6 +33,9 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from erayzer_core.model.camera_metrics import camera_metrics
+from evaluation.adapters import prediction_from_result  # [P3DCV-GROUP]
+from evaluation.group_test import score_batch  # [P3DCV-GROUP]
+from training.camera_dataset import CameraTartanAirDataset  # [P3DCV-GROUP]
 from erayzer_core.utils.camera_eval import evaluate_camera_pose_metrics
 
 
@@ -123,8 +131,13 @@ def run_validation(
     try:
         for level, dataset in val_sets.items():
             n = min(len(dataset), max_samples)
+            indices = list(range(n))
+            if isinstance(dataset, CameraTartanAirDataset):
+                # [P3DCV-GROUP] spread over the whole val split: its samples come trajectory by
+                # trajectory, so the first n would all be from the first environment
+                indices = sorted({int(round(x)) for x in np.linspace(0, len(dataset) - 1, n)})
             loader = DataLoader(
-                Subset(dataset, list(range(n))),
+                Subset(dataset, indices),
                 batch_size=int(validation.get("batch_size", 1)),
                 shuffle=False,
                 num_workers=int(validation.get("num_workers", 2)),
@@ -141,6 +154,25 @@ def run_validation(
                 with ctx:
                     result = module(batch, iter=step)
                     loss = loss_fn(result, batch, step) if loss_fn is not None else None
+                if "camera_model" in batch:
+                    # [P3DCV-GROUP] group loader: the team's metrics, exactly as the group test
+                    # computes them (masked psnr / ssim, fov / ray error, RPA, AUC@30)
+                    group_rows = score_batch(
+                        batch, prediction_from_result(result, batch, "pinhole"),
+                        ray_grid=int(validation.get("ray_grid", 64)), with_lpips=False,
+                    )
+                    for i, row in enumerate(group_rows):
+                        keep = {k: float(v) for k, v in row.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+                        if loss is not None:
+                            keep["loss"] = float(loss.loss)
+                        if result.get("theta_e") is not None:
+                            keep["theta_e_deg"] = math.degrees(float(result.theta_e[i]))
+                        keep["theta_e_gt_deg"] = float(row["fov_gt_deg"]) / 2.0
+                        keep["_gt_model"] = row["gt_model"]
+                        rows.append(keep)
+                    if batch_idx == 0:
+                        out["_images"][level] = _bright_grid(result, batch)
+                    continue
                 img = _image_metrics(result, batch)
                 cams = camera_metrics(result, batch, config.model.target_image)
                 for i in range(batch["image"].shape[0]):
@@ -158,11 +190,19 @@ def run_validation(
                     rows.append(row)
                 if batch_idx == 0:
                     out["_images"][level] = _bright_grid(result, batch)
-            for key in sorted({k for r in rows for k in r}):
+            for key in sorted({k for r in rows for k in r if not k.startswith("_")}):
                 values = [r[key] for r in rows if key in r and math.isfinite(r[key])]
                 if values:
                     out[f"val/{level}/{key}"] = float(np.mean(values))
             out[f"val/{level}/num_samples"] = len(rows)
+            # [P3DCV-GROUP] the same means per true camera model (W&B: val_by_model/<level>/<model>/...)
+            for model in sorted({r["_gt_model"] for r in rows if "_gt_model" in r}):
+                sel = [r for r in rows if r.get("_gt_model") == model]
+                for key in ("psnr", "ssim", "fov_err_deg", "ray_err_deg", "RPA@5", "AUC@30"):
+                    values = [r[key] for r in sel if key in r and math.isfinite(r[key])]
+                    if values:
+                        out[f"val_by_model/{level}/{model}/{key}"] = float(np.mean(values))
+                out[f"val_by_model/{level}/{model}/num_samples"] = len(sel)
     finally:
         if old_random_index is not None:
             module.random_index = old_random_index

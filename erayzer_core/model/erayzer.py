@@ -722,13 +722,18 @@ class ERayZer(nn.Module):
     def _pixel_valid_mask(self, data, image_data_all, v_all):
         """Valid-pixel mask [b, v_all, 1, h, w] bool, or None if every pixel is valid.
 
-        Taken from data["mask"] ([b, v, 1, h, w], True = valid) if the dataset
-        provides one, else computed from the images when
+        Taken from data["mask"] ([b, v, 1, h, w], True = valid) or data["data_mask"]
+        (group loader) if the dataset provides one, else computed from the images when
         config.model.black_border_mask.enabled (black pixels connected to the
         image border are invalid, see utils/image_mask.py).
         """
-        if data.get("mask") is not None:
-            mask = data["mask"].to(device=image_data_all.device, dtype=torch.bool)
+        # [P3DCV-GROUP] the group loader's data_mask (float, 1 = the camera images the scene)
+        # is the same thing; "mask" still wins for datasets that set it.
+        given = data.get("mask")
+        if given is None and data.get("data_mask") is not None:
+            given = data["data_mask"] > 0.5
+        if given is not None:
+            mask = given.to(device=image_data_all.device, dtype=torch.bool)
             if mask.shape[1] < v_all:  # padded views repeat the last one
                 mask = torch.cat([mask, mask[:, -1:].expand(-1, v_all - mask.shape[1], -1, -1, -1)], dim=1)
         elif self.black_border_mask:

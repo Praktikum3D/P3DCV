@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 import erayzer_core  # noqa: F401  # registers model.* and utils.* aliases
 from erayzer_core.losses import PerceptualLoss
+from training.cameras import MODEL_NAMES  # [P3DCV-GROUP]
 from training.datasets import build_dataset as build_config_dataset
 from training.datasets import build_validation_datasets  # [P3DCV-CURRICULUM]
 from training.validation import format_validation, run_validation  # [P3DCV-CURRICULUM]
@@ -388,11 +389,14 @@ def format_camera_log(result: edict, batch: Dict[str, torch.Tensor], metrics: ed
         f"camera: {summary(everything)} "
         f"cam_mono={float(metrics.cam_mono):.6f} cam_prior={float(metrics.cam_prior):.6f}"
     )
-    family = batch.get("camera_family")
+    # [P3DCV-GROUP] per true camera model when the group loader gives it, else per family
+    family, names = batch.get("camera_model"), MODEL_NAMES
+    if not torch.is_tensor(family):
+        family, names = batch.get("camera_family"), {0: "pinhole", 1: "kb"}
     if torch.is_tensor(family):
         family = family.reshape(family.shape[0], -1)[:, 0].to(result.theta_e.device)
         for fam in sorted(set(family.tolist())):
-            name = {0: "pinhole", 1: "kb"}.get(int(fam), str(fam))
+            name = names.get(int(fam), str(fam))
             line += f" | {name}: {summary(family == fam)}"
     return line
 

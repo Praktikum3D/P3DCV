@@ -194,7 +194,13 @@ class CameraTartanAirDataset(TartanAirDataset):
         window, variant = divmod(rest, self.sampler.multiplicity)
         return traj_idx, window, variant
 
-    def _eval_views(self, num_frames: int, window: int) -> List[int]:
+    def _train_views(self, num_frames: int, traj_idx: int) -> List[int]:
+        """Frames of a training sample. Hook for loaders whose selector needs the trajectory
+        (e.g. an angle based curriculum); the default is TartanAirDataset's selector."""
+        return self._select_views(num_frames)
+
+    def _eval_views(self, num_frames: int, window: int, traj_idx: int = 0) -> List[int]:
+        """Frames of a deterministic (val / test) sample: window `window` of the trajectory."""
         dist = self.eval_frame_dist
         if dist is None:
             dist = int(self.view_selector.get("max_frame_dist", self.view_selector.get("min_frame_dist", 48)))
@@ -242,7 +248,7 @@ class CameraTartanAirDataset(TartanAirDataset):
         if self.deterministic:
             traj_idx, window, variant = self._eval_location(index)
             record = self.trajectories[traj_idx]
-            indices = self._eval_views(len(record.frame_entries), window)
+            indices = self._eval_views(len(record.frame_entries), window, traj_idx)
             if len(indices) < self.num_views:
                 raise RuntimeError(f"{record.name} has fewer than {self.num_views} frames")
             camera = self.sampler.camera(traj_idx * self.windows_per_trajectory + window, variant)
@@ -251,7 +257,7 @@ class CameraTartanAirDataset(TartanAirDataset):
         for attempt in range(self.max_resample_tries):
             traj_idx = index % len(self.trajectories) if attempt == 0 else int(np.random.randint(len(self.trajectories)))
             record = self.trajectories[traj_idx]
-            indices = self._select_views(len(record.frame_entries))
+            indices = self._train_views(len(record.frame_entries), traj_idx)
             if len(indices) < self.num_views:
                 continue
             return self._sample(traj_idx, record, indices, self.sampler.camera(index), "train")

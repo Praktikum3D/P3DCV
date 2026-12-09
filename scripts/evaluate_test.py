@@ -42,12 +42,18 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import erayzer_core  # noqa: E402,F401
-from erayzer_core.model.camera_metrics import camera_metrics  # noqa: E402
-from erayzer_core.utils.camera_eval import evaluate_camera_pose_metrics  # noqa: E402
+from evaluation.adapters import prediction_from_result  # noqa: E402  [P3DCV-GROUP]
+from evaluation.group_test import score_batch  # noqa: E402  [P3DCV-GROUP]
 from train import _to_edict, apply_freeze, build_model, load_config  # noqa: E402,F401
-from training.validation import _image_metrics  # noqa: E402
+from training.camera_dataset import camera_data_mask  # noqa: E402  [P3DCV-GROUP]
+from training.cameras import Camera, camera_fields  # noqa: E402  [P3DCV-GROUP]
 
-METRICS = ["psnr", "ssim", "mse", "RPA@5", "RPA@15", "RPA@30", "ray_err_deg", "fov_err_deg", "theta_e_deg", "theta_e_gt_deg"]
+# [P3DCV-GROUP] every number comes from erayzer_core/utils/metrics.py through
+# evaluation.group_test.score_batch, as in the group test. For the group test split itself
+# use `python -m evaluation.group_test` (slurm/group_test.sh); this script stays for the
+# exported test_set_v1 and the notebook.
+METRICS = ["psnr", "ssim", "psnr_full", "ssim_full", "RPA@5", "RPA@15", "RPA@30", "AUC@30",
+           "ray_err_deg", "fov_err_deg", "theta_e_deg", "theta_e_gt_deg"]
 TABLE_METRICS = [("psnr", "PSNR (dB, higher is better)", "{:.2f}"), ("ssim", "SSIM (higher is better)", "{:.3f}"),
                  ("RPA@15", "RPA@15 (higher is better)", "{:.3f}"),
                  ("fov_err_deg", "FOV error (deg, lower is better)", "{:.1f}"),
@@ -75,12 +81,24 @@ def load_batch(test_dir: str, folder: str) -> Dict:
     files = sorted(f for f in os.listdir(path) if f.startswith("view_") and f.endswith(".png"))
     images = [torch.from_numpy(np.asarray(Image.open(os.path.join(path, f)).convert("RGB"), dtype=np.float32) / 255.0)
               .permute(2, 0, 1) for f in files]
+    image = torch.stack(images)
+    # [P3DCV-GROUP] the true camera as group batch fields: the test set's fisheye is the
+    # equidistant lcam_fish (k = 0), its pinholes lcam_front and DL3DV
+    fx = float(meta["fxfycxcy"][0][0])
+    model = "fisheye" if int(meta["camera_family"]) == 1 else "pinhole"
+    camera = Camera.from_focal(model, fx)
+    fields = camera_fields(camera, image.shape[0])
+    mask = camera_data_mask(camera, image.shape[-1], 195.0 if model == "fisheye" else None)
     return {
-        "image": torch.stack(images)[None],
+        "image": image[None],
         "fxfycxcy": torch.tensor(meta["fxfycxcy"], dtype=torch.float32)[None],
         "c2w": torch.tensor(meta["c2w"], dtype=torch.float32)[None],
         "gt_radial_coeffs": torch.tensor(meta["gt_radial_coeffs"], dtype=torch.float32)[None],
         "camera_family": torch.tensor([meta["camera_family"]]),
+        "camera_model": fields["camera_model"][None],
+        "camera_params": fields["camera_params"][None],
+        "camera_fov_deg": fields["camera_fov_deg"][None],
+        "data_mask": mask[None].expand(image.shape[0], -1, -1, -1)[None].contiguous(),
         "num_real_views": len(files),
     }
 
@@ -131,13 +149,11 @@ def evaluate_run(name, config, samples, test_dir, out_dir, n_images, device, amp
             result = model(batch, iter=10**9)
         row = {"run": name, "set": sample["set"], "folder": sample["folder"], "scene": sample["scene"],
                "camera_family": int(sample["camera_family"])}
-        row.update({key: float(v[0]) for key, v in _image_metrics(result, batch).items()})
-        if result.get("c2w") is not None:
-            row.update({key: float(v) for key, v in evaluate_camera_pose_metrics(
-                batch["c2w"][0].float(), result.c2w[0].float()).items()})
-        cams = camera_metrics(result, batch, config.model.target_image)[0]
-        for key in ("ray_err_deg", "fov_err_deg", "theta_e_deg", "theta_e_gt_deg"):
-            row[key] = float(cams[key])
+        scored = score_batch(batch, prediction_from_result(result, batch, "pinhole"), ray_grid=128, with_lpips=False)[0]
+        row.update({key: float(v) for key, v in scored.items() if key in METRICS or key == "lpips"})
+        row["theta_e_gt_deg"] = float(scored["fov_gt_deg"]) / 2.0
+        row["theta_e_deg"] = (math.degrees(float(result.theta_e[0])) if result.get("theta_e") is not None
+                              else float(scored["fov_pred_deg"]) / 2.0)
         rows.append(row)
         if shown[sample["set"]] < n_images:
             shown[sample["set"]] += 1

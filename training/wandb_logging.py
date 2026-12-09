@@ -83,7 +83,7 @@ WANDB_KEEP = {
     "camera/pinhole/theta_e_deg", "camera/pinhole/theta_e_abs_err_deg",
     "images/target_top_render_bottom_bright",
 }
-WANDB_KEEP_VAL = {"psnr", "ssim", "RPA@15", "fov_err_deg"}
+WANDB_KEEP_VAL = {"psnr", "ssim", "RPA@15", "fov_err_deg", "ray_err_deg"}  # [P3DCV-GROUP] + ray_err_deg
 
 
 def wandb_filter(log: Dict[str, Any], config: edict) -> Dict[str, Any]:
@@ -94,7 +94,7 @@ def wandb_filter(log: Dict[str, Any], config: edict) -> Dict[str, Any]:
     for key, value in log.items():
         if key in WANDB_KEEP or key.startswith("val_images/") or key.startswith("val/best_"):
             out[key] = value
-        elif key.startswith("val/") and key.rsplit("/", 1)[-1] in WANDB_KEEP_VAL:
+        elif key.startswith(("val/", "val_by_model/")) and key.rsplit("/", 1)[-1] in WANDB_KEEP_VAL:
             out[key] = value
     return out
 
@@ -122,6 +122,9 @@ def _gt_theta_e(batch: Dict[str, torch.Tensor]):
     """Ground-truth theta_e (radians) per sample from the dataset's fxfycxcy and
     camera_family: equidistant fisheye psi = theta -> 0.5 / fx; pinhole
     psi = tan(theta) -> atan(0.5 / fx). fx is normalised by the width."""
+    fov = batch.get("camera_fov_deg")
+    if torch.is_tensor(fov):  # [P3DCV-GROUP] the group loader knows the true field of view
+        return torch.deg2rad(fov.float().reshape(-1)) / 2.0
     fxfycxcy, family = batch.get("fxfycxcy"), batch.get("camera_family")
     if not torch.is_tensor(fxfycxcy) or not torch.is_tensor(family):
         return None
