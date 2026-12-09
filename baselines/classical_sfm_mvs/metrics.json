@@ -1,0 +1,46 @@
+{
+  "trajectory": "P005",
+  "frames_total": 118,
+  "frames_input": 59,
+  "frames_held_out": 59,
+  "sfm": {
+    "registered_images": 59,
+    "sparse_points": 2149,
+    "mean_reprojection_error_px": 0.65,
+    "estimated_focal_px": 321.58,
+    "gt_focal_px": 320.0,
+    "focal_error_pct": 0.49,
+    "sim3_scale_to_metres": 0.4258,
+    "ate_rmse_cm": 3.05,
+    "ate_median_cm": 2.23,
+    "rotation_error_median_deg": 0.237,
+    "rotation_error_max_deg": 0.545,
+    "runtime_s": 7.3
+  },
+  "mvs": {
+    "resolution": 320,
+    "planes": 128,
+    "depth_maps": 57,
+    "pixels_kept_after_consistency_pct": 14.4,
+    "depth_abs_rel_mean": 0.0557,
+    "depth_abs_rel_median": 0.0203,
+    "depth_delta_1.05_pct": 78.6,
+    "depth_delta_1.10_pct": 89.9,
+    "runtime_s": 20.0
+  },
+  "point_cloud": {
+    "voxel_m": 0.01,
+    "dense_points": 556395,
+    "gt_reference_points": 1072144,
+    "accuracy_median_cm": 2.8,
+    "accuracy_within_5cm_pct": 74.4,
+    "completeness_within_5cm_pct": 47.1
+  },
+  "novel_views_held_out": {
+    "num_views_evaluated": 59,
+    "psnr_ours_db": 14.77,
+    "psnr_gt_reference_db": 22.98,
+    "coverage_ours_pct": 47.7
+  },
+  "total_runtime_s": 155.8
+}
