@@ -7,9 +7,9 @@ next to every `scene.json` that keeps only the frames with an image, and
 writes the manifests
 
     manifests/train.txt     scenes used for training
-    manifests/holdout.txt   scenes kept out of training, for evaluation
-    manifests/test.txt      [P3DCV-TEST] with --test N: N further scenes, kept
-                            out of training AND validation (final test set)
+    manifests/holdout.txt   scenes kept out of training, for evaluation (group split: val)
+    manifests/test.txt      with --test N: N further scenes, kept out of training AND
+                            validation (group split: test, see config/splits/group_v1.yaml)
 
 into the unpacked folder. Run it on a copy on the local disk of the node,
 never on the shared data folder. The holdout split is the same on every run
@@ -36,8 +36,8 @@ def main() -> None:
     parser.add_argument("--holdout", type=int, default=20, help="Number of scenes kept out of training")
     parser.add_argument("--seed", type=int, default=0, help="Seed for the holdout split")
     parser.add_argument("--holdout-list", help="Also write the holdout scene ids to this file")
-    # [P3DCV-TEST] drawn from the scenes left after the holdout, so --test does not
-    # change the holdout split of earlier runs
+    # Drawn from the scenes left after the holdout, so --test does not change the holdout split of
+    # earlier runs. Same rule as colin-tests and training/splits.py:dl3dv_split.
     parser.add_argument("--test", type=int, default=0, help="Number of test scenes (not trained, not validated)")
     parser.add_argument("--test-list", help="Also write the test scene ids to this file")
     args = parser.parse_args()
