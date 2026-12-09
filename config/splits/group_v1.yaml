@@ -1,0 +1,32 @@
+# Group split v1: the one train / val / test split of the whole team.
+# Read by training/splits.py; every loader of the group (dataset.split_file) and the shared test
+# (evaluation/group_test.py) use it. Do not edit a released version: copy it to group_v2.yaml.
+#
+# TartanAir is split by ENVIRONMENT. val and test are listed, train is every other environment
+# under the data root. An environment named here but not on disk is skipped with a warning.
+#
+#   test  never trained on and never used for model selection; numbers for slides and report.
+#         The union of the two test sets used so far: Colin's (AmericanDiner, DesertGasStation)
+#         and Alex's untouched holdout (JapaneseAlley, Restaurant).
+#   val   model selection, early stopping, curves in W&B. The two old held out sets: Alex's
+#         (HongKong, Office) and Colin's (ArchVizTinyHouseDay/Night are the same trajectories at
+#         two times of day, so they stay together).
+#
+# Checkpoints trained BEFORE this file existed have seen some of these environments (Alex's
+# train_envs.txt includes AmericanDiner and DesertGasStation; Colin's runs held out only their own
+# val/test environments). The test report has one row per sample with its `environment`, so filter
+# on it to score an old checkpoint only where it is clean. Runs started on this split are clean on
+# all of test.
+name: group_v1
+
+tartanair:
+  val: [HongKong, Office, ArchVizTinyHouseDay, ArchVizTinyHouseNight]
+  test: [AmericanDiner, DesertGasStation, JapaneseAlley, Restaurant]
+
+# DL3DV benchmark (140 scenes of benchmark_fd96.zip): the rule of
+# `scripts/prepare_dl3dv_train.py --holdout 20 --test 20 --seed 0`, i.e. the split colin-tests
+# already uses (val = holdout.txt, test = test.txt).
+dl3dv:
+  val: 20
+  test: 20
+  seed: 0

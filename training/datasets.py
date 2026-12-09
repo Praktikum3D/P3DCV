@@ -5,6 +5,7 @@ from typing import Any
 from easydict import EasyDict as edict
 from torch.utils.data import Dataset
 
+from training.camera_dataset import CameraTartanAirDataset
 from training.dl3dv_dataset import DL3DVDataset
 from training.tartanair_dataset import TartanAirDataset
 
@@ -89,6 +90,32 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             max_resample_tries=int(training.get("max_resample_tries", 100)),
             data_repeat=int(config.get("data_repeat", 1)),
             is_eval=split == "eval",
+        )
+
+    if dataset_name == "tartanair_cameras":
+        # Group loader (docs/group_benchmark.md): TartanAir through any camera, on the group split.
+        # split "eval" reads dataset.eval_split of the group split file (val unless set).
+        group_split = split if split in ("train", "val", "test") else str(dataset.get("eval_split", "val"))
+        return CameraTartanAirDataset(
+            str(dataset.get("data_path") or _get_tartanair_path(config, "train")),
+            split=group_split,
+            split_file=dataset.get("split_file"),
+            cameras=dataset.get("cameras", "native"),
+            supersample=int(dataset.get("supersample", 2)),
+            windows_per_trajectory=int(dataset.get("windows_per_trajectory", 2)),
+            eval_frame_dist=dataset.get("eval_frame_dist"),
+            seed=int(dataset.get("seed", 0)),
+            source_name=str(dataset.get("source_name", "tartanair")),
+            image_size=int(config.model.image_tokenizer.image_size),
+            patch_size=int(config.model.image_tokenizer.patch_size),
+            num_views=int(training.num_views),
+            num_input_views=int(training.num_input_views),
+            view_selector=dict(training.view_selector),
+            camera_name=dataset.get("camera_name", "lcam_fish"),
+            center_crop=True,
+            random_shuffle=bool(training.get("random_shuffle", False)),
+            max_resample_tries=int(training.get("max_resample_tries", 100)),
+            data_repeat=int(config.get("data_repeat", 1)),
         )
 
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")
