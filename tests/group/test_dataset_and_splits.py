@@ -158,3 +158,16 @@ def test_train_split_still_refuses_held_out_environments(tartanair_root, tmp_pat
 def test_train_split_is_not_deterministic(tartanair_root, split_file) -> None:
     ds = CameraTartanAirDataset(str(tartanair_root), split="train", split_file=split_file, camera_name="lcam_fish", cameras={"mode": "random"}, **KW)
     assert ds.is_eval is False
+
+
+def test_lines_reach_the_batch_and_unknown_cameras_fail(tartanair_root, split_file) -> None:
+    pytest.importorskip("cv2")
+    cameras = {"mode": "list", "list": [{"model": "ucm", "fov_deg": 160, "alpha": 0.62}, {"model": "kb", "fov_deg": 150, "k": [0.05, -0.01, 0, 0]}]}
+    ds = CameraTartanAirDataset(str(tartanair_root), split="test", split_file=split_file, camera_name="lcam_fish", cameras=cameras, windows_per_trajectory=1, detect_lines=True, **KW)
+    ucm = next(i for i in range(len(ds)) if ds._eval_location(i)[2] == 0)
+    s = ds[ucm]
+    assert s["line_pixels"].shape[:2] == (KW["num_views"], ds.line_max_count)
+    assert s["line_count"].shape == (KW["num_views"],)
+    kb = next(i for i in range(len(ds)) if ds._eval_location(i)[2] == 1)
+    with pytest.raises(ValueError, match="detect_lines"):
+        ds[kb]

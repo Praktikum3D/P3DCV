@@ -116,6 +116,7 @@ EXTRA_ARGS=(
     -s model.geer_tile_mode "$GEER_TILE_MODE"
     "$@"
 )
+# CONFIG picks another training config, e.g. config/erayzer_train_group.yaml for the group loader.
 # CAMERA_AUG=1 resamples every sample to its own randomly drawn camera (needs CAMERA=lcam_fish).
 # Unset means the dataset behaves exactly as before.
 if [[ -n "${CAMERA_AUG:-}" ]]; then
@@ -161,6 +162,6 @@ if [[ -n "$WANDB_PROJECT" ]]; then
 fi
 
 in_container bash -c "cd '$REPO_DIR' && torchrun --standalone --nproc_per_node 1 train.py \
-    --config config/erayzer_train_tartanair.yaml $(printf '%q ' "${EXTRA_ARGS[@]}")"
+    --config ${CONFIG:-config/erayzer_train_tartanair.yaml} $(printf '%q ' "${EXTRA_ARGS[@]}")"
 
 prune_checkpoints

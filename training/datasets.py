@@ -130,6 +130,15 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             random_shuffle=bool(training.get("random_shuffle", False)),
             max_resample_tries=int(training.get("max_resample_tries", 100)),
             data_repeat=int(config.get("data_repeat", 1)),
+            detect_lines=bool(dataset.get("detect_lines", False)),
+            line_detector=str(dataset.get("line_detector", "auto")),
+            line_min_length=float(dataset.get("line_min_length", DEFAULT_MIN_LENGTH)),
+            line_max_count=int(dataset.get("line_max_count", DEFAULT_MAX_COUNT)),
+            line_samples=int(dataset.get("line_samples", DEFAULT_NUM_SAMPLES)),
+            line_chain=bool(dataset.get("line_chain", True)),
+            line_detect_native=bool(dataset.get("line_detect_native", True)),
+            line_native_size=int(dataset.get("line_native_size", DEFAULT_LINE_NATIVE_SIZE)),
+            line_cache_dir=dataset.get("line_cache_dir"),
         )
 
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")

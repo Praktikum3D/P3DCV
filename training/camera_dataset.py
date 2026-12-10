@@ -44,7 +44,7 @@ from training.cameras import (
     pixel_rays,
 )
 from training.splits import environment_of, filter_tartanair, load_split_file
-from training.camera_augmentation import fit_ucm_alpha
+from training.camera_augmentation import AugCamera, fit_ucm_alpha
 from training.tartanair_dataset import TartanAirDataset, _TrajectoryRecord, _assert_no_held_out_environments
 
 DEFAULT_SUPERSAMPLE = 2
@@ -248,7 +248,10 @@ class CameraTartanAirDataset(TartanAirDataset):
             image = Image.open(entry).convert("RGB")
         return np.asarray(image, dtype=np.uint8)
 
-    def _views(self, record: _TrajectoryRecord, indices: Sequence[int], camera: Optional[Camera]) -> Tuple[torch.Tensor, torch.Tensor, Camera]:
+    def _views(
+        self, record: _TrajectoryRecord, indices: Sequence[int], camera: Optional[Camera]
+    ) -> Tuple[torch.Tensor, torch.Tensor, Camera, Optional[List[np.ndarray]]]:
+        """Images, data mask and camera of a sample, plus the native source frames when resampled."""
         if camera is None:
             images = [self._load_image_and_intrinsics(record, i)[0] for i in indices]
             stacked = torch.stack(images, dim=0)
@@ -261,12 +264,38 @@ class CameraTartanAirDataset(TartanAirDataset):
             mask = camera_data_mask(camera, size, source_fov, self.supersample)
             if self.source_is_fisheye:
                 stacked = stacked * mask
-            return stacked, mask[None].expand(len(indices), 1, size, size).contiguous(), camera
+            return stacked, mask[None].expand(len(indices), 1, size, size).contiguous(), camera, None
         frames = [self._native_frame(record, i) for i in indices]
         images, mask = remap_equidistant(
             frames, camera, self.image_size, source_fov_deg=TARTANAIR_FISHEYE_FOV_DEG, supersample=self.supersample
         )
-        return images, mask, camera
+        return images, mask, camera, frames
+
+    def _lines(
+        self,
+        images: torch.Tensor,
+        mask: torch.Tensor,
+        frames: Optional[List[np.ndarray]],
+        camera: Camera,
+        record: _TrajectoryRecord,
+        indices: Sequence[int],
+    ) -> Dict[str, torch.Tensor]:
+        """`line_pixels` and `line_count` for the line loss of alex-developer (dataset.detect_lines).
+
+        The detection of the base loader needs the camera as an AugCamera, which knows pinhole, the
+        equidistant fisheye and UCM. Other cameras fail here rather than in the collate, where samples
+        with and without lines could not be stacked.
+        """
+        if not self.detect_lines:
+            return {}
+        if camera.model == "eucm" and camera.beta is not None and abs(float(camera.beta) - 1.0) < 1e-9:
+            aug = AugCamera("ucm", float(camera.fov_deg), float(camera.alpha))
+        elif camera.model in ("pinhole", "fisheye", "ucm"):
+            aug = AugCamera(camera.model, float(camera.fov_deg), float(camera.alpha) if camera.model == "ucm" else None)
+        else:
+            raise ValueError(f"dataset.detect_lines supports pinhole, fisheye and ucm cameras, got {camera.model}")
+        native = frames if (self.line_detect_native and self.source_is_fisheye) else None
+        return self._detect_lines(images, mask, native, aug, record, indices)
 
     def __getitem__(self, index: int) -> Dict[str, Any]:
         if self.deterministic:
@@ -289,7 +318,7 @@ class CameraTartanAirDataset(TartanAirDataset):
 
     def _sample(self, traj_idx: int, record: _TrajectoryRecord, indices: Sequence[int], camera: Optional[Camera], tag: str) -> Dict[str, Any]:
         poses = self._load_poses(traj_idx)
-        images, mask, camera = self._views(record, indices, camera)
+        images, mask, camera, frames = self._views(record, indices, camera)
         image_indices = torch.tensor(list(indices), dtype=torch.long).unsqueeze(-1)
         environment = environment_of(_record_location(record))
         trajectory = _trajectory_name(record)
@@ -300,6 +329,7 @@ class CameraTartanAirDataset(TartanAirDataset):
             "data_mask": mask,
             **camera_fields(camera, len(indices)),
             **_aug_fields(camera),
+            **self._lines(images, mask, frames, camera, record, indices),
             "sample_id": f"{self.source_name}/{environment}/{trajectory}/{tag}/{camera.camera_id}",
             "source": self.source_name,
             "environment": environment,
