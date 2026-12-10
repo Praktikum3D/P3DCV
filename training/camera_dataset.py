@@ -44,7 +44,8 @@ from training.cameras import (
     pixel_rays,
 )
 from training.splits import environment_of, filter_tartanair, load_split_file
-from training.tartanair_dataset import TartanAirDataset, _TrajectoryRecord
+from training.camera_augmentation import fit_ucm_alpha
+from training.tartanair_dataset import TartanAirDataset, _TrajectoryRecord, _assert_no_held_out_environments
 
 DEFAULT_SUPERSAMPLE = 2
 """Render at twice the output size and average down, as alex-developer's camera augmentation does."""
@@ -127,6 +128,28 @@ def remap_equidistant(
     return torch.stack(images, dim=0), mask.expand(v, 1, size, size).contiguous()
 
 
+def _aug_fields(camera: Camera) -> Dict[str, torch.Tensor]:
+    """The `aug_*` fields that train.py on alex-developer scores the camera heads with (wandb only).
+
+    alpha is the UCM alpha that describes the camera: 0 for pinhole, exact for UCM, a least squares
+    fit for the equidistant fisheye, NaN where no single UCM alpha is defined (EUCM with beta != 1,
+    KB), which train.py skips. The codes 0, 1, 2 agree with training/camera_augmentation.py.
+    """
+    if camera.model == "pinhole":
+        alpha = 0.0
+    elif camera.model == "ucm" or (camera.model == "eucm" and abs(float(camera.beta) - 1.0) < 1e-9):
+        alpha = float(camera.alpha)
+    elif camera.model == "fisheye":
+        alpha = float(fit_ucm_alpha(float(camera.fov_deg)))
+    else:
+        alpha = float("nan")
+    return {
+        "aug_fov_true": torch.tensor(float(camera.fov_deg), dtype=torch.float32),
+        "aug_alpha_true": torch.tensor(alpha, dtype=torch.float32),
+        "aug_model": torch.tensor(camera.code, dtype=torch.long),
+    }
+
+
 # --- TartanAir ---------------------------------------------------------------------------------
 
 
@@ -149,11 +172,18 @@ class CameraTartanAirDataset(TartanAirDataset):
     ) -> None:
         self.split = str(split)
         deterministic = self.split in ("val", "test")
-        kwargs["is_eval"] = deterministic or bool(kwargs.get("is_eval", False))
+        is_eval = deterministic or bool(kwargs.get("is_eval", False))
+        # The base class refuses held out environments anywhere under the data root before this class
+        # gets to apply the group split, so it is built in eval mode and the guard runs below on the
+        # trajectories the split keeps for training.
+        kwargs["is_eval"] = True
         super().__init__(dataset_path, **kwargs)
+        self.is_eval = is_eval
 
         self.split_def = load_split_file(split_file)
         self.trajectories = filter_tartanair(self.trajectories, self.split, self.split_def, _record_location)
+        if self.split == "train":
+            _assert_no_held_out_environments(self.trajectories, self.dataset_path)
         found = {environment_of(_record_location(r)) for r in self.trajectories}
         missing = [e for e in self.split_def["tartanair"].get(self.split, []) if e not in found]
         if missing and self.split != "train":
@@ -269,6 +299,7 @@ class CameraTartanAirDataset(TartanAirDataset):
             "index": torch.cat([image_indices, torch.full_like(image_indices, traj_idx)], dim=-1),
             "data_mask": mask,
             **camera_fields(camera, len(indices)),
+            **_aug_fields(camera),
             "sample_id": f"{self.source_name}/{environment}/{trajectory}/{tag}/{camera.camera_id}",
             "source": self.source_name,
             "environment": environment,

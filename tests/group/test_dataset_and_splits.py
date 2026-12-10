@@ -128,3 +128,33 @@ def test_training_through_build_dataset(tartanair_root, split_file) -> None:
     assert {environment_of(r.archive_path) for r in train.trajectories} == {"RetroOffice", "Kitchen"}
     evaluation = build_dataset(config, split="eval")
     assert evaluation.split == "val"
+
+
+# --- alex-developer integration -------------------------------------------------------------------
+
+
+def test_samples_carry_the_aug_fields_train_py_scores(tartanair_root, split_file) -> None:
+    cameras = {"mode": "list", "list": [{"model": "pinhole", "fov_deg": 90}, {"model": "ucm", "fov_deg": 160, "alpha": 0.62}, {"model": "fisheye", "fov_deg": 195}]}
+    ds = CameraTartanAirDataset(str(tartanair_root), split="test", split_file=split_file, camera_name="lcam_fish", cameras=cameras, windows_per_trajectory=1, **KW)
+    seen = {}
+    for i in range(len(ds)):
+        s = ds[i]
+        seen[int(s["aug_model"])] = (float(s["aug_fov_true"]), float(s["aug_alpha_true"]))
+        assert int(s["aug_model"]) == int(s["camera_model"])
+        assert float(s["aug_fov_true"]) == pytest.approx(float(s["camera_fov_deg"]))
+    assert seen[0] == (pytest.approx(90.0), 0.0)
+    assert seen[2] == (pytest.approx(160.0), pytest.approx(0.62))
+    assert 0.5 < seen[1][1] < 0.75  # UCM fit of the 195 degree equidistant fisheye, about 0.62
+
+
+def test_train_split_still_refuses_held_out_environments(tartanair_root, tmp_path) -> None:
+    # A split file that does not hold HongKong back: the guard of tartanair_dataset.py must still fire.
+    leaky = tmp_path / "leaky.yaml"
+    leaky.write_text("name: leaky\ntartanair:\n  val: [Kitchen]\n  test: [AmericanDiner]\ndl3dv: {val: 3, test: 2, seed: 0}\n")
+    with pytest.raises(ValueError, match="held out"):
+        CameraTartanAirDataset(str(tartanair_root), split="train", split_file=str(leaky), camera_name="lcam_fish", cameras={"mode": "random"}, **KW)
+
+
+def test_train_split_is_not_deterministic(tartanair_root, split_file) -> None:
+    ds = CameraTartanAirDataset(str(tartanair_root), split="train", split_file=split_file, camera_name="lcam_fish", cameras={"mode": "random"}, **KW)
+    assert ds.is_eval is False
