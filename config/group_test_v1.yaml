@@ -1,0 +1,66 @@
+# Group test protocol v1: what every model of the team is scored on. Read by evaluation/group_test.py.
+# Do not edit a released version (results would stop being comparable): copy it to v2.
+#
+# Every TartanAir test trajectory gives `windows_per_trajectory` fixed windows of `num_views`
+# frames spread over `frame_dist` frames, and every window is seen through EVERY test camera
+# (mode: product), so per camera numbers are on the same frames. Inputs and targets are pinned by
+# the predictor (ERayZer: inputs 0 2 4 6 9, targets 1 3 5 7 8).
+benchmark:
+  name: group_test_v1
+  split_file: config/splits/group_v1.yaml
+  split: test
+  seed: 0
+  image_size: 256
+  patch_size: 16
+  num_views: 10
+  num_input_views: 5
+  windows_per_trajectory: 2
+  frame_dist: 48
+  ray_grid: 128
+
+  sources:
+    # The 195 degree lcam_fish frames resampled to known cameras (exact by construction).
+    tartanair:
+      type: tartanair
+      data_path: /mnt/projects/p3dcv/anycam/data/tartanair
+      camera_name: lcam_fish
+      supersample: 2
+      cameras:
+        mode: product
+        list:
+          # Alex's 15 benchmark cameras (scripts/camera_benchmark.py on alex-developer) ...
+          - {model: pinhole, fov_deg: 60}
+          - {model: pinhole, fov_deg: 90}
+          - {model: pinhole, fov_deg: 120}
+          - {model: fisheye, fov_deg: 120}
+          - {model: fisheye, fov_deg: 150}
+          - {model: fisheye, fov_deg: 195}
+          - {model: ucm, fov_deg: 130, alpha: 0.4}
+          - {model: ucm, fov_deg: 130, alpha: 0.62}
+          - {model: ucm, fov_deg: 130, alpha: 0.8}
+          - {model: ucm, fov_deg: 160, alpha: 0.4}
+          - {model: ucm, fov_deg: 160, alpha: 0.62}
+          - {model: ucm, fov_deg: 160, alpha: 0.8}
+          - {model: ucm, fov_deg: 190, alpha: 0.4}
+          - {model: ucm, fov_deg: 190, alpha: 0.62}
+          - {model: ucm, fov_deg: 190, alpha: 0.8}
+          # ... plus KB and EUCM lenses that neither head is a special case of.
+          - {model: kb, fov_deg: 150, k: [0.05, -0.01, 0.0, 0.0]}
+          - {model: kb, fov_deg: 180, k: [-0.03, 0.002, 0.0, 0.0]}
+          - {model: eucm, fov_deg: 160, alpha: 0.6, beta: 0.7}
+          - {model: eucm, fov_deg: 180, alpha: 0.6, beta: 1.5}
+    # The real lcam_front pinhole frames (90 degrees), not resampled.
+    tartanair_front:
+      type: tartanair
+      data_path: /mnt/projects/p3dcv/anycam/data/tartanair
+      camera_name: lcam_front
+      cameras: native
+    # Real pinhole images. test_manifest / val_manifest are manifests/test.txt and holdout.txt
+    # written by scripts/prepare_dl3dv_train.py --holdout 20 --test 20 (see docs/group_benchmark.md);
+    # their scene_train.json files have exactly the 10 frames with an image, all of which are used.
+    # The source is skipped while the manifest is unset or missing.
+    dl3dv:
+      type: dl3dv
+      test_manifest: ""
+      val_manifest: ""
+      view_selector: {type: random}

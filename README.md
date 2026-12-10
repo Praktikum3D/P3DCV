@@ -29,6 +29,7 @@ two more in parallel. All logs go to `~/runs`.
 | [docs/evaluation.md](docs/evaluation.md) | Reproducing the numbers of the paper |
 | [docs/training.md](docs/training.md) | Pretrained weights and what training needs |
 | [docs/viewer.md](docs/viewer.md) | The interactive 3DGEER viewer in the browser |
+| [docs/group_benchmark.md](docs/group_benchmark.md) | Shared loader for every camera type, the group split, metrics and test |
 
 ## Layout
 
@@ -38,7 +39,8 @@ two more in parallel. All logs go to `~/runs`.
 | `scripts/` | Python entry points and the E-RayZer launch scripts |
 | `docker/` | Definition of the container image |
 | `erayzer_core/` | Model, losses, camera utilities and renderer |
-| `training/` | Data loading, so far only for DL3DV |
+| `training/` | Data loading: DL3DV, TartanAir, and the group loader for every camera type |
+| `evaluation/` | The group test: one report per model, filterable by camera type |
 | `app_core/` | Inference wrapper used by `scripts/infer.py` and the demo |
 | `config/` | Model and run configurations |
 | `train.py`, `evaluate.py`, `gradio_app.py` | Entry points |
