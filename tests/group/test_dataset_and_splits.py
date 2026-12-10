@@ -134,7 +134,7 @@ def test_training_through_build_dataset(tartanair_root, split_file) -> None:
 
 
 def test_samples_carry_the_aug_fields_train_py_scores(tartanair_root, split_file) -> None:
-    cameras = {"mode": "list", "list": [{"model": "pinhole", "fov_deg": 90}, {"model": "ucm", "fov_deg": 160, "alpha": 0.62}, {"model": "fisheye", "fov_deg": 195}]}
+    cameras = {"mode": "product", "list": [{"model": "pinhole", "fov_deg": 90}, {"model": "ucm", "fov_deg": 160, "alpha": 0.62}, {"model": "fisheye", "fov_deg": 195}]}
     ds = CameraTartanAirDataset(str(tartanair_root), split="test", split_file=split_file, camera_name="lcam_fish", cameras=cameras, windows_per_trajectory=1, **KW)
     seen = {}
     for i in range(len(ds)):
@@ -162,7 +162,7 @@ def test_train_split_is_not_deterministic(tartanair_root, split_file) -> None:
 
 def test_lines_reach_the_batch_and_unknown_cameras_fail(tartanair_root, split_file) -> None:
     pytest.importorskip("cv2")
-    cameras = {"mode": "list", "list": [{"model": "ucm", "fov_deg": 160, "alpha": 0.62}, {"model": "kb", "fov_deg": 150, "k": [0.05, -0.01, 0, 0]}]}
+    cameras = {"mode": "product", "list": [{"model": "ucm", "fov_deg": 160, "alpha": 0.62}, {"model": "kb", "fov_deg": 150, "k": [0.05, -0.01, 0, 0]}]}
     ds = CameraTartanAirDataset(str(tartanair_root), split="test", split_file=split_file, camera_name="lcam_fish", cameras=cameras, windows_per_trajectory=1, detect_lines=True, **KW)
     ucm = next(i for i in range(len(ds)) if ds._eval_location(i)[2] == 0)
     s = ds[ucm]
