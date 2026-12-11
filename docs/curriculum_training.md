@@ -117,3 +117,22 @@ The notebook opens any test sample with `TEST_SCENE = "<folder>"`
 Since the curriculum run started before this split, it has trained on
 AmericanDiner and DesertGasStation: its test numbers on TartanAir are not
 clean. Runs started from now on are.
+
+## Progressive cameras on the group loader
+
+`config/erayzer_train_kb_group_progressive.yaml` is `erayzer_train_kb_group_full.yaml` (nothing
+frozen, group split, same lr and `camera_schedule`) with a camera curriculum. Changed code is
+marked `[P3DCV-CAMCURRICULUM]` (`training/curriculum_camera_dataset.py`): a stage of
+`training.curriculum.stages` may set `cameras` (same spec as `dataset.cameras`), which the
+resampled `lcam_fish` source draws its training cameras from from that step on. Native sources
+(`lcam_front`), DL3DV and the val / test sets are not affected; `mix_weights` sets the source mix.
+
+| from step | cameras of the fish source | mix fish / front / dl3dv |
+| --- | --- | --- |
+| 0 | equidistant only, FOV 170-195 | 1.0 / 0 / 0 |
+| 2000 | equidistant 150-195 (80%), mild KB and UCM (10% each) | 0.9 / 0.1 / 0 |
+| 4000 | wider ranges, + pinhole 80-110 (5%) | 0.75 / 0.15 / 0.1 |
+| 6000 | almost the full ranges | 0.6 / 0.18 / 0.22 |
+| 8000 | the full mix of the base config | 0.5 / 0.2 / 0.3 |
+
+The view windows are not scheduled (9-45 frames, at most 60 degrees, from step 0).
