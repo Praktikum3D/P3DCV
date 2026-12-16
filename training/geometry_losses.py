@@ -22,7 +22,17 @@ predicted poses give two world rays L_a = (o_a, d_a) and L_b = (o_b, d_b), Plüc
    scale free and bounded. It ties depth, pose and camera together (gradient into all three).
    When b is the input view instead, the roles swap; when both are, both terms are used.
 
-Both residuals are sines in [0, 1] and go through a robust function (Cauchy, scale c per term:
+3. Line distance (``line_distance``, v2)
+   Smallest distance between the two lines over the baseline, |t . (d_a x d_b)| / |d_a x d_b|.
+   kb-plucker (v1, terms 1 and 2) showed that angular residuals reward a narrow camera: every
+   angle between rays shrinks with the field of view, so the camera stayed at its prior. This
+   term has no such factor. Pairs whose rays are closer than ``min_ray_angle_sin`` are dropped.
+
+4. Reprojection in pixels (``reprojection``, v2, the recommended term): see the code. Match noise
+   is in pixels, so only a pixel residual keeps its minimum at the true camera; the angular ones
+   (1-3) are biased towards a narrow camera, and 3 is ill-conditioned for small parallax.
+
+Residuals 1 and 2 are sines in [0, 1] and go through a robust function (Cauchy, scale c per term:
 the epipolar sine is much smaller than the reprojection sine for the same camera error) so that
 wrong SIFT matches stop pulling, and are weighted by the matcher confidence. Pairs with a tiny
 baseline (no epipolar geometry) are dropped. Everything runs in float32 without autocast.
@@ -30,6 +40,7 @@ baseline (no epipolar geometry) are dropped. Everything runs in float32 without 
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -80,6 +91,33 @@ def rays_at_pixels(
     return o, d, valid
 
 
+def project_to_pixels(
+    X: torch.Tensor, c2w: torch.Tensor, fxfycxcy: torch.Tensor, radial_coeffs: Optional[torch.Tensor],
+    width: int, height: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """World points X [B, N, 3] -> pixels [B, N, 2] with the same camera model as rays_at_pixels
+    (KB: psi(theta) = theta (1 + k1 theta^2 + ...), pinhole: x / z), and a validity mask [B, N]
+    (in front for pinhole, theta below ~pi for KB). Differentiable in X, pose and camera."""
+    R = c2w[:, :3, :3]
+    Xc = torch.einsum("bji,bnj->bni", R, X - c2w[:, None, :3, 3])        # R^T (X - o)
+    x, y, z = Xc.unbind(-1)
+    if radial_coeffs is None:
+        valid = z > 1e-4
+        zs = z.clamp_min(1e-4)
+        mx, my = x / zs, y / zs
+    else:
+        r = torch.sqrt(x * x + y * y + 1e-12)
+        theta = torch.atan2(r, z)
+        th2 = theta * theta
+        k = radial_coeffs[:, None, :]
+        psi = theta * (1 + th2 * (k[..., 0] + th2 * (k[..., 1] + th2 * (k[..., 2] + th2 * k[..., 3]))))
+        mx, my = psi * x / r, psi * y / r
+        valid = theta < 0.98 * math.pi
+    u = mx * fxfycxcy[:, 0:1] * width + fxfycxcy[:, 2:3] * width
+    v = my * fxfycxcy[:, 1:2] * height + fxfycxcy[:, 3:4] * height
+    return torch.stack([u, v], dim=-1), valid
+
+
 def robust(r: torch.Tensor, c: float) -> torch.Tensor:
     """Cauchy, c / 2 * log(1 + (r / c)^2): ~ r^2 / (2c) for small r, only logarithmic growth for
     outliers (wrong matches). c <= 0: plain r."""
@@ -109,7 +147,7 @@ def plucker_losses(
     b, v = c2w_all.shape[:2]
     device = c2w_all.device
     zero = torch.zeros((), device=device)
-    out = {"plucker_reciprocal": zero, "ray_distance": zero, "corr_count": zero}
+    out = {"plucker_reciprocal": zero, "ray_distance": zero, "line_distance": zero, "reprojection": zero, "corr_count": zero}
     if "corr_uv" not in batch:
         return out
     pairs = batch["corr_pairs"].to(device).long()        # [b, P, 2]
@@ -149,16 +187,32 @@ def plucker_losses(
     c_rec = float((cfg.get("plucker_reciprocal", None) or {}).get("robust_c", c_default))
     c_dist = float((cfg.get("ray_distance", None) or {}).get("robust_c", c_default))
 
-    # 1. reciprocal product / baseline = |t . (d_a x d_b)|
-    r_rec = (t * torch.cross(d_a, d_b, dim=-1)).sum(-1).abs()
+    cross = torch.cross(d_a, d_b, dim=-1)
+    # 1. reciprocal product / baseline = |t . (d_a x d_b)| (v1, shrinks with the FOV: see below)
+    r_rec = (t * cross).sum(-1).abs()
     wsum = weight.sum().clamp_min(1e-6)
     out["plucker_reciprocal"] = (robust(r_rec, c_rec) * weight).sum() / wsum
     out["corr_count"] = (weight > 0).float().sum() / max(b, 1)
     out["reciprocal_deg_median"] = _weighted_median_deg(r_rec, weight)
 
+    # 3. [v2] smallest distance between the two lines, over the baseline:
+    #    d_min / |o_b - o_a| = |t . (d_a x d_b)| / |d_a x d_b| = |t . n|, n the unit normal of the
+    #    plane of the two directions. The numerator is the Plücker reciprocal product; dividing by
+    #    |d_a x d_b| removes the factor that made v1 smaller for a narrower camera, dividing by the
+    #    baseline removes the pose scale. Near-parallel rays (no parallax) are dropped.
+    sin_ab = cross.norm(dim=-1)
+    min_sin = float((cfg.get("line_distance", None) or {}).get("min_ray_angle_sin", 0.01))
+    w_ld = weight * (sin_ab > min_sin).float()
+    r_ld = r_rec / sin_ab.clamp_min(min_sin)
+    c_ld = float((cfg.get("line_distance", None) or {}).get("robust_c", c_default))
+    out["line_distance"] = (robust(r_ld, c_ld) * w_ld).sum() / w_ld.sum().clamp_min(1e-6)
+    out["line_distance_median"] = r_ld[w_ld > 0].median().detach() if bool((w_ld > 0).any()) else r_ld.new_tensor(float("nan"))
+    out["line_distance_count"] = (w_ld > 0).float().sum() / max(b, 1)
+
     # 2. ray distance from the predicted Gaussian centre of the input view to the matched ray
     xyz = result.get("input_xyz")
     input_idx = result.get("input_idx")
+    slot = None
     if xyz is not None and input_idx is not None:
         xyz = xyz.float()
         v_in = xyz.shape[1]
@@ -180,6 +234,77 @@ def plucker_losses(
             num = sum((tm * wt).sum() for tm, wt in zip(terms, wts))
             den = sum(wt.sum() for wt in wts).clamp_min(1e-6)
             out["ray_distance"] = num / den
+
+    # 4. [v2] reprojection error in PIXELS. The matcher's noise lives in pixels, so this is the
+    #    residual whose minimum does not move with the field of view (angular residuals 1-3 are
+    #    scaled by the angular size of a pixel and reward a narrow camera under match noise).
+    #    The 3D point of a match: the predicted Gaussian centre when the pixel is in an input
+    #    view (depth, pose and camera all get a gradient), else the midpoint of the two rays'
+    #    closest points (pose and camera). Projected into the other view (both views for the
+    #    midpoint) with the predicted camera, error |q_hat - q| in pixels.
+    rp_cfg = cfg.get("reprojection", None) or {}
+    if float(rp_cfg.get("weight", 0.0)) > 0 or bool(cfg.get("always_compute", False)):
+        c_px = float(rp_cfg.get("robust_c_px", 2.0))
+        max_px = float(rp_cfg.get("max_px", 64.0))
+        def cam(view_idx):
+            cc = c2w_all[bi, view_idx].reshape(b * P, 4, 4)
+            ff = f4[bi, view_idx].reshape(b * P, 4)
+            kk = None if rc is None else rc[bi, view_idx].reshape(b * P, 4)
+            return cc, ff, kk
+        cam_a, cam_b = cam(ia), cam(ib)
+        # midpoint of the closest points of the two lines
+        w0 = o_a - o_b
+        a_ = (d_a * d_b).sum(-1)
+        dd = (d_a * w0).sum(-1)
+        ee = (d_b * w0).sum(-1)
+        den = (1 - a_ * a_).clamp_min(1e-6)
+        s_a = (a_ * ee - dd) / den
+        s_b = (ee - a_ * dd) / den
+        X_mid = 0.5 * ((o_a + s_a[..., None] * d_a) + (o_b + s_b[..., None] * d_b))
+        # near-parallel rays (no parallax) are dropped; a point behind either camera is NOT dropped
+        # but counted at max_px, otherwise a wrong camera could escape by making every match invalid
+        ok_mid = weight * (cross.norm(dim=-1) > float(rp_cfg.get("min_ray_angle_sin", 0.01))).float()
+        front_mid = (s_a > 0) & (s_b > 0)
+        num = torch.zeros((), device=device)
+        den_w = torch.zeros((), device=device)
+        px_all, w_all = [], []
+
+        def add(X, cam_dst, q, w_, front=None):
+            nonlocal num, den_w
+            qh, ok = project_to_pixels(X.reshape(b * P, N, 3), *cam_dst, width, height)
+            ok = ok.reshape(b, P, N)
+            if front is not None:
+                ok = ok & front
+            err = (qh.reshape(b, P, N, 2) - q).norm(dim=-1).clamp_max(max_px)
+            err = torch.where(ok, err, err.new_tensor(max_px))   # unprojectable: maximal error
+            w2 = w_
+            num = num + (robust(err, c_px) * w2).sum()
+            den_w = den_w + w2.sum()
+            px_all.append(err.detach()[w2 > 0])
+
+        sources = []
+        if xyz is not None and input_idx is not None:
+            for src, cam_dst, pix_src, q_dst in ((ia, cam_b, uv[..., :2], uv[..., 2:]), (ib, cam_a, uv[..., 2:], uv[..., :2])):
+                s_ = slot[bi, src]
+                has = (s_ >= 0)
+                if bool(has.any()):
+                    maps = xyz[bi, s_.clamp_min(0)].reshape(b * P, 3, height, width)
+                    X = _sample_map(maps, pix_src.reshape(b * P, N, 2), width, height).reshape(b, P, N, 3)
+                    add(X, cam_dst, q_dst, weight * has[..., None].float())
+                    sources.append(has)
+        # pairs without an input view: the triangulated midpoint, into both views
+        no_input = torch.ones(b, P, dtype=torch.bool, device=device)
+        if xyz is not None and input_idx is not None:
+            no_input = (slot[bi, ia] < 0) & (slot[bi, ib] < 0)
+        # off by default: with match noise the midpoint is biased (minimum ~15% off the true focal
+        # length in tests/test_plucker_losses.py), the depth-based reprojection is not
+        if bool(rp_cfg.get("midpoint", False)) and bool(no_input.any()):
+            wm = ok_mid * no_input[..., None].float()
+            add(X_mid, cam_a, uv[..., :2], wm, front_mid)
+            add(X_mid, cam_b, uv[..., 2:], wm, front_mid)
+        out["reprojection"] = num / den_w.clamp_min(1e-6)
+        allpx = torch.cat(px_all) if px_all else torch.zeros(0, device=device)
+        out["reprojection_px_median"] = allpx.median() if allpx.numel() else torch.tensor(float("nan"), device=device)
     return out
 
 

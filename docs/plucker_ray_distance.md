@@ -46,3 +46,20 @@ kb-group-full on the group test. W&B: `loss/geo_*` (residuals, median epipolar a
 
 Tests: `python -m pytest tests/test_plucker_losses.py -q` (zero at the true camera, larger for a
 wrong focal length, gradient towards the truth, SIFT recovers a known shift).
+
+## v2 (after kb-plucker v1, job 35192)
+
+v1 (reciprocal + ray distance, weight 1 from step 500) kept the camera at its prior for 8k steps:
+hard fish ray error 39.9° at step 7k vs 15.4° (kb-group-full) and 7.1° (kb-group-prog), PSNR on par.
+Stopped at 8k, group test in results/group_test/kb-plucker-s8000-test.
+
+Likely causes: (1) the losses started at step 500 while the camera was frozen at the 21.8° prior,
+so poses and depths fitted the wrong camera; (2) angular residuals scale with the angular size of
+a pixel. The exact line-line distance |t·(d_a×d_b)|/|d_a×d_b| (term `line_distance`) was tested
+too: with 1.5 px match noise it is ill-conditioned for small parallax and not minimal at the truth.
+
+v2 uses only `reprojection`: the 3D point of an input pixel (predicted Gaussian centre) projected
+into the matched view with the predicted KB camera, error in pixels (Cauchy c = 2 px, capped at
+64 px, unprojectable points count as 64 px), weight 0.02, ramped in from step 2000 to 4000.
+Test: minimum exactly at the true focal length under match noise, gradient towards it.
+Run: kb-plucker-v2.

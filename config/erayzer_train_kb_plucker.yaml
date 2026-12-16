@@ -7,7 +7,7 @@
 #     training/geometry_losses.py, docs/plucker_ray_distance.md.
 # The only difference to kb-group-full is these two losses, so the two runs compare directly.
 # Launch (DL3DV is unpacked by the script; the job resumes from the last checkpoint):
-#   sbatch --job-name=kb-plucker --export=ALL,CONFIG=config/erayzer_train_kb_plucker.yaml,RUN_NAME=kb-plucker slurm/train_frozen_dl3dv.sh
+#   sbatch --job-name=kb-plucker-v2 --export=ALL,CONFIG=config/erayzer_train_kb_plucker.yaml,RUN_NAME=kb-plucker-v2 slurm/train_frozen_dl3dv.sh
 data_repeat: 100
 debug: false
 inference: false
@@ -130,7 +130,7 @@ model:
 
 training:
   dataset: mixed
-  checkpoint_dir: /mnt/projects/p3dcv/anycam/checkpoints/runs/kb-plucker  # overridden by slurm/train_frozen_dl3dv.sh
+  checkpoint_dir: /mnt/projects/p3dcv/anycam/checkpoints/runs/kb-plucker-v2  # overridden by slurm/train_frozen_dl3dv.sh
   resume_ckpt: /mnt/projects/p3dcv/anycam/checkpoints/pretrained/erayzer_multi.pt
   reset_training_state: true
 
@@ -207,21 +207,27 @@ training:
     prior_weight_end: 1.0e-4
     prior_decay_steps: 15000     # linear from start to end
 
-  # [P3DCV-PLUCKER] Plücker losses on the matches. Residuals are sines in [0, 1] through a Cauchy
-  # function of scale robust_c. Both ramp in from step 500 to 1500 (theta_e unlocks at 1000).
+  # [P3DCV-PLUCKER] Geometric losses on the SIFT matches (training/geometry_losses.py).
+  # v1 (kb-plucker, job 35192, stopped at 8k): plucker_reciprocal + ray_distance at weight 1 from
+  # step 500 kept the camera at its prior (hard fish ray err 39.9 deg at 7k vs 15.4 for kb-group-full).
+  # v2 (this config): only the reprojection error in PIXELS (match noise is in pixels, so its
+  # minimum stays at the true camera), small weight, and only from step 2000 on, after the
+  # photometric loss has moved the camera (theta_e unlocks at 1000): from 500 on, v1 fitted the
+  # poses and depths to the still-frozen 21.8 deg camera.
   geometry_losses:
     enabled: true
     robust_c: 0.05
-    detach_pose: false            # true: only the camera (and depth) learn from the matches
+    detach_pose: false
     detach_camera: false
-    plucker_reciprocal:
-      weight: 1.0
-      robust_c: 0.01              # ~0.6 deg: epipolar sines are small (a 20% focal error ~0.4 deg)
-      schedule: [[500, 0.0], [1500, 1.0]]
-    ray_distance:
-      weight: 1.0
-      robust_c: 0.05              # ~3 deg
-      schedule: [[500, 0.0], [1500, 1.0]]
+    plucker_reciprocal: {weight: 0.0}
+    ray_distance:       {weight: 0.0}
+    line_distance:      {weight: 0.0}
+    reprojection:
+      weight: 0.02                 # Cauchy(px, c=2) is ~1-7 -> 0.02-0.14 next to a photometric loss of ~0.1
+      robust_c_px: 2.0
+      max_px: 64.0
+      midpoint: false              # also triangulated matches of two target views (biased, off)
+      schedule: [[2000, 0.0], [4000, 1.0]]
 
   # [P3DCV-WANDB] Weights & Biases. The API key is NOT here (~/.config/wandb/api_key).
   wandb:

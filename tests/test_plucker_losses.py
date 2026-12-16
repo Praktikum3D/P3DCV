@@ -168,3 +168,29 @@ def test_sift_matches_recover_the_shift_and_time_it():
     med = d.median(dim=0).values
     assert torch.allclose(med, torch.tensor([-2.0, -3.0]), atol=0.3)
     assert out["corr_uv"].shape == (17, 128, 4)
+
+
+def test_reprojection_minimum_at_true_focal_under_match_noise():
+    """[v2] With pixel noise on the matches the pixel reprojection error is smallest at the true
+    camera, and a narrower or wider camera never lowers it (v1's angular terms were suspected of
+    rewarding a narrow camera on real data)."""
+    f_norm, k, c2w, X, pix = _scene()
+    g = torch.Generator().manual_seed(0)
+    noisy = pix + torch.randn(pix.shape, generator=g, dtype=pix.dtype) * 1.5
+    cfg = {"reprojection": {"weight": 1.0, "robust_c_px": 2.0}}
+    vals = {}
+    for s in (0.7, 0.85, 1.0, 1.2, 1.5, 3.0):
+        batch, result, _ = _batch_and_result(f_norm, k, c2w, noisy, X, s)
+        vals[s] = float(plucker_losses(result, batch, cfg, S, S)["reprojection"])
+    assert min(vals, key=vals.get) == 1.0, vals
+    assert vals[3.0] > vals[1.5] > vals[1.2] > vals[1.0]
+    assert vals[0.7] > vals[0.85] > vals[1.0]
+
+
+def test_reprojection_gradient_points_to_true_focal():
+    f_norm, k, c2w, X, pix = _scene()
+    for s, sign in ((0.85, -1.0), (1.2, 1.0)):
+        batch, result, f4 = _batch_and_result(f_norm, k, c2w, pix, X, s)
+        out = plucker_losses(result, batch, {"reprojection": {"weight": 1.0}}, S, S)
+        out["reprojection"].backward()
+        assert float(f4.grad[0]) * sign > 0, (s, f4.grad)

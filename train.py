@@ -385,7 +385,7 @@ def add_geometry_losses(metrics: edict, result: edict, batch: Dict[str, torch.Te
     if not cfg or not bool(cfg.get("enabled", True)) or "corr_uv" not in batch:
         return
     terms = {}
-    for name in ("plucker_reciprocal", "ray_distance"):
+    for name in ("plucker_reciprocal", "ray_distance", "line_distance", "reprojection"):
         entry = cfg.get(name, None) or {}
         terms[name] = float(entry.get("weight", 0.0)) * schedule_value(entry.get("schedule"), step)
     if not any(w > 0 for w in terms.values()):
@@ -399,6 +399,11 @@ def add_geometry_losses(metrics: edict, result: edict, batch: Dict[str, torch.Te
         metrics[f"geo_{name}"] = geo[name].detach()
         metrics[f"geo_{name}_weight"] = weight
     metrics.geo_corr_count = geo["corr_count"].detach()
+    if "reprojection_px_median" in geo:
+        metrics.geo_reprojection_px_median = geo["reprojection_px_median"]
+    if "line_distance_median" in geo:
+        metrics.geo_line_distance_median = geo["line_distance_median"]
+        metrics.geo_line_distance_count = geo["line_distance_count"].detach()
     if "reciprocal_deg_median" in geo:
         metrics.geo_reciprocal_deg_median = geo["reciprocal_deg_median"]
 
