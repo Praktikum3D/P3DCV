@@ -82,6 +82,10 @@ WANDB_KEEP = {
     "camera/fisheye/theta_e_deg", "camera/fisheye/theta_e_abs_err_deg",
     "camera/pinhole/theta_e_deg", "camera/pinhole/theta_e_abs_err_deg",
     "images/target_top_render_bottom_bright",
+    # [P3DCV-PLUCKER] / [P3DCV-GT]
+    "loss/geo_plucker_reciprocal", "loss/geo_ray_distance", "loss/geo_corr_count",
+    "loss/geo_reciprocal_deg_median", "loss/gt_ray", "loss/gt_pose_rot", "loss/gt_pose_trans",
+    "loss/gt_fov", "loss/gt_weight", "loss/gt_ray_err_deg",
 }
 WANDB_KEEP_VAL = {"psnr", "ssim", "RPA@15", "fov_err_deg", "ray_err_deg"}  # [P3DCV-GROUP] + ray_err_deg
 
@@ -146,6 +150,8 @@ def wandb_log_step(
         "train/l1": float(metrics.l1),
         "train/perceptual": float(metrics.perceptual),
         "train/psnr": float(metrics.psnr),
+        # [P3DCV-PLUCKER] / [P3DCV-GT] extra loss terms: every metric named geo_* or gt_*
+        **{f"loss/{k}": float(val) for k, val in metrics.items() if k.startswith(("geo_", "gt_"))},
         "train/lr": lr,
         "train/param_update_step": param_update_step,
         "time/elapsed_s": elapsed,

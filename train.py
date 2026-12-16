@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 import erayzer_core  # noqa: F401  # registers model.* and utils.* aliases
 from erayzer_core.losses import PerceptualLoss
+from training.gt_losses import gt_losses, schedule_value as gt_schedule_value  # [P3DCV-GT]
 from training.cameras import MODEL_NAMES  # [P3DCV-GROUP]
 from training.datasets import build_dataset as build_config_dataset
 from training.datasets import build_validation_datasets  # [P3DCV-CURRICULUM]
@@ -305,8 +306,10 @@ def build_loss_modules(config: edict, device: torch.device) -> edict:
 
 
 def compute_loss(
-    result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict, step: int = 0
+    result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict, step: int = 0,
+    supervised: bool = False,
 ) -> edict:
+    """supervised: also add the ground-truth losses (training.gt_losses), training steps only."""
     pred = result.render.clamp(0.0, 1.0)
     target = result.get("target_image", batch["image"])
     if pred.shape[-2:] != target.shape[-2:]:
@@ -370,7 +373,35 @@ def compute_loss(
         metrics.cam_mono = camera_reg.monotone.detach()
         metrics.cam_prior = camera_reg.prior.detach()
         metrics.cam_prior_weight = prior_weight
+    if supervised:
+        add_gt_losses(metrics, result, batch, config, step)  # [P3DCV-GT]
     return metrics
+
+
+GT_TERMS = ("ray", "fov", "pose_rot", "pose_trans")
+
+
+def add_gt_losses(metrics: edict, result: edict, batch: Dict[str, torch.Tensor], config: edict, step: int) -> None:
+    """[P3DCV-GT] training.gt_losses: camera rays, FOV and relative poses against the ground truth
+    of the TartanAir augmentation, each weight x the common schedule (the GT stage)."""
+    cfg = config.training.get("gt_losses", None) or {}
+    if not cfg or not bool(cfg.get("enabled", True)):
+        return
+    stage = gt_schedule_value(cfg.get("schedule"), step)
+    weights = {name: float((cfg.get(name, None) or {}).get("weight", 0.0)) * stage for name in GT_TERMS}
+    metrics.gt_weight = stage
+    if not any(w > 0 for w in weights.values()):
+        return
+    h, w = int(config.model.target_image.height), int(config.model.target_image.width)
+    with torch.autocast(device_type=metrics.loss.device.type, enabled=False):
+        gt = gt_losses(result, batch, cfg, w, h)
+    for name, weight in weights.items():
+        if weight > 0:
+            metrics.loss = metrics.loss + weight * gt[name]
+        metrics[f"gt_{name}"] = gt[name].detach()
+    if "ray_err_deg" in gt:
+        metrics.gt_ray_err_deg = gt["ray_err_deg"]
+    metrics.gt_n_samples = gt["n_samples"].detach()
 
 
 def format_camera_log(result: edict, batch: Dict[str, torch.Tensor], metrics: edict) -> str:
@@ -624,7 +655,7 @@ def main() -> None:
             with sync_ctx:
                 with autocast_ctx:
                     result = model(batch, iter=step)
-                    metrics = compute_loss(result, batch, config, loss_modules, step=step)  # [P3DCV-KB] step
+                    metrics = compute_loss(result, batch, config, loss_modules, step=step, supervised=True)  # [P3DCV-KB] step, [P3DCV-GT]
                     loss = metrics.loss / grad_accum
                 scaler.scale(loss).backward()
 
