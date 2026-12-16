@@ -155,6 +155,8 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
         return MixedDataset(
             datasets, weights, seed=int(dataset.get("mix_seed", 0)),
             stages=_curriculum_stages(training, split),  # [P3DCV-CURRICULUM] per-stage mix_weights
+            # [P3DCV-PLUCKER] matches for the Plücker losses, training samples only
+            correspondences=dataset.get("correspondences") if split == "train" else None,
         )
 
     if dataset_name == "tartanair_cameras":

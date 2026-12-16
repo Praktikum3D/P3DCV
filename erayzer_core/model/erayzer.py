@@ -547,6 +547,7 @@ class ERayZer(nn.Module):
             plucker_rays_input = rearrange(plucker_rays_input, '(b v) c h w -> b v c h w', b=b)
             ray_o, ray_d = plucker_rays_input.split([3, 3], dim=2)
             img_aligned_xyz = ray_o + img_aligned_xyz * ray_d
+            input_xyz = img_aligned_xyz  # [P3DCV-PLUCKER] [b, v_input, 3, h, w], with gradient
             xyz = rearrange(
                 img_aligned_xyz,
                 "b v c (hh ph) (ww pw) -> b (v hh ww ph pw) c",
@@ -555,6 +556,7 @@ class ERayZer(nn.Module):
             )
         else:
             xyz = img_aligned_xyz 
+            input_xyz = None  # [P3DCV-PLUCKER]
 
         gaussian_attrs = edict(
             xyz=xyz,
@@ -677,6 +679,7 @@ class ERayZer(nn.Module):
             fxfycxcy_target=fxfycxcy_target,
             input_idx=input_idx,
             target_idx=target_idx,
+            input_xyz=input_xyz,  # [P3DCV-PLUCKER] Gaussian centres of the input pixels (geometry_losses.py)
             # [b, v, 1, h, w] bool, True = valid pixel; None if every pixel is valid
             input_mask=input_pixel_valid,
             target_mask=target_pixel_valid,

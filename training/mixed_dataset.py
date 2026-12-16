@@ -34,6 +34,7 @@ class MixedDataset(Dataset):
         weights: Mapping[str, float],
         seed: int = 0,
         stages: Optional[List[Dict[str, Any]]] = None,
+        correspondences: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not datasets:
             raise ValueError("MixedDataset needs at least one dataset")
@@ -58,6 +59,13 @@ class MixedDataset(Dataset):
         self._reference_source: Optional[str] = None
         self._checked: set = set()
         self._add_mask: Optional[bool] = None
+        # [P3DCV-PLUCKER] pixel matches between the views (training/correspondences.py), added
+        # after the shape check so every source gets the same corr_* fields
+        self.correspondences = None
+        if correspondences:
+            from training.correspondences import CorrespondenceBuilder
+
+            self.correspondences = CorrespondenceBuilder(correspondences)
 
     def __len__(self) -> int:
         return sum(len(d) for d in self.datasets.values())
@@ -119,4 +127,6 @@ class MixedDataset(Dataset):
         if self._add_mask and "mask" not in sample:
             image = sample["image"]
             sample["mask"] = torch.ones(image.shape[0], 1, *image.shape[-2:], dtype=torch.bool)
+        if self.correspondences is not None:
+            sample = self.correspondences(sample)
         return sample

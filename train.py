@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 
 import erayzer_core  # noqa: F401  # registers model.* and utils.* aliases
 from erayzer_core.losses import PerceptualLoss
+from training.geometry_losses import plucker_losses, schedule_value  # [P3DCV-PLUCKER]
 from training.cameras import MODEL_NAMES  # [P3DCV-GROUP]
 from training.datasets import build_dataset as build_config_dataset
 from training.datasets import build_validation_datasets  # [P3DCV-CURRICULUM]
@@ -305,8 +306,10 @@ def build_loss_modules(config: edict, device: torch.device) -> edict:
 
 
 def compute_loss(
-    result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict, step: int = 0
+    result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict, step: int = 0,
+    geometry: bool = False,
 ) -> edict:
+    """geometry: also add the Plücker losses (training.geometry_losses), training steps only."""
     pred = result.render.clamp(0.0, 1.0)
     target = result.get("target_image", batch["image"])
     if pred.shape[-2:] != target.shape[-2:]:
@@ -370,7 +373,34 @@ def compute_loss(
         metrics.cam_mono = camera_reg.monotone.detach()
         metrics.cam_prior = camera_reg.prior.detach()
         metrics.cam_prior_weight = prior_weight
+    if geometry:
+        add_geometry_losses(metrics, result, batch, config, step)  # [P3DCV-PLUCKER]
     return metrics
+
+
+def add_geometry_losses(metrics: edict, result: edict, batch: Dict[str, torch.Tensor], config: edict, step: int) -> None:
+    """[P3DCV-PLUCKER] training.geometry_losses: Plücker reciprocal and ray distance on the
+    matches of the batch (dataset.correspondences), each weight x its schedule multiplier."""
+    cfg = config.training.get("geometry_losses", None) or {}
+    if not cfg or not bool(cfg.get("enabled", True)) or "corr_uv" not in batch:
+        return
+    terms = {}
+    for name in ("plucker_reciprocal", "ray_distance"):
+        entry = cfg.get(name, None) or {}
+        terms[name] = float(entry.get("weight", 0.0)) * schedule_value(entry.get("schedule"), step)
+    if not any(w > 0 for w in terms.values()):
+        return
+    h, w = int(config.model.target_image.height), int(config.model.target_image.width)
+    with torch.autocast(device_type=metrics.loss.device.type, enabled=False):
+        geo = plucker_losses(result, batch, cfg, w, h)
+    for name, weight in terms.items():
+        if weight > 0:
+            metrics.loss = metrics.loss + weight * geo[name]
+        metrics[f"geo_{name}"] = geo[name].detach()
+        metrics[f"geo_{name}_weight"] = weight
+    metrics.geo_corr_count = geo["corr_count"].detach()
+    if "reciprocal_deg_median" in geo:
+        metrics.geo_reciprocal_deg_median = geo["reciprocal_deg_median"]
 
 
 def format_camera_log(result: edict, batch: Dict[str, torch.Tensor], metrics: edict) -> str:
@@ -624,7 +654,7 @@ def main() -> None:
             with sync_ctx:
                 with autocast_ctx:
                     result = model(batch, iter=step)
-                    metrics = compute_loss(result, batch, config, loss_modules, step=step)  # [P3DCV-KB] step
+                    metrics = compute_loss(result, batch, config, loss_modules, step=step, geometry=True)  # [P3DCV-KB] step, [P3DCV-PLUCKER]
                     loss = metrics.loss / grad_accum
                 scaler.scale(loss).backward()
 
