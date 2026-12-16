@@ -17,6 +17,11 @@ import torch
 from torch.utils.data import Dataset
 
 
+# [P3DCV-VIDEO] fields only some sources have (training/video_frames_dataset.py), with the value the
+# other sources get: their camera and poses are known
+OPTIONAL_FIELDS = {"has_gt_camera": 1, "has_gt_pose": 1}
+
+
 def _signature(sample: Mapping[str, Any]) -> Dict[str, Tuple]:
     sig = {}
     for key, value in sample.items():
@@ -96,6 +101,8 @@ class MixedDataset(Dataset):
     def _compare(self, name: str, sample: Dict[str, Any]) -> None:
         sig = _signature(sample)
         sig.pop("mask", None)
+        for key in OPTIONAL_FIELDS:  # [P3DCV-VIDEO]
+            sig.pop(key, None)
         if self._reference is None:
             self._reference, self._reference_source = sig, name
         elif sig != self._reference:
@@ -119,4 +126,7 @@ class MixedDataset(Dataset):
         if self._add_mask and "mask" not in sample:
             image = sample["image"]
             sample["mask"] = torch.ones(image.shape[0], 1, *image.shape[-2:], dtype=torch.bool)
+        for key, value in OPTIONAL_FIELDS.items():  # [P3DCV-VIDEO]
+            if key not in sample:
+                sample[key] = torch.tensor(value, dtype=torch.long)
         return sample

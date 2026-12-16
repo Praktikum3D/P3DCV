@@ -166,18 +166,19 @@ def wandb_log_step(
         gt = _gt_theta_e(batch)
         if gt is not None and len(gt) == len(theta):
             gt = gt.to(theta.device)
-            log["camera/theta_e_gt_deg"] = math.degrees(float(gt.mean()))
-            log["camera/theta_e_abs_err_deg"] = math.degrees(float((theta - gt).abs().mean()))
+            # [P3DCV-VIDEO] unannotated samples have a NaN GT camera: nan-aware means
+            log["camera/theta_e_gt_deg"] = math.degrees(float(gt.nanmean()))
+            log["camera/theta_e_abs_err_deg"] = math.degrees(float((theta - gt).abs().nanmean()))
             # [P3DCV-WANDB] per camera family: a batch mixes fisheye and pinhole
             # samples, so the overall mean jumps with the batch composition
             fam = batch.get("camera_family")
             if torch.is_tensor(fam):
                 fam = fam.reshape(fam.shape[0], -1)[:, 0].to(theta.device)
-                for value, label in ((1, "fisheye"), (0, "pinhole")):
+                for value, label in ((1, "fisheye"), (0, "pinhole"), (-1, "unknown")):  # [P3DCV-VIDEO] -1
                     sel = fam == value
                     if bool(sel.any()):
                         log[f"camera/{label}/theta_e_deg"] = math.degrees(float(theta[sel].mean()))
-                        log[f"camera/{label}/theta_e_abs_err_deg"] = math.degrees(float((theta[sel] - gt[sel]).abs().mean()))
+                        log[f"camera/{label}/theta_e_abs_err_deg"] = math.degrees(float((theta[sel] - gt[sel]).abs().nanmean()))
     image_every = int((config.training.get("wandb", None) or {}).get("image_every", 0) or 0)
     if image_every > 0 and (step == 1 or step % image_every == 0):
         try:

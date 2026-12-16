@@ -192,6 +192,29 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
         sub.dataset = edict({**dict(dataset), "name": "dl3dv"})
         return DL3DVCameraDataset(build_dataset(sub, split=split), source_name=str(dataset.get("source_name", "dl3dv")))
 
+    if dataset_name == "video_frames":
+        # [P3DCV-VIDEO] unannotated frame sequences (training/video_frames_dataset.py)
+        from training.video_frames_dataset import VideoFramesDataset
+
+        vs = dict(dataset.get("frames", None) or {})
+        return VideoFramesDataset(
+            str(dataset.data_path),
+            image_size=int(config.model.image_tokenizer.image_size),
+            num_views=int(training.num_views),
+            split=split,
+            min_frame_dist=int(vs.get("min_frame_dist", 9)),
+            max_frame_dist=int(vs.get("max_frame_dist", 45)),
+            frame_stride=int(vs.get("stride", 1)),
+            frame_glob=str(dataset.get("frame_glob", "*")),
+            # [P3DCV-VIDEO] val_sequences (fnmatch patterns) are held out of training and are the
+            # val / test set
+            sequences=dataset.get("val_sequences") if split in ("val", "test", "eval") else dataset.get("sequences"),
+            exclude=list(dataset.get("exclude") or []) + ([] if split in ("val", "test", "eval") else list(dataset.get("val_sequences") or [])),
+            data_repeat=int(config.get("data_repeat", 1)),
+            seed=int(dataset.get("seed", 0)),
+            source_name=str(dataset.get("source_name", "video")),
+        )
+
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")
 
 
@@ -228,6 +251,10 @@ def build_validation_datasets(config: edict, split: str = "val") -> "dict[str, D
         for source, entry in sources.items():
             cfg = copy.deepcopy(sub)
             if entry is not None:
+                # [P3DCV-VIDEO] unannotated sources are validated (PSNR only) only with held-out
+                # sequences (val_sequences); each level then reads them like the other sources
+                if entry.get("name") == "video_frames" and not entry.get("val_sequences"):
+                    continue
                 entry.pop("weight", None)
                 entry.setdefault("name", source)
                 entry.setdefault("source_name", source)
