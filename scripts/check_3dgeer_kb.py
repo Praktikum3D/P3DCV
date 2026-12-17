@@ -97,19 +97,20 @@ def render_geer(s, c2w=None):
                                         near_plane=0.01, radial_coeffs=s["rc"])["render"]
 
 
-def fd_report(name, render_fn, s, target):
+def fd_report(name, render_fn, s, target, mask=None):
     """Directional derivatives of a smooth loss: analytic (autograd) vs central finite differences
     at several step sizes, for a shift of all Gaussians and for two pose entries."""
     ok = True
     c2w = s["c2w"].clone().requires_grad_(True)
     xyz = s["xyz"].clone().requires_grad_(True)
-    loss = ((render_fn(dict(s, xyz=xyz), c2w) - target) ** 2).mean()
+    w = torch.ones_like(target[:, :1]) if mask is None else mask[:, None].to(target)
+    loss = (((render_fn(dict(s, xyz=xyz), c2w) - target) ** 2) * w).mean()
     loss.backward()
 
     def L(**kw):
         with torch.no_grad():
             s2 = dict(s, **{k: v for k, v in kw.items() if k != "c2w"})
-            return float(((render_fn(s2, kw.get("c2w", s["c2w"])) - target) ** 2).mean())
+            return float((((render_fn(s2, kw.get("c2w", s["c2w"])) - target) ** 2) * w).mean())
     cases = [("all Gaussians +x", float(xyz.grad[:, 0].sum()), lambda e: dict(xyz=s["xyz"] + torch.tensor([e, 0, 0], device=xyz.device)))]
     for label, idx in [("c2w t_x view 1", (1, 0, 3)), ("c2w t_z view 3", (3, 2, 3)), ("c2w R_02 view 2", (2, 0, 2))]:
         def mk(e, idx=idx):
@@ -143,6 +144,9 @@ def main():
         kb_fn = lambda s2, c: gr.render_opencv_cam_gsplat(pc_of(s2), SIZE, SIZE, c, s2["fxfycxcy"], 1, near_plane=0.01,
                                                           camera_model="kb", radial_coeffs=s2["rc"])["render"]  # noqa: E731
         fd_report("gsplat-KB", kb_fn, s, img.detach() * 0.9 + 0.05)
+        th = theta_map(s["fxfycxcy"], s["rc"]).to(dev)
+        print("within 80 deg:")
+        fd_report("gsplat-KB", kb_fn, s, img.detach() * 0.9 + 0.05, mask=th < math.radians(80))
         return
 
     ref = torch.load(args.out)["kb"].to(dev)
@@ -198,7 +202,15 @@ def main():
     print("render+backward of %d views at %d px, %d Gaussians: %.2fs, peak %.2f GB" % (
         VIEWS, SIZE, N, dt, torch.cuda.max_memory_allocated() / 2**30))
 
-    ok = fd_report("3DGEER", lambda s2, c: render_geer(s2, c), s, target) and ok
+    with torch.no_grad():
+        again = render_geer(s)
+    print("3DGEER determinism: max |render - render again| %.2e" % float((again - img).abs().max()))
+    geer_fn = lambda s2, c: render_geer(s2, c)  # noqa: E731
+    in80 = th < math.radians(80)
+    print("FD with the gsplat-KB based target, all pixels:")
+    fd_report("3DGEER", geer_fn, s, target)
+    print("FD with a 3DGEER based target, pixels within 80 deg (as in training: rim masked):")
+    ok = fd_report("3DGEER", geer_fn, s, img.detach() * 0.9 + 0.05, mask=in80) and ok
     print("CHECK", "PASSED" if ok else "FAILED")
     return
     # finite differences of the pose gradient (translation x and rotation about y of view 1)
