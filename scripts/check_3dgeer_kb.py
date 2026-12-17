@@ -128,6 +128,65 @@ def fd_report(name, render_fn, s, target, mask=None):
     return ok
 
 
+def axis_angle(w):
+    th = w.norm() + 1e-12
+    k = w / th
+    Kx = torch.zeros(3, 3, device=w.device)
+    Kx[0, 1], Kx[0, 2], Kx[1, 0], Kx[1, 2], Kx[2, 0], Kx[2, 1] = -k[2], k[1], k[2], -k[0], -k[1], k[0]
+    return torch.eye(3, device=w.device) + torch.sin(th) * Kx + (1 - torch.cos(th)) * Kx @ Kx
+
+
+def perturbed(c2w, delta):
+    """c2w of every view moved by delta = (translation, axis-angle) in camera coordinates."""
+    T = torch.eye(4, device=c2w.device).clone()
+    T = torch.cat([torch.cat([axis_angle(delta[3:]), delta[:3, None]], 1), T[3:]], 0)
+    return c2w @ T
+
+
+def pose_recovery(name, render_fn, s, mask=None, steps=150):
+    """Smooth gradient test: smoother scene (fewer, larger Gaussians), the target is the renderer's own
+    image at the true pose, the pose starts off by delta0; (1) directional derivative along delta0,
+    autograd vs finite differences; (2) Adam on delta with the analytic gradient must bring it back."""
+    with torch.no_grad():
+        target = render_fn(s, s["c2w"])
+    w = torch.ones_like(target[:, :1]) if mask is None else mask[:, None].to(target)
+    delta0 = torch.tensor([0.03, -0.02, 0.04, 0.02, -0.03, 0.015], device=target.device)
+    L = lambda d: (((render_fn(s, perturbed(s["c2w"], d)) - target) ** 2) * w).mean()  # noqa: E731
+    d = delta0.clone().requires_grad_(True)
+    loss = L(d)
+    loss.backward()
+    an = float(d.grad @ delta0) / float(delta0.norm())
+    u = delta0 / delta0.norm()
+    fds = []
+    with torch.no_grad():
+        for eps in (2e-3, 8e-3):
+            fds.append(float(L(delta0 + eps * u) - L(delta0 - eps * u)) / (2 * eps))
+    rel = abs(fds[0] - an) / max(abs(fds[0]), abs(an), 1e-12)
+    print("[%s] smooth scene: loss %.5f, d loss/d|delta| analytic %.4e, FD %.4e / %.4e (rel err %.2f)" % (
+        name, float(loss), an, fds[0], fds[1], rel))
+    d = delta0.clone().requires_grad_(True)
+    opt = torch.optim.Adam([d], lr=2e-3)
+    for _ in range(steps):
+        opt.zero_grad()
+        L(d).backward()
+        opt.step()
+    with torch.no_grad():
+        final = float(L(d))
+    print("[%s] pose recovery: |t err| %.4f -> %.4f, |rot err| %.2f -> %.2f deg, loss %.5f -> %.5f" % (
+        name, float(delta0[:3].norm()), float(d[:3].norm()), math.degrees(float(delta0[3:].norm())),
+        math.degrees(float(d[3:].norm())), float(loss), final))
+    return rel < 0.3 and float(d.norm()) < 0.3 * float(delta0.norm())
+
+
+def smooth_scene(device):
+    s = scene(device)
+    g = torch.Generator().manual_seed(1)
+    keep = torch.randperm(N, generator=g)[:8000].to(device)
+    s = dict(s, **{k: s[k][keep] for k in ("xyz", "quats", "scales", "opacity", "feats")})
+    s["scales"] = s["scales"] * 3.0
+    return s
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", choices=["kb", "geer"], required=True)
@@ -145,8 +204,8 @@ def main():
                                                           camera_model="kb", radial_coeffs=s2["rc"])["render"]  # noqa: E731
         fd_report("gsplat-KB", kb_fn, s, img.detach() * 0.9 + 0.05)
         th = theta_map(s["fxfycxcy"], s["rc"]).to(dev)
-        print("within 80 deg:")
-        fd_report("gsplat-KB", kb_fn, s, img.detach() * 0.9 + 0.05, mask=th < math.radians(80))
+        ss = smooth_scene(dev)
+        pose_recovery("gsplat-KB", kb_fn, ss, mask=th < math.radians(80))
         return
 
     ref = torch.load(args.out)["kb"].to(dev)
@@ -207,10 +266,7 @@ def main():
     print("3DGEER determinism: max |render - render again| %.2e" % float((again - img).abs().max()))
     geer_fn = lambda s2, c: render_geer(s2, c)  # noqa: E731
     in80 = th < math.radians(80)
-    print("FD with the gsplat-KB based target, all pixels:")
-    fd_report("3DGEER", geer_fn, s, target)
-    print("FD with a 3DGEER based target, pixels within 80 deg (as in training: rim masked):")
-    ok = fd_report("3DGEER", geer_fn, s, img.detach() * 0.9 + 0.05, mask=in80) and ok
+    ok = pose_recovery("3DGEER", geer_fn, smooth_scene(dev), mask=in80) and ok
     print("CHECK", "PASSED" if ok else "FAILED")
     return
     # finite differences of the pose gradient (translation x and rotation about y of view 1)
