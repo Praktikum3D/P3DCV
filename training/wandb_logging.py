@@ -85,7 +85,7 @@ WANDB_KEEP = {
     # [P3DCV-PLUCKER] / [P3DCV-GT]
     "loss/geo_plucker_reciprocal", "loss/geo_ray_distance", "loss/geo_corr_count",
     "loss/geo_reciprocal_deg_median", "loss/geo_line_distance", "loss/geo_reprojection", "loss/geo_reprojection_px_median", "loss/geo_line_distance_median", "loss/geo_line_distance_count", "loss/gt_ray", "loss/gt_pose_rot", "loss/gt_pose_trans",
-    "loss/gt_fov", "loss/gt_weight",
+    "loss/gt_fov", "loss/gt_weight", "loss/gt_ray_err_deg",
 }
 WANDB_KEEP_VAL = {"psnr", "ssim", "RPA@15", "fov_err_deg", "ray_err_deg"}  # [P3DCV-GROUP] + ray_err_deg
 
