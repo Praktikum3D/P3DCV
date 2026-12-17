@@ -97,6 +97,36 @@ def render_geer(s, c2w=None):
                                         near_plane=0.01, radial_coeffs=s["rc"])["render"]
 
 
+def fd_report(name, render_fn, s, target):
+    """Directional derivatives of a smooth loss: analytic (autograd) vs central finite differences
+    at several step sizes, for a shift of all Gaussians and for two pose entries."""
+    ok = True
+    c2w = s["c2w"].clone().requires_grad_(True)
+    xyz = s["xyz"].clone().requires_grad_(True)
+    loss = ((render_fn(dict(s, xyz=xyz), c2w) - target) ** 2).mean()
+    loss.backward()
+
+    def L(**kw):
+        with torch.no_grad():
+            s2 = dict(s, **{k: v for k, v in kw.items() if k != "c2w"})
+            return float(((render_fn(s2, kw.get("c2w", s["c2w"])) - target) ** 2).mean())
+    cases = [("all Gaussians +x", float(xyz.grad[:, 0].sum()), lambda e: dict(xyz=s["xyz"] + torch.tensor([e, 0, 0], device=xyz.device)))]
+    for label, idx in [("c2w t_x view 1", (1, 0, 3)), ("c2w t_z view 3", (3, 2, 3)), ("c2w R_02 view 2", (2, 0, 2))]:
+        def mk(e, idx=idx):
+            c = s["c2w"].clone(); c[idx] += e
+            return dict(c2w=c)
+        cases.append((label, float(c2w.grad[idx]) if c2w.grad is not None else float("nan"), mk))
+    for label, an, mk in cases:
+        fds = []
+        for eps in (1e-3, 4e-3, 1.6e-2):
+            fds.append((L(**mk(eps)) - L(**mk(-eps))) / (2 * eps))
+        rel = abs(fds[1] - an) / max(abs(fds[1]), abs(an), 1e-12)
+        print("[%s] %-18s analytic % .4e | FD eps 1e-3 % .4e, 4e-3 % .4e, 1.6e-2 % .4e | rel err %.2f" % (
+            name, label, an, *fds, rel))
+        ok = ok and rel < 0.3
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", choices=["kb", "geer"], required=True)
@@ -109,6 +139,10 @@ def main():
             img = render_kb(s)
         torch.save({"kb": img.cpu()}, args.out)
         print("kb render", tuple(img.shape), "mean %.4f" % float(img.mean()))
+        # reference: how well finite differences agree with autograd for the gsplat KB fork
+        kb_fn = lambda s2, c: gr.render_opencv_cam_gsplat(pc_of(s2), SIZE, SIZE, c, s2["fxfycxcy"], 1, near_plane=0.01,
+                                                          camera_model="kb", radial_coeffs=s2["rc"])["render"]  # noqa: E731
+        fd_report("gsplat-KB", kb_fn, s, img.detach() * 0.9 + 0.05)
         return
 
     ref = torch.load(args.out)["kb"].to(dev)
@@ -164,6 +198,9 @@ def main():
     print("render+backward of %d views at %d px, %d Gaussians: %.2fs, peak %.2f GB" % (
         VIEWS, SIZE, N, dt, torch.cuda.max_memory_allocated() / 2**30))
 
+    ok = fd_report("3DGEER", lambda s2, c: render_geer(s2, c), s, target) and ok
+    print("CHECK", "PASSED" if ok else "FAILED")
+    return
     # finite differences of the pose gradient (translation x and rotation about y of view 1)
     def L(c):
         with torch.no_grad():
