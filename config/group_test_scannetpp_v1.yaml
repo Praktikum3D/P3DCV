@@ -1,0 +1,26 @@
+# [P3DCV-SCANNETPP] Add-on group test on real fisheye images: ScanNet++ DSLR, the official
+# nvs_sem_val scenes (held out of every ScanNet++ training list). Same model protocol as
+# group_test_v1.yaml (10 views, ERayZer inputs 0 2 4 6 9, targets 1 3 5 7 8, 256 px), its own
+# report (source "scannetpp"), so the v1 numbers stay as they are.
+# data_path / splits_path are set by slurm/group_test_scannetpp.sh after mounting the zips.
+benchmark:
+  name: group_test_scannetpp_v1
+  split_file: config/splits/group_v1.yaml
+  split: test
+  seed: 0
+  image_size: 256
+  patch_size: 16
+  num_views: 10
+  num_input_views: 5
+  windows_per_trajectory: 2
+  frame_dist: 30
+  ray_grid: 128
+
+  sources:
+    # Real Kannala-Brandt fisheye (Sony DSLR + fisheye lens), the largest square of each
+    # 1752 x 1168 frame (about 105 deg across the width), 2 windows of 10 frames over 30 frames per scene.
+    scannetpp:
+      type: scannetpp
+      data_path: ""
+      splits_path: ""
+      frame_dist: 30

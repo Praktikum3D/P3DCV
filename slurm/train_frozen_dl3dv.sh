@@ -27,6 +27,8 @@
 #   sbatch --export=ALL,RUN_NAME=kb-frozen-headonly slurm/train_frozen_dl3dv.sh \
 #       -s training.freeze.trainable pose_predictor.kb_head          # camera head only
 #   (several prefixes: -s training.freeze.trainable pose_predictor.kb_head,mlp_fuse)
+#   sbatch --export=ALL,SCANNETPP=1,CONFIG=config/erayzer_train_kb_gt_reproj_scannetpp.yaml,RUN_NAME=... slurm/train_frozen_dl3dv.sh
+#       ([P3DCV-SCANNETPP] mounts ScanNet++ for the scannetpp source, see slurm/mount_scannetpp.sh)
 set -euo pipefail
 source "${REPO_DIR:-/mnt/home/$USER/code/P3DCV}/slurm/common.sh"
 
@@ -61,7 +63,15 @@ if [[ "${1:-}" != "--inside" ]]; then
     prune_checkpoints
     ( while sleep 600; do prune_checkpoints; done ) &
     PRUNER_PID=$!
-    trap 'kill "$PRUNER_PID" 2>/dev/null || true; rm -rf "$DL3DV_DIR"' EXIT
+    # [P3DCV-SCANNETPP] SCANNETPP=1 mounts ScanNet++ (read-only, lazily, no copy) for a config with a
+    # scannetpp source (config/erayzer_train_kb_gt_reproj_scannetpp.yaml) and points that source at it.
+    SPP_DIR="/tmp/$USER-scannetpp-${SLURM_JOB_ID:-$$}"
+    trap 'kill "$PRUNER_PID" 2>/dev/null || true; if type unmount_scannetpp >/dev/null 2>&1; then unmount_scannetpp "$SPP_DIR"; fi; rm -rf "$DL3DV_DIR"' EXIT
+    if [[ -n "${SCANNETPP:-}" ]]; then
+        source "$REPO_DIR/slurm/mount_scannetpp.sh"
+        mount_scannetpp "$SPP_DIR"
+        set -- "$@" -s dataset.mix.scannetpp.data_path "$SCANNETPP_DATA" -s dataset.mix.scannetpp.splits_path "$SCANNETPP_SPLITS"
+    fi
 
     EXTRA=""
     if (($#)); then EXTRA="$(printf '%q ' "$@")"; fi

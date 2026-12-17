@@ -124,6 +124,28 @@ def build_test_datasets(protocol: Mapping[str, Any], split: Optional[str] = None
                 is_eval=True,
             )
             out[name] = DL3DVCameraDataset(base, source_name=name)
+        elif kind == "scannetpp":
+            # [P3DCV-SCANNETPP] real fisheye (ScanNet++ DSLR, mounted by slurm/mount_scannetpp.sh)
+            from training.scannetpp_dataset import ScanNetppDSLRDataset
+
+            path = os.path.expanduser(str(source.pop("data_path", "") or ""))
+            splits_path = source.pop("splits_path", None)
+            if not path or not os.path.exists(path):
+                print(f"WARNING: skipping source {name}: {path or 'data_path not set'} does not exist", flush=True)
+                continue
+            out[name] = ScanNetppDSLRDataset(
+                path,
+                splits_path=splits_path,
+                split=split,
+                image_size=int(protocol.image_size),
+                num_views=int(protocol.num_views),
+                windows_per_trajectory=int(source.pop("windows_per_trajectory", protocol.get("windows_per_trajectory", 2))),
+                eval_frame_dist=int(source.pop("frame_dist", 30)),
+                val_scenes=int(source.pop("val_scenes", 20)),
+                seed=int(protocol.get("seed", 0)),
+                source_name=name,
+                max_scenes=source.pop("max_scenes", None),
+            )
         else:
             raise ValueError(f"unknown source type {kind!r} for {name}")
         if source:

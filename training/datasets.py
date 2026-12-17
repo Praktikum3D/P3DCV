@@ -10,6 +10,7 @@ from training.camera_dataset import DL3DVCameraDataset
 from training.curriculum_camera_dataset import CurriculumCameraTartanAirDataset
 from training.dl3dv_dataset import DL3DVDataset
 from training.mixed_dataset import MixedDataset  # [P3DCV-KB]
+from training.scannetpp_dataset import ScanNetppDSLRDataset  # [P3DCV-SCANNETPP]
 from training.tartanair_dataset import TartanAirDataset
 
 
@@ -185,6 +186,26 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             max_resample_tries=int(training.get("max_resample_tries", 100)),
             data_repeat=int(config.get("data_repeat", 1)),
             curriculum=_curriculum_stages(training, split),  # [P3DCV-CURRICULUM]
+        )
+
+    if dataset_name == "scannetpp_cameras":
+        # [P3DCV-SCANNETPP] ScanNet++ DSLR (real fisheye, exact KB calibration) from the mounted
+        # /mnt/datasets/scannetpp zip (slurm/mount_scannetpp.sh). "eval" reads the val scenes.
+        selector = dict(dataset.get("view_selector") or training.view_selector)
+        return ScanNetppDSLRDataset(
+            str(dataset.data_path),
+            splits_path=dataset.get("splits_path"),
+            split=split if split in ("train", "val", "test") else "val",
+            image_size=int(config.model.image_tokenizer.image_size),
+            num_views=int(training.num_views),
+            view_selector=selector,
+            windows_per_trajectory=int(dataset.get("windows_per_trajectory", 2)),
+            eval_frame_dist=dataset.get("eval_frame_dist"),
+            val_scenes=int(dataset.get("val_scenes", 20)),
+            seed=int(dataset.get("seed", 0)),
+            source_name=str(dataset.get("source_name", "scannetpp")),
+            data_repeat=int(config.get("data_repeat", 1)) if split == "train" else 1,
+            max_scenes=dataset.get("max_scenes"),
         )
 
     if dataset_name == "dl3dv_cameras":
