@@ -2,7 +2,7 @@
 # (https://github.com/Praktikum3D/3dgeer, branch gsplat-geer @ f15cee2) instead of our gsplat KB fork.
 # Source it inside the container, from $REPO_DIR, then call install_gsplat_geer.
 #
-# The source is a checkout at GEER_SRC (default ~/.cache/p3dcv-3dgeer-src, cloned once on the head
+# The source is a checkout at GEER_SRC (default p3dcv-3dgeer-src next to WHEEL_CACHE, i.e. ~/.cache/p3dcv-3dgeer-src, cloned once on the head
 # node: compute nodes may have no GitHub access); glm is cloned at the commit gsplat 1.5.3 pins when the
 # submodule is missing, as in docker/Dockerfile of alex-developer. The wheel is cached per commit,
 # GPU architecture and torch version next to the KB fork's (WHEEL_CACHE).
@@ -10,13 +10,14 @@
 # This build gives gradients for the Gaussians only (no view matrix / Ks / radial_coeffs gradients),
 # see render_opencv_cam_geer_kb in erayzer_core/model/gaussians_renderer.py.
 
-GEER_SRC="${GEER_SRC:-/mnt/home/$USER/.cache/p3dcv-3dgeer-src}"
+# Inside the container $USER is root: the default is next to the wheel cache, which the job passes in.
+GEER_SRC="${GEER_SRC:-$(dirname "${WHEEL_CACHE:-/mnt/home/$USER/.cache/p3dcv-gsplat-kb}")/p3dcv-3dgeer-src}"
 GEER_COMMIT="${GEER_COMMIT:-f15cee225206944e38acdd0ab4a7ab4e4aae78a1}"
 
 install_gsplat_geer() {
     local cache="${WHEEL_CACHE:-/mnt/home/$USER/.cache/p3dcv-gsplat-kb}"
     local arch torch_version wheel_dir head
-    head="$(git -C "$GEER_SRC" rev-parse HEAD)"
+    head="$(git -c safe.directory='*' -C "$GEER_SRC" rev-parse HEAD)"
     if [[ "$head" != "$GEER_COMMIT" ]]; then
         echo "ERROR: $GEER_SRC is at $head, expected $GEER_COMMIT" >&2
         return 1
