@@ -6,6 +6,7 @@ from easydict import EasyDict as edict
 from .gaussians_renderer import (
     GaussianModel,
     render_opencv_cam_gsplat,
+    render_opencv_cam_geer_kb,  # [P3DCV-3DGEER]
     deferred_gaussian_render,
 )
 
@@ -97,6 +98,13 @@ class Renderer(nn.Module):
                         buffers = render_opencv_cam_gsplat(
                             pc, height, width, C2W[i], fxfycxcy[i], self.sh_degree,
                             near_plane=near_plane
+                        )
+                    elif str(self.config.model.get("renderer", "gsplat")) == "geer":
+                        # [P3DCV-3DGEER] public 3DGEER build, see render_opencv_cam_geer_kb
+                        buffers = render_opencv_cam_geer_kb(
+                            pc, height, width, C2W[i], fxfycxcy[i], self.sh_degree,
+                            near_plane=float(self.config.model.get("geer_near_plane", near_plane)),
+                            radial_coeffs=None if radial_coeffs is None else radial_coeffs[i],
                         )
                     else:  # [P3DCV-KB]
                         buffers = render_opencv_cam_gsplat(

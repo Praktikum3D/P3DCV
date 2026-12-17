@@ -785,6 +785,69 @@ def render_opencv_cam_gsplat(
     }
 
 
+def _rotmat_to_quat(R):
+    """[P3DCV-3DGEER] Rotation matrix [3, 3] to a unit quaternion (w, x, y, z), branch free so it stays
+    differentiable (from alex-developer before 25d23cb)."""
+    t = R[0, 0] + R[1, 1] + R[2, 2]
+    cands = torch.stack([
+        torch.stack([1 + t, R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]),
+        torch.stack([R[2, 1] - R[1, 2], 1 + R[0, 0] - R[1, 1] - R[2, 2], R[0, 1] + R[1, 0], R[0, 2] + R[2, 0]]),
+        torch.stack([R[0, 2] - R[2, 0], R[0, 1] + R[1, 0], 1 - R[0, 0] + R[1, 1] - R[2, 2], R[1, 2] + R[2, 1]]),
+        torch.stack([R[1, 0] - R[0, 1], R[0, 2] + R[2, 0], R[1, 2] + R[2, 1], 1 - R[0, 0] - R[1, 1] + R[2, 2]]),
+    ])
+    q = cands[torch.argmax(torch.stack([t, R[0, 0], R[1, 1], R[2, 2]]))]
+    return q / q.norm()
+
+
+def _quat_multiply(a, b):
+    """[P3DCV-3DGEER] Hamilton product of a [4] and b [N, 4], both (w, x, y, z)."""
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b.unbind(-1)
+    return torch.stack([aw * bw - ax * bx - ay * by - az * bz, aw * bx + ax * bw + ay * bz - az * by,
+                        aw * by - ax * bz + ay * bw + az * bx, aw * bz + ax * by - ay * bx + az * bw], dim=-1)
+
+
+def render_opencv_cam_geer_kb(pc, height, width, C2W, fxfycxcy, sh_degree, near_plane=0.01,
+                              radial_coeffs=None, bg_color=(1.0, 1.0, 1.0)):
+    """[P3DCV-3DGEER] Render a Kannala-Brandt camera with the PUBLIC 3DGEER build
+    (github.com/Praktikum3D/3dgeer, branch gsplat-geer @ f15cee2, installed as gsplat).
+
+    That build returns gradients for the Gaussians only (means, quats, scales, opacities, colors), none
+    for the view matrix, Ks or the radial coefficients. As on alex-developer before 25d23cb ("detour"),
+    each view moves the Gaussians into its camera frame here, in PyTorch, and renders from the origin,
+    and the view dependent colors are evaluated here: autograd reaches the POSE through the moved
+    Gaussians. The intrinsics and k1..k4 only describe the projection (detached): the KB camera gets no
+    render gradient through the target views (it still learns from the Gaussian placement on the input
+    views, the Plücker tokens, the GT and the reprojection losses). camera_model "fisheye" of 3DGEER is
+    Kannala-Brandt with radial_coeffs [v, 4], the model of our KB head. Its "pbf" tiles cull everything
+    behind the camera plane: nothing is drawn beyond 90 degrees off axis (masked out of the loss by the
+    model, see ERayZer._render_theta_limit). Renders one view at a time; 3DGEER is float32 only.
+    """
+    with torch.autocast(device_type=C2W.device.type, enabled=False):
+        C2W, fxfycxcy = C2W.float(), fxfycxcy.float()
+        means, quats, scales = pc.get_xyz.float(), pc.get_rotation.float(), pc.get_scaling.float()
+        opacity, shs = pc.get_opacity.squeeze(-1).float(), pc.get_features.transpose(1, 2).float()  # [N], [N, 3, K]
+        W2C = C2W.inverse()
+        eye = torch.eye(4, device=C2W.device)[None]
+        bg = torch.tensor([bg_color], dtype=torch.float32, device=C2W.device)
+        renders = []
+        for j in range(C2W.shape[0]):
+            R, t = W2C[j, :3, :3], W2C[j, :3, 3]
+            dirs = torch.nn.functional.normalize(means - C2W[j, :3, 3], dim=-1)
+            colors = (eval_sh(sh_degree, shs, dirs) + 0.5).clamp_min(0.0)
+            f = fxfycxcy[j].detach()
+            K = torch.zeros(1, 3, 3, device=C2W.device)
+            K[0, 0, 0], K[0, 1, 1], K[0, 0, 2], K[0, 1, 2], K[0, 2, 2] = f[0], f[1], f[2], f[3], 1.0
+            rc = torch.zeros(1, 4, device=C2W.device) if radial_coeffs is None else radial_coeffs[j:j + 1].float().detach()
+            out, _, _ = rasterization(
+                means @ R.T + t, _quat_multiply(_rotmat_to_quat(R), quats), scales, opacity, colors[None], eye, K,
+                width, height, near_plane=near_plane, packed=False, backgrounds=bg, camera_model="fisheye",
+                radial_coeffs=rc.contiguous(), with_geer=True, with_eval3d=True,
+            )
+            renders.append(out[0])
+    return {"render": torch.stack(renders).permute(0, 3, 1, 2), "depth": None}
+
+
 class DeferredGaussianRender(torch.autograd.Function):
     @staticmethod
     def forward(

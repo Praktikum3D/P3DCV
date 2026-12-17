@@ -469,6 +469,7 @@ class ERayZer(nn.Module):
                 _, ray_valid_target = cam_info_to_plucker(
                     c2w_target.float(), fxfycxcy_target.float(), self.config.model.target_image,
                     normalized=normalized, return_moment=False, radial_coeffs=rc_target, return_valid_mask=True,
+                    **self._render_theta_limit(),
                 )
             ray_valid_target = rearrange(ray_valid_target, '(b v) c h w -> b v c h w', b=b)
             if target_pixel_valid is not None:
@@ -721,6 +722,15 @@ class ERayZer(nn.Module):
                 normalized=normalized, return_moment=return_moment,
                 radial_coeffs=radial_coeffs.float(), return_valid_mask=True,
             )
+
+    def _render_theta_limit(self):
+        """[P3DCV-3DGEER] The public 3DGEER build (model.renderer: geer) culls every Gaussian behind the
+        camera plane ("pbf" tiles), so it draws nothing beyond 90 degrees off axis: those target pixels
+        get no loss (model.geer_max_theta_deg, default 89). gsplat-KB: no extra limit."""
+        if str(self.config.model.get("renderer", "gsplat")) != "geer":
+            return {}
+        limit = math.radians(float(self.config.model.get("geer_max_theta_deg", 89.0)))
+        return {"kb_max_theta": min(camera_utils.KB_DEFAULT_MAX_THETA, limit)}
 
     def _pixel_valid_mask(self, data, image_data_all, v_all):
         """Valid-pixel mask [b, v_all, 1, h, w] bool, or None if every pixel is valid.

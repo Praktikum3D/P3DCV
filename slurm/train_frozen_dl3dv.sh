@@ -72,7 +72,7 @@ if [[ "${1:-}" != "--inside" ]]; then
         RESUME_CKPT='$RESUME_CKPT' RESET_TRAINING_STATE='$RESET_TRAINING_STATE' \
         CONFIG='${CONFIG:-config/erayzer_train_kb_frozen_dl3dv.yaml}' STEPS='${STEPS:-}' DATA_PATH='${DATA_PATH:-}' \
         DL3DV_ARCHIVE='$DL3DV_ARCHIVE' DL3DV_HOLDOUT='$DL3DV_HOLDOUT' DL3DV_TEST='$DL3DV_TEST' DL3DV_DIR='$DL3DV_DIR' \
-        WANDB_PROJECT='${WANDB_PROJECT:-}' WANDB_ENTITY='${WANDB_ENTITY:-}' WANDB_MODE='${WANDB_MODE:-}' \
+        GSPLAT_BUILD='${GSPLAT_BUILD:-kb}' WANDB_PROJECT='${WANDB_PROJECT:-}' WANDB_ENTITY='${WANDB_ENTITY:-}' WANDB_MODE='${WANDB_MODE:-}' \
         bash '$REPO_DIR/slurm/train_frozen_dl3dv.sh' --inside $EXTRA"
     status=$?
     set -e
@@ -93,8 +93,15 @@ if [[ -r "$WANDB_KEY_FILE" ]]; then
 fi
 export WANDB_DIR="$RUN_DIR"
 
-echo "== 1/3 gsplat fork"
-install_gsplat_fork
+if [[ "${GSPLAT_BUILD:-kb}" == "geer" ]]; then
+    # [P3DCV-3DGEER] the public 3DGEER build instead of the KB fork (config model.renderer: geer)
+    echo "== 1/3 gsplat: public 3DGEER build"
+    source "$REPO_DIR/slurm/install_gsplat_geer.sh"
+    install_gsplat_geer
+else
+    echo "== 1/3 gsplat fork"
+    install_gsplat_fork
+fi
 
 echo "== 2/3 DL3DV: $DL3DV_ARCHIVE -> $DL3DV_DIR"
 mkdir -p "$DL3DV_DIR"
