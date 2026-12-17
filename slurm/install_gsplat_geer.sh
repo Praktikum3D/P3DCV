@@ -32,12 +32,15 @@ install_gsplat_geer() {
         echo "building the 3DGEER wheel for sm_${arch/./} into $wheel_dir"
         local build="/tmp/$USER-geer-build-$$"
         cp -r "$GEER_SRC" "$build"
+        rm -rf "$build/.git" "$build/gsplat/cuda/csrc/third_party/glm/.git"
         rm -rf "$wheel_dir.tmp" && mkdir -p "$wheel_dir.tmp"
         (cd "$build" && TORCH_CUDA_ARCH_LIST="$arch" MAX_JOBS=4 \
             pip wheel --no-build-isolation --no-deps -w "$wheel_dir.tmp" .) || return 1
         mv "$wheel_dir.tmp" "$wheel_dir"
         rm -rf "$build"
     fi
+    # uninstall first: the KB fork ships glm/.git as a file, a wheel built from a plain clone as a folder
+    pip uninstall -y gsplat
     pip install --no-deps --force-reinstall "$wheel_dir"/gsplat-*.whl
     python -c "
 import inspect
