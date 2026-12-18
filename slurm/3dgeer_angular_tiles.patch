@@ -453,6 +453,20 @@ index cdb624e..57a8a3f 100644
  
          // Compute the camera ray and set the ones at the image center to
          // [0,0,1]
+diff --git a/gsplat/cuda/include/Ops.h b/gsplat/cuda/include/Ops.h
+index 69367f7..a07a1a8 100644
+--- a/gsplat/cuda/include/Ops.h
++++ b/gsplat/cuda/include/Ops.h
+@@ -612,7 +612,8 @@ rasterize_to_pixels_from_world_3dgs_bwd(
+     // gradients of outputs
+     const at::Tensor v_render_colors, // [..., C, image_height, image_width, 3]
+     const at::Tensor v_render_alphas, // [..., C, image_height, image_width, 1]
+-    const at::optional<at::Tensor> v_geer_gradient // [..., C, N, 3], optional output
++    const at::optional<at::Tensor> v_geer_gradient, // [..., C, N, 3], optional output
++    const at::optional<at::Tensor> v_rays // [..., C, H, W, 3], optional output
+ );
+ 
+ } // namespace gsplat
 diff --git a/gsplat/rendering.py b/gsplat/rendering.py
 index 57e3ba3..73db6db 100644
 --- a/gsplat/rendering.py
