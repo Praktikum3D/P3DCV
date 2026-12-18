@@ -1,6 +1,6 @@
 """[P3DCV-3DGEER] The patched 3DGEER build (slurm/3dgeer_angular_tiles.patch) against a brute-force
 reference: every pixel ray (our own kb_unproject) against every Gaussian, no tiles, no culling rule but
-the near distance, in PyTorch with autograd. Images and gradients (Gaussians and pose) must agree for
+the near distance, in PyTorch with autograd. Images and gradients (Gaussians, pose and intrinsics) must agree for
 small far Gaussians as well as for large ones next to the camera, behind it, and lenses up to 195 deg.
 Run with the patched build installed:  python scripts/check_3dgeer_angular.py
 """
@@ -99,10 +99,11 @@ def main():
             for fn in (geer, reference):
                 s = {n: v.cuda().requires_grad_(True) for n, v in make(kind).items()}
                 c = c2w0.clone().requires_grad_(True)
-                r = fn(s, c, f, k)
+                fi, ki = f.clone().requires_grad_(True), k.clone().requires_grad_(True)
+                r = fn(s, c, fi, ki)
                 img, valid = r if isinstance(r, tuple) else (r, None)
                 ((img - target) ** 2).mean().backward()
-                out.append((img.detach(), {**{n: v.grad for n, v in s.items()}, "pose": pose_tangent(c)}, valid))
+                out.append((img.detach(), {**{n: v.grad for n, v in s.items()}, "pose": pose_tangent(c), "fxfycxcy": fi.grad, "k": ki.grad}, valid))
             diff = (out[0][0] - out[1][0]).abs()
             errs = {n: float((g - out[1][1][n]).norm() / out[1][1][n].norm().clamp_min(1e-12)) for n, g in out[0][1].items()}
             good = float(diff.mean()) < 2e-3 and max(errs.values()) < 0.05

@@ -16,6 +16,8 @@ from torch import nn
 from collections import OrderedDict
 import videoio
 
+from utils import camera_utils
+
 
 @torch.no_grad()
 def get_turntable_cameras(
@@ -816,9 +818,9 @@ def render_opencv_cam_geer_kb(pc, height, width, C2W, fxfycxcy, sh_degree, near_
     for the view matrix, Ks or the radial coefficients. As on alex-developer before 25d23cb ("detour"),
     each view moves the Gaussians into its camera frame here, in PyTorch, and renders from the origin,
     and the view dependent colors are evaluated here: autograd reaches the POSE through the moved
-    Gaussians. The intrinsics and k1..k4 only describe the projection (detached): the KB camera gets no
-    render gradient through the target views (it still learns from the Gaussian placement on the input
-    views, the Plücker tokens, the GT and the reprojection losses). camera_model "fisheye" of 3DGEER is
+    Gaussians. The INTRINSICS and k1..k4 get theirs from our patch: the rasterizer computes the pixel rays
+    itself from the detached values, and returns d loss / d ray for the same rays computed here by the
+    differentiable kb_unproject (geer_rays; only the gradient is used). camera_model "fisheye" of 3DGEER is
     Kannala-Brandt with radial_coeffs [v, 4], the model of our KB head. The unmodified build drops every
     Gaussian that is large relative to its depth or beyond 90 degrees (no gradient: training went blank);
     use it with slurm/3dgeer_angular_tiles.patch, which slurm/install_gsplat_geer.sh applies. near_plane is
@@ -840,10 +842,16 @@ def render_opencv_cam_geer_kb(pc, height, width, C2W, fxfycxcy, sh_degree, near_
             K = torch.zeros(1, 3, 3, device=C2W.device)
             K[0, 0, 0], K[0, 1, 1], K[0, 0, 2], K[0, 1, 2], K[0, 2, 2] = f[0], f[1], f[2], f[3], 1.0
             rc = torch.zeros(1, 4, device=C2W.device) if radial_coeffs is None else radial_coeffs[j:j + 1].float().detach()
+            rays = None
+            if torch.is_grad_enabled() and (fxfycxcy.requires_grad or (radial_coeffs is not None and radial_coeffs.requires_grad)):
+                y, x = torch.meshgrid(torch.arange(height, device=C2W.device) + 0.5, torch.arange(width, device=C2W.device) + 0.5, indexing="ij")
+                g = fxfycxcy[j]
+                k = rc[0] if radial_coeffs is None else radial_coeffs[j].float()
+                rays = camera_utils.kb_unproject(torch.stack([(x - g[2]) / g[0], (y - g[3]) / g[1]], -1), k)[0][None]
             out, _, _ = rasterization(
                 means @ R.T + t, _quat_multiply(_rotmat_to_quat(R), quats), scales, opacity, colors[None], eye, K,
                 width, height, near_plane=near_plane, packed=False, backgrounds=bg, camera_model="fisheye",
-                radial_coeffs=rc.contiguous(), with_geer=True, with_eval3d=True,
+                radial_coeffs=rc.contiguous(), with_geer=True, with_eval3d=True, geer_rays=rays,
             )
             renders.append(out[0])
     return {"render": torch.stack(renders).permute(0, 3, 1, 2), "depth": None}

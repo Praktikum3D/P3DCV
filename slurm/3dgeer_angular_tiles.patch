@@ -1,3 +1,63 @@
+diff --git a/gsplat/cuda/_wrapper.py b/gsplat/cuda/_wrapper.py
+index 1476d66..f41d906 100644
+--- a/gsplat/cuda/_wrapper.py
++++ b/gsplat/cuda/_wrapper.py
+@@ -799,6 +799,7 @@ def rasterize_to_pixels_eval3d(
+     viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
+     pbf_bounds: Optional[Tensor] = None,  # [..., C, N, 4], GEER only
+     geer_gradient: Optional[Tensor] = None,  # [..., C, N, 3], autograd-only
++    geer_rays: Optional[Tensor] = None,  # [P3DCV] [..., C, H, W, 3], see rasterization()
+ ) -> Tuple[Tensor, Tensor]:
+     """Rasterizes Gaussians to pixels.
+ 
+@@ -951,6 +952,7 @@ def rasterize_to_pixels_eval3d(
+         viewmats_rs.contiguous() if viewmats_rs is not None else None,
+         pbf_bounds,
+         geer_gradient,
++        geer_rays.contiguous() if geer_rays is not None else None,
+     )
+ 
+     if padded_channels > 0:
+@@ -1589,6 +1591,7 @@ class _RasterizeToPixelsEval3D(torch.autograd.Function):
+         viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
+         pbf_bounds: Optional[Tensor] = None,  # [..., C, N, 4], GEER only
+         geer_gradient: Optional[Tensor] = None,  # [..., C, N, 3], autograd-only
++        geer_rays: Optional[Tensor] = None,  # [P3DCV] [..., C, H, W, 3], autograd-only
+     ) -> Tuple[Tensor, Tensor]:
+         ut_params = ut_params.to_cpp()
+         rs_type = rolling_shutter.to_cpp()
+@@ -1657,6 +1660,7 @@ class _RasterizeToPixelsEval3D(torch.autograd.Function):
+         ctx.camera_model_type = camera_model_type
+         ctx.tile_size = tile_size
+         ctx.ftheta_coeffs = ftheta_coeffs
++        ctx.rays_shape = geer_rays.shape if geer_rays is not None else None
+ 
+         return render_colors, render_alphas
+ 
+@@ -1697,6 +1701,7 @@ class _RasterizeToPixelsEval3D(torch.autograd.Function):
+         v_geer_gradient = (
+             torch.zeros_like(geer_gradient) if geer_gradient is not None else None
+         )
++        v_rays = means.new_zeros(ctx.rays_shape) if ctx.rays_shape is not None else None
+ 
+         (v_means, v_quats, v_scales, v_colors, v_opacities,) = _make_lazy_cuda_func(
+             "rasterize_to_pixels_from_world_3dgs_bwd"
+@@ -1729,6 +1734,7 @@ class _RasterizeToPixelsEval3D(torch.autograd.Function):
+             v_render_colors.contiguous(),
+             v_render_alphas.contiguous(),
+             v_geer_gradient,
++            v_rays,
+         )
+ 
+         if ctx.needs_input_grad[5]:  # backgrounds
+@@ -1766,6 +1772,7 @@ class _RasterizeToPixelsEval3D(torch.autograd.Function):
+             None,  # viewmats_rs
+             None,  # pbf_bounds
+             v_geer_gradient,
++            v_rays,
+         )
+ 
+ 
 diff --git a/gsplat/cuda/csrc/IntersectGEERTile.cu b/gsplat/cuda/csrc/IntersectGEERTile.cu
 index ed6044f..54367ee 100644
 --- a/gsplat/cuda/csrc/IntersectGEERTile.cu
@@ -110,11 +170,81 @@ index ed6044f..54367ee 100644
  	float3 p_view;
  	if (!in_frustum(idx, means3D, viewmatrix, near_plane, far_plane,
          p_view
+diff --git a/gsplat/cuda/csrc/Rasterization.cpp b/gsplat/cuda/csrc/Rasterization.cpp
+index d86a27b..9a532d7 100644
+--- a/gsplat/cuda/csrc/Rasterization.cpp
++++ b/gsplat/cuda/csrc/Rasterization.cpp
+@@ -867,7 +867,8 @@ rasterize_to_pixels_from_world_3dgs_bwd(
+     // gradients of outputs
+     const at::Tensor v_render_colors, // [..., C, image_height, image_width, 3]
+     const at::Tensor v_render_alphas, // [..., C, image_height, image_width, 1]
+-    const at::optional<at::Tensor> v_geer_gradient // [..., C, N, 3], optional output
++    const at::optional<at::Tensor> v_geer_gradient, // [..., C, N, 3], optional output
++    const at::optional<at::Tensor> v_rays // [..., C, H, W, 3], optional output
+ ) {
+     DEVICE_GUARD(means);
+     CHECK_INPUT(means);
+@@ -887,6 +888,9 @@ rasterize_to_pixels_from_world_3dgs_bwd(
+     if (v_geer_gradient.has_value()) {
+         CHECK_INPUT(v_geer_gradient.value());
+     }
++    if (v_rays.has_value()) {
++        CHECK_INPUT(v_rays.value());
++    }
+     if (backgrounds.has_value()) {
+         CHECK_INPUT(backgrounds.value());
+     }
+@@ -945,7 +949,8 @@ rasterize_to_pixels_from_world_3dgs_bwd(
+             v_scales,                                                          \
+             v_colors,                                                          \
+             v_opacities,                                                       \
+-            v_geer_gradient                                                    \
++            v_geer_gradient,                                                   \
++            v_rays                                                             \
+         );                                                                     \
+         break;
+ 
+diff --git a/gsplat/cuda/csrc/Rasterization.h b/gsplat/cuda/csrc/Rasterization.h
+index 73098c4..3313b58 100644
+--- a/gsplat/cuda/csrc/Rasterization.h
++++ b/gsplat/cuda/csrc/Rasterization.h
+@@ -276,7 +276,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+     at::Tensor v_scales,     // [..., N, 3]
+     at::Tensor v_colors,     // [..., C, N, 3] or [nnz, 3]
+     at::Tensor v_opacities,  // [..., C, N] or [nnz]
+-    const at::optional<at::Tensor> v_geer_gradient // [..., C, N, 3], optional
++    const at::optional<at::Tensor> v_geer_gradient, // [..., C, N, 3], optional
++    const at::optional<at::Tensor> v_rays // [..., C, H, W, 3], optional
+ ) ;
+ 
+ } // namespace gsplat
+\ No newline at end of file
 diff --git a/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSBwd.cu b/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSBwd.cu
-index 84ac379..9224584 100644
+index 84ac379..0bfbe14 100644
 --- a/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSBwd.cu
 +++ b/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSBwd.cu
-@@ -301,6 +301,9 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+@@ -65,7 +65,8 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+     vec3 *__restrict__ v_scales,       // [B, N, 3]
+     scalar_t *__restrict__ v_colors,   // [B, C, N, CDIM] or [nnz, CDIM]
+     scalar_t *__restrict__ v_opacities, // [B, C, N] or [nnz]
+-    vec3 *__restrict__ v_geer_gradient  // [B, C, N, 3], optional
++    vec3 *__restrict__ v_geer_gradient,  // [B, C, N, 3], optional
++    vec3 *__restrict__ v_rays // [P3DCV] [B, C, H, W, 3], optional: d loss / d ray direction
+ ) {
+     auto block = cg::this_thread_block();
+     uint32_t iid = block.group_index().x;
+@@ -82,6 +83,10 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+     if (backgrounds != nullptr) {
+         backgrounds += iid * CDIM;
+     }
++    if (v_rays != nullptr) {
++        v_rays += iid * image_height * image_width;
++    }
++    vec3 v_ray_d = {0.f, 0.f, 0.f};
+     if (masks != nullptr) {
+         masks += iid * tile_height * tile_width;
+     }
+@@ -301,6 +306,9 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
  
                  vis = __expf(power);
                  alpha = min(0.99f, opac * vis);
@@ -124,6 +254,57 @@ index 84ac379..9224584 100644
                  if (power > 0.f || alpha < 1.f / 255.f) {
                      valid = false;
                  }
+@@ -356,6 +364,9 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+                     mat3 v_Mt = glm::outerProduct(v_grd, ray_d) + 
+                         glm::outerProduct(v_gro, o_minus_mu);
+                     vec3 v_o_minus_mu = glm::transpose(Mt) * v_gro;
++                    if (v_rays != nullptr) {
++                        v_ray_d += glm::transpose(Mt) * v_grd; // grd = Mt * ray_d
++                    }
+ 
+                     if (v_geer_gradient != nullptr) {
+                         const vec3 v_gro_abs = {
+@@ -425,6 +436,10 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+             }
+         }
+     }
++    // one thread per pixel: no atomics needed
++    if (v_rays != nullptr && done) {
++        v_rays[pix_id] = v_ray_d;
++    }
+ }
+ 
+ template <uint32_t CDIM>
+@@ -470,7 +485,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+     at::Tensor v_scales,     // [..., N, 3]
+     at::Tensor v_colors,     // [..., C, N, 3] or [nnz, 3]
+     at::Tensor v_opacities,  // [..., C, N] or [nnz]
+-    const at::optional<at::Tensor> v_geer_gradient // [..., C, N, 3], optional
++    const at::optional<at::Tensor> v_geer_gradient, // [..., C, N, 3], optional
++    const at::optional<at::Tensor> v_rays // [..., C, H, W, 3], optional
+ ) {
+     bool packed = opacities.dim() == 1;
+     assert (packed == false); // only support non-packed for now
+@@ -573,6 +589,9 @@ void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+                 ? reinterpret_cast<vec3 *>(
+                       v_geer_gradient.value().data_ptr<float>()
+                   )
++                : nullptr,
++            v_rays.has_value()
++                ? reinterpret_cast<vec3 *>(v_rays.value().data_ptr<float>())
+                 : nullptr
+         );
+ }
+@@ -615,7 +634,8 @@ void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+         at::Tensor v_scales,                                                   \
+         at::Tensor v_colors,                                                   \
+         at::Tensor v_opacities,                                                \
+-        const at::optional<at::Tensor> v_geer_gradient                        \
++        const at::optional<at::Tensor> v_geer_gradient,                       \
++        const at::optional<at::Tensor> v_rays                                 \
+     );
+ 
+ __INS__(1)
 diff --git a/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSFwd.cu b/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSFwd.cu
 index a4e8300..a4ef385 100644
 --- a/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSFwd.cu
@@ -272,3 +453,41 @@ index cdb624e..57a8a3f 100644
  
          // Compute the camera ray and set the ones at the image center to
          // [0,0,1]
+diff --git a/gsplat/rendering.py b/gsplat/rendering.py
+index 57e3ba3..73db6db 100644
+--- a/gsplat/rendering.py
++++ b/gsplat/rendering.py
+@@ -134,6 +134,7 @@ def rasterization(
+     covars: Optional[Tensor] = None,
+     with_ut: bool = False,
+     with_geer: bool = False,
++    geer_rays: Optional[Tensor] = None,
+     with_eval3d: bool = False,
+     # distortion
+     radial_coeffs: Optional[Tensor] = None,  # [..., C, 6] or [..., C, 4]
+@@ -286,6 +287,9 @@ def rasterization(
+             `scales` will be ignored. [..., N, 3, 3], Default is None.
+         with_ut: Whether to use Unscented Transform (UT) for projection. Default is False.
+         with_geer: Whether to use 3DGEER for projection. Default is False.
++        geer_rays: [P3DCV] [..., C, H, W, 3] world ray direction of every pixel for exactly the camera given by
++            viewmats, Ks and the distortion. The values are NOT used (the rasterizer computes its own rays); they
++            only receive the gradient, so that it reaches the intrinsics they were computed from.
+             When autograd is enabled, also returns the auxiliary densification
+             tensor in meta["geer_gradient"], whose gradient is populated by backward.
+         with_eval3d: Whether to calculate Gaussian response in 3D world space, instead
+@@ -838,6 +842,7 @@ def rasterization(
+                     viewmats_rs=viewmats_rs,
+                     pbf_bounds=pbf_bounds if with_geer else None,
+                     geer_gradient=geer_gradient,
++                    geer_rays=geer_rays,
+                 )
+             else:
+                 render_colors_, render_alphas_ = rasterize_to_pixels(
+@@ -883,6 +888,7 @@ def rasterization(
+                 viewmats_rs=viewmats_rs,
+                 pbf_bounds=pbf_bounds if with_geer else None,
+                 geer_gradient=geer_gradient,
++                geer_rays=geer_rays,
+             )
+         else:
+             render_colors, render_alphas = rasterize_to_pixels(

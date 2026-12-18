@@ -3,8 +3,8 @@
 # build (Praktikum3D/3dgeer gsplat-geer @ f15cee2) + slurm/3dgeer_angular_tiles.patch.
 # The first try (erayzer_train_kb_gt_reproj_3dgeer_public.yaml, unpatched) went blank: 3DGEER drops Gaussians
 # that are large relative to their depth, and those get no gradient any more.
-# As before there is NO INTRINSICS RENDER GRADIENT: poses get theirs by moving the Gaussians into the camera
-# frame in PyTorch; the KB intrinsics learn from the placement, the tokens, the GT floor and reprojection.
+# Job 35425 ran without intrinsics render gradient; since then the patch returns it (geer_rays). Poses get theirs by moving the Gaussians into the camera
+# frame in PyTorch.
 #   sbatch --job-name=kb-gt-reproj-3dgeer-fix --export=ALL,GSPLAT_BUILD=geer,CONFIG=config/erayzer_train_kb_gt_reproj_3dgeer_fix.yaml,RUN_NAME=kb-gt-reproj-3dgeer-fix slurm/train_frozen_dl3dv.sh
 # [P3DCV-GT-REPROJ] erayzer_train_kb_gt_stage.yaml (supervised GT stage on the TartanAir camera
 # augmentation: rays, FOV, relative poses; the KB camera learns from step 0) with two changes:

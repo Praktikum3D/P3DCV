@@ -18,6 +18,7 @@ GEER_COMMIT="${GEER_COMMIT:-f15cee225206944e38acdd0ab4a7ab4e4aae78a1}"
 # Gaussians get tiles from the cone of directions they cover instead of 3DGEER's tangent-space PBF, which drops
 # every Gaussian that is large relative to its depth, far off axis or behind the camera plane; and the fisheye
 # rays are solved by bisection (the original Newton solve leaves pixels of strongly distorted lenses empty).
+# The backward pass also returns the gradient of every pixel ray (geer_rays), for the intrinsics.
 # Checked against a brute-force renderer by scripts/check_3dgeer_angular.py.
 GEER_PATCH="${GEER_PATCH-$(dirname "${BASH_SOURCE[0]}")/3dgeer_angular_tiles.patch}"
 
@@ -58,7 +59,8 @@ install_gsplat_geer() {
     python -c "
 import inspect
 from gsplat import rasterization
-assert 'with_geer' in inspect.signature(rasterization).parameters, 'the installed gsplat is not the 3DGEER build'
+p = inspect.signature(rasterization).parameters
+assert 'with_geer' in p and ('geer_rays' in p or not '$patch'), 'the installed gsplat is not the (patched) 3DGEER build'
 import gsplat; print('using the public 3DGEER build of gsplat:', gsplat.__file__)
 "
 }
