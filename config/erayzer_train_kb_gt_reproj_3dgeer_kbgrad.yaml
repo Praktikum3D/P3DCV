@@ -1,11 +1,11 @@
 # [P3DCV-3DGEER] kb-gt-reproj-3dgeer-kbgrad: erayzer_train_kb_gt_reproj.yaml (KB head, GT floor 0.1 + v2
 # reprojection, same data mix incl. DL3DV, same schedules), only the RENDERER changes: the public 3DGEER
 # build (Praktikum3D/3dgeer gsplat-geer @ f15cee2) + slurm/3dgeer_angular_tiles.patch.
-# The first try (erayzer_train_kb_gt_reproj_3dgeer_public.yaml, unpatched) went blank: 3DGEER drops Gaussians
-# that are large relative to their depth, and those get no gradient any more.
-# Unlike kb-gt-reproj-3dgeer-fix (job 35425), the patch now also returns the gradient of every pixel ray, so theta_e
+# The patch is needed: unpatched 3DGEER drops Gaussians that are large relative to their depth, those get no
+# gradient any more and the renders go blank.
+# The patch also returns the gradient of every pixel ray, so theta_e
 # and k1..k4 get a render gradient through the target views, as with our gsplat-KB fork.
-#   sbatch --job-name=kb-gt-reproj-3dgeer-kbgrad --export=ALL,GSPLAT_BUILD=geer,CONFIG=config/erayzer_train_kb_gt_reproj_3dgeer_kbgrad.yaml,RUN_NAME=kb-gt-reproj-3dgeer-kbgrad slurm/train_frozen_dl3dv.sh
+#   sbatch --job-name=kb-gt-reproj-3dgeer-kbgrad-v2 --export=ALL,GSPLAT_BUILD=geer,CONFIG=config/erayzer_train_kb_gt_reproj_3dgeer_kbgrad.yaml,RUN_NAME=kb-gt-reproj-3dgeer-kbgrad-v2 slurm/train_frozen_dl3dv.sh
 # [P3DCV-GT-REPROJ] erayzer_train_kb_gt_stage.yaml (supervised GT stage on the TartanAir camera
 # augmentation: rays, FOV, relative poses; the KB camera learns from step 0) with two changes:
 #   * the GT weight never fades to 0: 1 until step 3000, then linear to a floor of 0.1 at 6000
@@ -138,7 +138,7 @@ model:
 
 training:
   dataset: mixed
-  checkpoint_dir: /mnt/projects/p3dcv/anycam/checkpoints/runs/kb-gt-reproj-3dgeer-kbgrad  # overridden by slurm/train_frozen_dl3dv.sh
+  checkpoint_dir: /mnt/projects/p3dcv/anycam/checkpoints/runs/kb-gt-reproj-3dgeer-kbgrad-v2  # overridden by slurm/train_frozen_dl3dv.sh
   resume_ckpt: /mnt/projects/p3dcv/anycam/checkpoints/pretrained/erayzer_multi.pt
   reset_training_state: true
 

@@ -11,9 +11,9 @@ source "${REPO_DIR:-/mnt/home/$USER/code/P3DCV}/slurm/common.sh"
 export WHEEL_CACHE="${WHEEL_CACHE:-/mnt/home/$USER/.cache/p3dcv-gsplat-kb}"
 OUT="/mnt/home/$USER/runs/diag-3dgeer-$SLURM_JOB_ID"
 mkdir -p "$OUT"
-A="$RUNS_DIR/kb-gt-reproj-3dgeer-public"; B="$RUNS_DIR/kb-gt-reproj"
+A="$RUNS_DIR/kb-gt-reproj-3dgeer-kbgrad-v2"; B="$RUNS_DIR/kb-gt-reproj"
 # CKPTS: space separated NAME=ckpt.pt:config.yaml
-CKPTS="${CKPTS:-geer=$A/last.pt:$A/config.yaml kbfork=$B/last.pt:$B/config.yaml}"
+CKPTS="${CKPTS:-geer=$A/ckpt_0000000000015000.pt:$A/config.yaml kbfork=$B/last.pt:$B/config.yaml}"
 # DUMP: d.pt of an earlier run of this script; only measure the render gradient for the camera on it
 if [ -n "${DUMP:-}" ]; then
     in_container bash -c "cd '$REPO_DIR' && export WHEEL_CACHE='$WHEEL_CACHE' && source slurm/common.sh && \

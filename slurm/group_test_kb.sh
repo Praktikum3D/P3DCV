@@ -8,8 +8,8 @@
 
 # [P3DCV-3DGEER] slurm/group_test.sh that installs the renderer of a KB-head checkpoint first:
 # the gsplat KB fork (default) or, with GSPLAT_BUILD=geer, the public 3DGEER build
-# (model.renderer: geer, e.g. kb-gt-reproj-3dgeer-public; see slurm/install_gsplat_geer.sh).
-#   sbatch --export=ALL,GSPLAT_BUILD=geer,RUN=kb-gt-reproj-3dgeer-public slurm/group_test_kb.sh
+# (model.renderer: geer, e.g. kb-gt-reproj-3dgeer-kbgrad-v2; see slurm/install_gsplat_geer.sh).
+#   sbatch --export=ALL,GSPLAT_BUILD=geer,RUN=kb-gt-reproj-3dgeer-kbgrad-v2 slurm/group_test_kb.sh
 # Runs the group test (docs/group_benchmark.md) on one checkpoint of any branch.
 #
 #   sbatch --export=ALL,RUN=kb-frozen-dl3dv-enc slurm/group_test_kb.sh         # a folder in $RUNS_DIR
