@@ -254,6 +254,20 @@ def test_kb_config_files_load():
     assert [s.from_step for s in cfg.training.camera_schedule] == [0, 1000, 3000, 8000]
     assert cfg.training.camera_schedule[2].learn == ["theta_e", "k1", "k2"]
     assert ch.parse_camera_schedule(cfg.training.camera_schedule) is not None
-    mixed = load_config("erayzer_train_kb_mixed.yaml")
-    assert mixed.dataset.name == "mixed" and set(mixed.dataset.mix) == {"tartanair", "dl3dv"}
+    mixed = load_config("erayzer_train_kb_gt_reproj_3dgeer_kbgrad.yaml")
+    assert mixed.dataset.name == "mixed" and set(mixed.dataset.mix) == {"tartanair_fish", "tartanair_front", "dl3dv"}
     assert mixed.training.checkpoint_dir != cfg.training.checkpoint_dir
+
+
+def test_no_ray_share():
+    from training.validation import no_ray_share
+    data = torch.ones(2, 3, 1, 4, 4)
+    data[:, :, :, 0] = 0  # black border, not the camera's fault
+    batch = {"image": torch.zeros(2, 3, 3, 4, 4), "data_mask": data}
+    mask = torch.ones(2, 2, 1, 4, 4, dtype=torch.bool)
+    mask[:, :, :, 0] = False
+    mask[1, :, :, 3] = False  # sample 1 has no ray on one of the three valid rows
+    result = {"target_idx": torch.tensor([[0, 2], [1, 2]]), "target_mask": mask}
+    share = no_ray_share(result, batch)
+    assert share[0] == 0 and abs(share[1] - 1 / 3) < 1e-6
+    assert no_ray_share({"target_mask": None}, batch) == [0.0, 0.0]

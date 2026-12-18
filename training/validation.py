@@ -161,12 +161,14 @@ def run_validation(
                         batch, prediction_from_result(result, batch, "pinhole"),
                         ray_grid=int(validation.get("ray_grid", 64)), with_lpips=False,
                     )
+                    no_ray = no_ray_share(result, batch)
                     for i, row in enumerate(group_rows):
                         keep = {k: float(v) for k, v in row.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
                         if loss is not None:
                             keep["loss"] = float(loss.loss)
                         if result.get("theta_e") is not None:
                             keep["theta_e_deg"] = math.degrees(float(result.theta_e[i]))
+                        keep["no_ray"], keep["folded"] = no_ray[i], float(no_ray[i] > 1e-3)
                         keep["theta_e_gt_deg"] = float(row["fov_gt_deg"]) / 2.0
                         keep["_gt_model"] = row["gt_model"]
                         rows.append(keep)
@@ -211,6 +213,18 @@ def run_validation(
     return out
 
 
+def no_ray_share(result, batch) -> List[float]:
+    """[P3DCV-3DGEER] Per sample: share of the real target pixels for which the predicted KB camera has no ray (its
+    curve folds inside the image). The renderers leave them white."""
+    b = batch["image"].shape[0]
+    mask = result.get("target_mask")
+    if mask is None or batch.get("data_mask") is None:
+        return [0.0] * b
+    idx = result["target_idx"].reshape(b, -1).long()
+    given = torch.stack([batch["data_mask"][i][idx[i]] > 0.5 for i in range(b)]).reshape(mask.shape)
+    return [float(1 - (mask[i] & given[i]).sum() / given[i].sum().clamp_min(1)) for i in range(b)]
+
+
 def format_validation(step: int, metrics: Dict[str, Any]) -> str:
     levels = sorted({k.split("/")[1] if k.count("/") == 2 else "/".join(k.split("/")[1:-1])
                      for k in metrics if k.startswith("val/") and k.count("/") >= 2})
@@ -220,6 +234,7 @@ def format_validation(step: int, metrics: Dict[str, Any]) -> str:
         parts = []
         for key, fmt in (("psnr", "{:.2f}"), ("ssim", "{:.3f}"), ("RPA@5", "{:.3f}"), ("RPA@15", "{:.3f}"),
                          ("ray_err_deg", "{:.2f}"), ("theta_e_deg", "{:.1f}"), ("theta_e_gt_deg", "{:.1f}"),
+                         ("no_ray", "{:.3f}"), ("folded", "{:.2f}"),
                          ("num_samples", "{:.0f}")):
             if p + key in metrics:
                 parts.append(f"{key}=" + fmt.format(metrics[p + key]))
