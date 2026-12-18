@@ -77,6 +77,14 @@ def geer(s, c2w, f, k):
     return gr.render_opencv_cam_geer_kb(pc, S, S, c2w[None], f[None], 1, near_plane=NEAR, radial_coeffs=k[None])["render"][0]
 
 
+def pose_tangent(c):
+    """Gradient along the 6 rigid motions of the camera. The entries of c2w.grad themselves are not
+    comparable: they also hold directions that leave SE(3), which depend on how R is inverted."""
+    R, G = c.detach()[:3, :3], c.grad
+    A = R.T @ G[:3, :3]
+    return torch.stack([A[2, 1] - A[1, 2], A[0, 2] - A[2, 0], A[1, 0] - A[0, 1], *(R.T @ G[:3, 3])])
+
+
 def main():
     ok = True
     a = 0.3
@@ -94,7 +102,7 @@ def main():
                 r = fn(s, c, f, k)
                 img, valid = r if isinstance(r, tuple) else (r, None)
                 ((img - target) ** 2).mean().backward()
-                out.append((img.detach(), {**{n: v.grad for n, v in s.items()}, "pose": c.grad[:3]}, valid))
+                out.append((img.detach(), {**{n: v.grad for n, v in s.items()}, "pose": pose_tangent(c)}, valid))
             diff = (out[0][0] - out[1][0]).abs()
             errs = {n: float((g - out[1][1][n]).norm() / out[1][1][n].norm().clamp_min(1e-12)) for n, g in out[0][1].items()}
             good = float(diff.mean()) < 2e-3 and max(errs.values()) < 0.05
