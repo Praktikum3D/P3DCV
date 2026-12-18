@@ -155,6 +155,22 @@ def test_monotone_penalty_positive_and_gradient_fixes_it():
     assert bool(low.any()) and bool((after[low] > before[low]).all())
 
 
+def test_monotone_penalty_sees_past_a_fold_inside_the_image():
+    """kb-gt-reproj-3dgeer-kbgrad, step 4000: psi folds between theta_e and the corner. The check must not stop at the fold."""
+    k = torch.tensor([[.2037, -.1094, -.0733, .0267], [.1738, -.0841, -.0417, .0137]])
+    f = torch.tensor([110.0, 101.0]) / 256
+    theta_e = ch.kb_theta_at_radius(0.5 / f, k)
+    fold = cu.kb_theta_max(k)
+    hi = ch.kb_penalty_theta_hi(theta_e, f, k)
+    assert bool((hi > fold + 20 * DEG).all())
+    assert float(ch.kb_monotone_penalty(k, hi)) > 5 * float(ch.kb_monotone_penalty(k, fold))
+    for _ in range(3000):  # descending the penalty removes the fold
+        k = k.detach().requires_grad_(True)
+        ch.kb_monotone_penalty(k, ch.kb_penalty_theta_hi(theta_e, f, k)).backward()
+        k = k - 1e-2 * k.grad
+    assert bool((cu.kb_theta_max(k.detach()) >= ch.kb_theta_corner(f, k) + 1e-3).all())
+
+
 # ----------------------------------------------------------------------------- 5 / 6
 
 

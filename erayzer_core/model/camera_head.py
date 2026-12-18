@@ -252,7 +252,14 @@ def kb_penalty_theta_hi(theta_e: torch.Tensor, f: torch.Tensor, radial_coeffs: t
     angle collapses towards 0; taking theta_e as well keeps the penalty active
     on [0, theta_e] in that case.
     """
-    return torch.maximum(kb_theta_corner(f, radial_coeffs, aspect_wh), theta_e.detach().float())
+    f, theta_e = f.detach().float(), theta_e.detach().float()
+    corner = kb_theta_corner(f, radial_coeffs, aspect_wh)
+    # [P3DCV-3DGEER] psi folds inside the image: kb_theta_corner stops at the fold, where the penalty is
+    # almost 0 however bad the fold is. Check up to the corner angle of an equidistant lens of the same theta_e.
+    diag = torch.sqrt(1.0 + (1.0 / torch.as_tensor(aspect_wh, dtype=torch.float32, device=f.device)) ** 2)
+    folded = camera_utils.kb_psi(corner, radial_coeffs.detach().float()) < 0.999 * 0.5 * diag / f
+    beyond = (theta_e * diag).clamp(max=camera_utils.KB_DEFAULT_MAX_THETA)
+    return torch.maximum(torch.where(folded, torch.maximum(beyond, corner), corner), theta_e)
 
 
 def kb_monotone_penalty(
