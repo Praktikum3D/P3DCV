@@ -107,6 +107,29 @@ def cull_stats(d, near):
             "dist q5/50/95 %s | max scale %s" % (float(keep.float().mean()), r[0], r[1], r[2], r[3], r[4], fmt(last[0]), fmt(S.max(-1)[0])))
 
 
+def radial_stats(x, d):
+    """Camera of the first view, and per image-radius bin: ray angle, invalid rays, MSE, signed colour error, white pixels."""
+    from utils import camera_utils as cu
+    H, W = x.shape[-2:]
+    v, u = torch.meshgrid(torch.arange(H, device=x.device) + .5, torch.arange(W, device=x.device) + .5, indexing="ij")
+    f, k = d["fxfycxcy"][:, None, None], d["rc"][:, None, None].float()
+    rays, ok = cu.kb_unproject(torch.stack([(u - f[..., 2]) / f[..., 0], (v - f[..., 3]) / f[..., 1]], -1), k)
+    th = torch.rad2deg(torch.acos(rays[..., 2].clamp(-1, 1)))
+    rad = (((u - W / 2) / (W / 2)) ** 2 + ((v - H / 2) / (H / 2)) ** 2).sqrt()
+    m = d["mask"].to(x)[:, 0] > .5
+    e = x.clamp(0, 1) - d["target"]
+    print("     fxfycxcy %s k %s theta_max %.1f" % ([round(a, 1) for a in d["fxfycxcy"][0].tolist()], [round(a, 4) for a in d["rc"][0].tolist()],
+                                                  math.degrees(float(cu.kb_theta_max(d["rc"][0].float(), cu.KB_DEFAULT_MAX_THETA)))))
+    for lo, hi in ((0, .4), (.4, .7), (.7, .9), (.9, 1.0), (1.0, 1.15), (1.15, 1.5)):
+        s = ((rad >= lo) & (rad < hi))[None] & m
+        n = int(s.sum())
+        if n:
+            g, o = e.permute(0, 2, 3, 1)[s], s & ok
+            print("     r %.2f-%.2f share %.2f | theta %5.1f | invalid ray %.3f | mse %.4f | mean err %+.3f | white %.3f" % (
+                lo, hi, n / int(m.sum()), float(th[o].mean()) if bool(o.any()) else -1, 1 - int(o.sum()) / n, float((g ** 2).mean()),
+                float(g.mean()), float((x.permute(0, 2, 3, 1)[s].min(-1).values > .98).float().mean())))
+
+
 def render(args):
     import torchvision
     from erayzer_core.model import gaussians_renderer as gr
@@ -128,6 +151,7 @@ def render(args):
                 line += " | near %.2f psnr %5.2f" % (near, psnr(x, d))
                 imgs.append(torch.cat([d["target"][0], x[0].clamp(0, 1)], -1).cpu())
             print(line, flush=True)
+            radial_stats(x, d)
             if args.phase == "geer":
                 print("     near 0.20:", cull_stats(d, 0.2))
                 print("     near 0.01:", cull_stats(d, 0.01), flush=True)
