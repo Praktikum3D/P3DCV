@@ -112,6 +112,30 @@ def main():
                 lens, kind, float(diff.mean()), float(diff.max()), float(out[1][2].float().mean()),
                 float((out[1][0].min(0)[0] < 0.99).float().mean()),
                 " ".join("%s %.3f" % i for i in errs.items()), "ok" if good else "FAIL"), flush=True)
+    # finite differences of the 3DGEER render itself in the half field of view (zoom of fx, fy) and k1..k4; only
+    # printed: Gaussians crossing the 1/255 threshold make single differences noisy, the reference above decides
+    low = F.interpolate(torch.rand(1, 3, 4, 4, generator=torch.Generator().manual_seed(5)), (S, S), mode="bicubic")[0].cuda()
+    for lens, (half, k) in LENSES.items():
+        k = torch.tensor(k, dtype=torch.float32).cuda()
+        fx = S / 2 / float(camera_utils.kb_psi(torch.tensor(math.radians(half)).cuda(), k))
+        f = torch.tensor([fx, fx * 1.01, S / 2 + 0.7, S / 2 - 0.4]).cuda()
+        s = {n: v.cuda() for n, v in make("mixed").items()}
+
+        def loss(p):
+            fp = torch.cat([f[:2] * torch.exp(p[0]), f[2:]])
+            return ((geer(s, c2w0, fp, k + p[1:]).double() - low) ** 2).mean()
+
+        p = torch.zeros(5).cuda().requires_grad_(True)
+        loss(p).backward()
+        tm = math.radians(half)
+        fd = []
+        for i in range(5):
+            e = torch.zeros(5).cuda()
+            e[i] = 4e-3 if i == 0 else 4e-3 / tm ** (2 * i)
+            with torch.no_grad():
+                fd.append(float((loss(e) - loss(-e)) / (2 * e[i])))
+        print("%-18s d loss / d (zoom, k1..k4): returned %s | finite differences %s" % (
+            lens, " ".join("%+.2e" % v for v in p.grad.tolist()), " ".join("%+.2e" % v for v in fd)), flush=True)
     print("ANGULAR CHECK", "PASSED" if ok else "FAILED")
     return 0 if ok else 1
 
