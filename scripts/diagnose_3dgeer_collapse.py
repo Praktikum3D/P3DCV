@@ -1,0 +1,140 @@
+"""[P3DCV-3DGEER] Why do the renders of a 3DGEER-trained checkpoint go blank?
+
+  --phase dump --ckpt NAME=ckpt.pt:config.yaml [...]   predict Gaussians + cameras of a few group-test samples
+  --phase geer   render the dump with 3DGEER, count the Gaussians its tile assignment drops and why
+  --phase kb     render the same dump with the gsplat KB fork
+Each phase needs the matching gsplat build installed (dump: any). Read only, writes to --out.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "erayzer_core")]
+
+CAMS = ["pinhole_fov60", "pinhole_fov90", "fisheye_fov120", "fisheye_fov150", "fisheye_fov195"]
+
+
+def dump(args):
+    import evaluate
+    from easydict import EasyDict as edict
+    from evaluation.adapters import ERayZerPredictor
+    from evaluation.group_test import _collate, build_test_datasets, load_protocol
+
+    protocol = load_protocol("config/group_test_v1.yaml")
+    ds = build_test_datasets(protocol)["tartanair"]
+    per_window = len(protocol.sources.tartanair.cameras.list)
+    n_windows = len(ds) // per_window
+    windows = [0, n_windows // 2]  # one window of each test environment
+    picks = [i for w in windows for i in range(w * per_window, (w + 1) * per_window)]
+    samples = [s for s in (ds[i] for i in picks) if s["camera_id"] in CAMS]
+    print("samples", [s["sample_id"] for s in samples], flush=True)
+    out = []
+    for spec in args.ckpt:
+        name, rest = spec.split("=", 1)
+        ckpt, cfg = rest.split(":", 1)
+        pred = ERayZerPredictor(evaluate.load_config(cfg, []), ckpt, torch.device("cuda"), 10, 5)
+        model = getattr(pred.model, "module", pred.model)
+        got = {}
+
+        def fake(xyz, features, scaling, rotation, opacity, height, width, C2W, fxfycxcy, *a, **k):
+            got.update(xyz=xyz, features=features, scaling=scaling, rotation=rotation, opacity=opacity, C2W=C2W,
+                       fxfycxcy=fxfycxcy, rc=k.get("radial_coeffs"))
+            return edict(render=torch.zeros(*C2W.shape[:2], 3, height, width, device=xyz.device), depth=None, alpha=None)
+
+        model.renderer.forward = fake
+        for s in samples:
+            batch = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in _collate([s]).items()}
+            r = pred(batch)
+            idx = r["target_idx"].reshape(-1).long()
+            d = {k: v[0].detach().float().cpu() for k, v in got.items()}
+            d.update(ckpt=name, camera=s["camera_id"], env=s["environment"], target=s["image"][idx.cpu()],
+                     mask=s["data_mask"][idx.cpu()])
+            out.append(d)
+        del pred, model
+        torch.cuda.empty_cache()
+    torch.save(out, args.out)
+
+
+def pc_of(d):
+    import torch.nn.functional as F
+    return SimpleNamespace(get_xyz=d["xyz"], get_rotation=F.normalize(d["rotation"], dim=-1), get_scaling=d["scaling"].exp(),
+                           get_opacity=d["opacity"].sigmoid(), get_features=d["features"])
+
+
+def psnr(x, d):
+    m = d["mask"].to(x)
+    return float(-10 * torch.log10((((x.clamp(0, 1) - d["target"]) ** 2) * m).sum() / (m.sum() * 3)))
+
+
+def quat2mat(q):
+    w, x, y, z = q.unbind(-1)
+    return torch.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), 2 * (x * y + w * z), 1 - 2 * (x * x + z * z),
+                        2 * (y * z - w * x), 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1).reshape(-1, 3, 3)
+
+
+def cull_stats(d, near):
+    """Fractions (mean over views) of the opaque-enough Gaussians, by the rules of IntersectGEERTile.cu."""
+    pc = pc_of(d)
+    R, S = quat2mat(pc.get_rotation), pc.get_scaling
+    keep = pc.get_opacity[:, 0] >= 1 / 255
+    rows = []
+    for c2w in d["C2W"]:
+        w2c = c2w.inverse()
+        p = pc.get_xyz @ w2c[:3, :3].T + w2c[:3, 3]
+        dist, z = p.norm(dim=-1), p[:, 2]
+        M = (w2c[:3, :3] @ R) * S[:, None, :]
+        cov = M @ M.transpose(1, 2)
+        T = 9 * cov - p[:, :, None] * p[:, None, :]
+        bad = ((T[:, 0, 2] ** 2 - T[:, 2, 2] * T[:, 0, 0]) < 0) | ((T[:, 1, 2] ** 2 - T[:, 2, 2] * T[:, 1, 1]) < 0)
+        zc = z <= near
+        rows.append(torch.stack([x[keep].float().mean() for x in (zc, zc & (dist > near), dist <= near, ~zc & bad, ~zc & ~bad)]))
+        last = (dist, z)
+    r = torch.stack(rows).mean(0).tolist()
+    q = torch.tensor([.05, .5, .95], device=dist.device)
+    fmt = lambda v: "/".join("%.3f" % x for x in torch.quantile(v[keep][::max(1, int(keep.sum()) // 200000)], q).tolist())  # noqa: E731
+    return ("opacity>1/255 %.2f | z<=near %.3f (of which dist>near %.3f; dist<=near %.3f) | cone rule %.3f | kept %.3f | "
+            "dist q5/50/95 %s | max scale %s" % (float(keep.float().mean()), r[0], r[1], r[2], r[3], r[4], fmt(last[0]), fmt(S.max(-1)[0])))
+
+
+def render(args):
+    import torchvision
+    from erayzer_core.model import gaussians_renderer as gr
+    data = torch.load(args.out)
+    imgs = []
+    for d in data:
+        d = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in d.items()}
+        H, W = d["target"].shape[-2:]
+        deg = int(math.sqrt(d["features"].shape[1])) - 1
+        line = "%-8s %-16s %-15s" % (d["ckpt"], d["env"], d["camera"])
+        with torch.no_grad():
+            for near in (0.2, 0.01):
+                if args.phase == "geer":
+                    r = gr.render_opencv_cam_geer_kb(pc_of(d), H, W, d["C2W"], d["fxfycxcy"], deg, near_plane=near, radial_coeffs=d["rc"])
+                else:
+                    r = gr.render_opencv_cam_gsplat(pc_of(d), H, W, d["C2W"], d["fxfycxcy"], deg, near_plane=near,
+                                                    camera_model="kb", radial_coeffs=d["rc"])
+                x = r["render"]
+                line += " | near %.2f psnr %5.2f" % (near, psnr(x, d))
+                imgs.append(torch.cat([d["target"][0], x[0].clamp(0, 1)], -1).cpu())
+            print(line, flush=True)
+            if args.phase == "geer":
+                print("     near 0.20:", cull_stats(d, 0.2))
+                print("     near 0.01:", cull_stats(d, 0.01), flush=True)
+    torchvision.utils.save_image(torch.stack(imgs), args.out.replace(".pt", f"_{args.phase}.png"), nrow=4)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--phase", choices=["dump", "geer", "kb"], required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--ckpt", nargs="*", default=[])
+    a = ap.parse_args()
+    dump(a) if a.phase == "dump" else render(a)
