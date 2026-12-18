@@ -168,10 +168,76 @@ def render(args):
     torchvision.utils.save_image(torch.stack(imgs), args.out.replace(".pt", f"_{args.phase}.png"), nrow=4)
 
 
+def camera_grad(args):
+    """Render gradient of the masked MSE for the camera: (a) returned, (b) split by image radius, from the per-pixel ray
+    gradient, (c) the actual loss change of a small camera step, (d) next to the gradients of pose and Gaussians."""
+    from erayzer_core.model import gaussians_renderer as gr
+    from utils import camera_utils as cu
+    real = cu.kb_unproject
+    for d in torch.load(args.out):
+        d = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in d.items()}
+        H, W = d["target"].shape[-2:]
+        deg = int(math.sqrt(d["features"].shape[1])) - 1
+        m = d["mask"].to(d["target"])
+        theta_e = math.radians(60)  # k_i are scaled by theta_e^(2i), so that all five numbers compare
+        unit = torch.tensor([1.0] + [theta_e ** (2 * i) for i in (1, 2, 3, 4)], device="cuda")
+        rays = []
+
+        def spy(*a, **k):
+            r = real(*a, **k)
+            if r[0].requires_grad:
+                r[0].retain_grad()
+                rays.append(r[0])
+            return r
+
+        def cam(q):
+            f = d["fxfycxcy"].float()
+            return torch.cat([f[:, :2] * torch.exp(q[0]), f[:, 2:]], 1), d["rc"].float() + q[1:] / unit[1:]
+
+        def loss(q, g):
+            f, k = cam(q)
+            x = gr.render_opencv_cam_geer_kb(pc_of(g), H, W, g["C2W"], f, deg, near_plane=0.2, radial_coeffs=k)["render"]
+            return (((x - d["target"]) ** 2) * m).sum() / (m.sum() * 3)
+
+        q = torch.zeros(5, device="cuda", requires_grad=True)
+        g = {**d, **{k: d[k].float().clone().requires_grad_(True) for k in ("xyz", "features", "scaling", "rotation", "opacity", "C2W")}}
+        cu.kb_unproject = spy
+        loss(q, g).backward()
+        cu.kb_unproject = real
+        e = torch.eye(5, device="cuda")
+        fd = []
+        with torch.no_grad():
+            for i in range(5):
+                fd.append(float(loss(0.01 * e[i], d) - loss(-0.01 * e[i], d)) / 0.02)
+        txt = lambda v: " ".join("%+.2e" % float(a) for a in v)  # noqa: E731
+        print("%-8s %-16s %-15s d loss / d (log f, k1..k4 scaled): returned %s | finite diff 1%% %s" % (d["ckpt"], d["env"], d["camera"], txt(q.grad), txt(fd)))
+        print("     gradient norm: pose %.2e | xyz %.2e | scaling %.2e | opacity %.2e" % tuple(float(g[n].grad.norm()) for n in ("C2W", "xyz", "scaling", "opacity")))
+        v, u = torch.meshgrid(torch.arange(H, device="cuda") + .5, torch.arange(W, device="cuda") + .5, indexing="ij")
+        rad = (((u - W / 2) / (W / 2)) ** 2 + ((v - H / 2) / (H / 2)) ** 2).sqrt()
+        per = torch.zeros(len(rays), H, W, 5, device="cuda")
+        ok = torch.zeros(len(rays), H, W, dtype=torch.bool, device="cuda")
+        for j, r in enumerate(rays):
+            for i in range(5):
+                with torch.no_grad():
+                    D = []
+                    for sg in (1, -1):
+                        f, k = cam(sg * 1e-3 * e[i])
+                        D.append(real(torch.stack([(u - f[j, 2]) / f[j, 0], (v - f[j, 3]) / f[j, 1]], -1), k[j]))
+                    ok[j] = D[0][1] & D[1][1]
+                    per[j, ..., i] = ((D[0][0] - D[1][0]) / 2e-3 * r.grad.reshape(H, W, 3)).sum(-1) * ok[j]
+        mag = per[..., 0].abs().reshape(-1)
+        print("     share of |d loss / d log f| in the top 0.1%% pixels %.2f, on masked pixels %.3f, not finite %d" % (
+            float(mag.topk(mag.numel() // 1000).values.sum() / mag.sum().clamp_min(1e-20)),
+            float((per[..., 0].abs() * (m[:, 0] < .5)).sum() / mag.sum().clamp_min(1e-20)), int((~torch.isfinite(per)).sum())))
+        for lo, hi in ((0, .4), (.4, .7), (.7, .9), (.9, 1.0), (1.0, 1.15), (1.15, 1.5)):
+            s = (rad >= lo) & (rad < hi)
+            print("     r %.2f-%.2f  %s" % (lo, hi, txt(per[:, s].sum((0, 1)))), flush=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", choices=["dump", "geer", "kb"], required=True)
+    ap.add_argument("--phase", choices=["dump", "geer", "kb", "grad"], required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--ckpt", nargs="*", default=[])
     a = ap.parse_args()
-    dump(a) if a.phase == "dump" else render(a)
+    {"dump": dump, "grad": camera_grad}.get(a.phase, render)(a)

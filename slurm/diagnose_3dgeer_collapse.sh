@@ -14,6 +14,13 @@ mkdir -p "$OUT"
 A="$RUNS_DIR/kb-gt-reproj-3dgeer-public"; B="$RUNS_DIR/kb-gt-reproj"
 # CKPTS: space separated NAME=ckpt.pt:config.yaml
 CKPTS="${CKPTS:-geer=$A/last.pt:$A/config.yaml kbfork=$B/last.pt:$B/config.yaml}"
+# DUMP: d.pt of an earlier run of this script; only measure the render gradient for the camera on it
+if [ -n "${DUMP:-}" ]; then
+    in_container bash -c "cd '$REPO_DIR' && export WHEEL_CACHE='$WHEEL_CACHE' && source slurm/common.sh && \
+        source slurm/install_gsplat_geer.sh && install_gsplat_geer && \
+        python scripts/diagnose_3dgeer_collapse.py --phase grad --out '$DUMP'"
+    exit 0
+fi
 in_container bash -c "cd '$REPO_DIR' && export WHEEL_CACHE='$WHEEL_CACHE' && source slurm/common.sh && install_gsplat_fork && \
     python scripts/diagnose_3dgeer_collapse.py --phase dump --out '$OUT/d.pt' --ckpt $CKPTS && \
     python scripts/diagnose_3dgeer_collapse.py --phase kb --out '$OUT/d.pt' && \
