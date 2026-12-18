@@ -724,12 +724,12 @@ class ERayZer(nn.Module):
             )
 
     def _render_theta_limit(self):
-        """[P3DCV-3DGEER] The public 3DGEER build (model.renderer: geer) culls every Gaussian behind the
-        camera plane ("pbf" tiles), so it draws nothing beyond 90 degrees off axis: those target pixels
-        get no loss (model.geer_max_theta_deg, default 89). gsplat-KB: no extra limit."""
+        """[P3DCV-3DGEER] Optional angle limit of the loss with model.renderer: geer. The unmodified public
+        build draws nothing beyond 90 degrees off axis (model.geer_max_theta_deg: 89); our patched build
+        (slurm/3dgeer_angular_tiles.patch) does, so the default is the limit of the KB model."""
         if str(self.config.model.get("renderer", "gsplat")) != "geer":
             return {}
-        limit = math.radians(float(self.config.model.get("geer_max_theta_deg", 89.0)))
+        limit = math.radians(float(self.config.model.get("geer_max_theta_deg", 180.0)))
         return {"kb_max_theta": min(camera_utils.KB_DEFAULT_MAX_THETA, limit)}
 
     def _pixel_valid_mask(self, data, image_data_all, v_all):

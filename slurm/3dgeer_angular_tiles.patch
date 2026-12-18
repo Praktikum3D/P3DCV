@@ -1,0 +1,274 @@
+diff --git a/gsplat/cuda/csrc/IntersectGEERTile.cu b/gsplat/cuda/csrc/IntersectGEERTile.cu
+index ed6044f..54367ee 100644
+--- a/gsplat/cuda/csrc/IntersectGEERTile.cu
++++ b/gsplat/cuda/csrc/IntersectGEERTile.cu
+@@ -362,6 +362,73 @@ __forceinline__ __device__ void invinterpolated_aabb(
+ 	v_indices[1] = fminf(fmaxf((int)0, v_indices[1]), (int)(H-1));
+ }
+ 
++// [P3DCV] Angular tile bounds for the Kannala-Brandt fisheye, instead of the tangent-space PBF.
++// The PBF drops every Gaussian whose cutoff ellipsoid crosses the camera plane (z = 0), i.e. anything
++// large relative to its depth or far off axis, and everything with z <= near_plane. Dropped Gaussians
++// get no gradient. Here the Gaussian is bounded by a sphere (radius = where its response falls below
++// the rasterizer's 1/255 threshold), the sphere by a cone of directions around its centre, and the cone
++// by the pixel box of the annular sector it maps to. Valid for any incidence angle up to 180 degrees;
++// a camera inside the sphere sees it in every direction. Near / far planes are distances.
++__device__ bool angular_fisheye_bounds(
++	const float3 p, const float radius, const float* Ks, const float* k,
++	const int W, const int H, int* u, int* v)
++{
++	const float pi = 3.14159265358979f;
++	const float d = sqrtf(p.x * p.x + p.y * p.y + p.z * p.z);
++	u[0] = 0; u[1] = W; v[0] = 0; v[1] = H;
++	if (radius >= 0.999f * d) return true;
++	const float rho = sqrtf(p.x * p.x + p.y * p.y);
++	const float theta = atan2f(rho, p.z);
++	const float a = asinf(radius / d) + 1e-4f;
++	const float lo = fmaxf(theta - a, 0.f);
++	const float hi = fminf(theta + a, pi);
++
++	const float k1 = k ? k[0] : 0.f, k2 = k ? k[1] : 0.f, k3 = k ? k[2] : 0.f, k4 = k ? k[3] : 0.f;
++	auto psi = [&](float t) {
++		const float t2 = t * t;
++		return t * (1.f + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))));
++	};
++	// the lens model is only used while psi increases; find the angle where it stops (from above)
++	float turn = pi, psi_max = 0.f;
++	for (int i = 1; i <= 64; i++) {
++		const float t = pi * i / 64.f;
++		const float r = psi(t);
++		if (r <= psi_max) { turn = t; break; }
++		psi_max = r;
++	}
++	if (lo >= turn) return false;
++	const float r_lo = fmaxf(psi(lo), 0.f);
++	const float r_hi = hi >= turn - pi / 32.f ? fmaxf(psi_max, psi(fminf(hi, turn))) * 1.01f : psi(hi);
++
++	float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
++	auto add = [&](float r, float c, float s) {
++		x0 = fminf(x0, r * c); x1 = fmaxf(x1, r * c);
++		y0 = fminf(y0, r * s); y1 = fmaxf(y1, r * s);
++	};
++	const float sa = sinf(a), st = sinf(theta);
++	if (theta <= a || theta + a >= pi || sa >= st) {
++		add(r_hi, 1.f, 0.f); add(r_hi, -1.f, 0.f); add(r_hi, 0.f, 1.f); add(r_hi, 0.f, -1.f);
++	} else {
++		const float phi = atan2f(p.y, p.x);
++		const float dphi = asinf(sa / st) + 1e-4f;
++		for (int i = -1; i <= 1; i += 2) {
++			const float c = cosf(phi + i * dphi), s = sinf(phi + i * dphi);
++			add(r_lo, c, s); add(r_hi, c, s);
++		}
++		// axis directions inside the sector are extrema of the outer arc
++		if (fabsf(phi) <= dphi) add(r_hi, 1.f, 0.f);
++		if (pi - fabsf(phi) <= dphi) add(r_hi, -1.f, 0.f);
++		if (fabsf(phi - 0.5f * pi) <= dphi || fabsf(phi + 1.5f * pi) <= dphi) add(r_hi, 0.f, 1.f);
++		if (fabsf(phi + 0.5f * pi) <= dphi || fabsf(phi - 1.5f * pi) <= dphi) add(r_hi, 0.f, -1.f);
++	}
++	const float lim = 1e6f;
++	u[0] = min(max((int)floorf(fmaxf(Ks[0] * x0 + Ks[2], -lim)) - 1, 0), W);
++	u[1] = min(max((int)ceilf(fminf(Ks[0] * x1 + Ks[2], lim)) + 1, 0), W);
++	v[0] = min(max((int)floorf(fmaxf(Ks[4] * y0 + Ks[5], -lim)) - 1, 0), H);
++	v[1] = min(max((int)ceilf(fminf(Ks[4] * y1 + Ks[5], lim)) + 1, 0), H);
++	return u[1] > u[0] && v[1] > v[0];
++}
++
+ // Conservative interval arithmetic for mapping a tangent-space PBF through a
+ // nonlinear camera model.  Tile association must over-estimate the projected
+ // footprint: an under-estimate drops a Gaussian before exact ray evaluation.
+@@ -728,6 +795,33 @@ __global__ void preprocess_gaussians_kernel(
+ 
+ 	tiles_touched[idx] = 0;
+ 
++	if (camera_model == CameraModelType::FISHEYE) { // [P3DCV] see angular_fisheye_bounds
++		const float opacity = opacities[idx];
++		if (!(opacity >= 1.0f / 255.0f)) return;
++		const float3 p = transformPoint4x3(
++			{ means3D[3 * idx], means3D[3 * idx + 1], means3D[3 * idx + 2] }, viewmatrix);
++		const float dist = sqrtf(p.x * p.x + p.y * p.y + p.z * p.z);
++		if (!(dist > near_plane && dist < far_plane)) return;
++		const glm::vec3 sc = scales[idx] * scale_modifier;
++		const float radius = fmaxf(sc.x, fmaxf(sc.y, sc.z)) * sqrtf(2.f * logf(255.f * opacity));
++		int u[2], v[2];
++		if (!angular_fisheye_bounds(p, radius, Ks, radial_coeffs, W, H, u, v)) return;
++		const int4 box = { u[0], u[1], v[0], v[1] };
++		uint2 tmin, tmax;
++		getRect2(box, tile_size, tile_width, tile_height, tmin, tmax);
++		const int touched = (int)(tmax.x - tmin.x) * (int)(tmax.y - tmin.y);
++		const int tile_radius = max(tmax.x - tmin.x, tmax.y - tmin.y);
++		if (touched <= 0 || tile_radius <= radius_clip) return;
++		depths[idx] = dist;
++		radii[idx] = tile_radius;
++		pbf_id[idx * 4] = box.x;
++		pbf_id[idx * 4 + 1] = box.y;
++		pbf_id[idx * 4 + 2] = box.z;
++		pbf_id[idx * 4 + 3] = box.w;
++		tiles_touched[idx] = touched;
++		return;
++	}
++
+ 	float3 p_view;
+ 	if (!in_frustum(idx, means3D, viewmatrix, near_plane, far_plane,
+         p_view
+diff --git a/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSBwd.cu b/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSBwd.cu
+index 84ac379..9224584 100644
+--- a/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSBwd.cu
++++ b/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSBwd.cu
+@@ -301,6 +301,9 @@ __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
+ 
+                 vis = __expf(power);
+                 alpha = min(0.99f, opac * vis);
++                if (pbf_bounds != nullptr && glm::dot(gro, grd_n) >= 0.f) {
++                    valid = false; // [P3DCV] as in the forward pass
++                }
+                 if (power > 0.f || alpha < 1.f / 255.f) {
+                     valid = false;
+                 }
+diff --git a/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSFwd.cu b/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSFwd.cu
+index a4e8300..a4ef385 100644
+--- a/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSFwd.cu
++++ b/gsplat/cuda/csrc/RasterizeToPixelsFromWorld3DGSFwd.cu
+@@ -260,6 +260,9 @@ __global__ void rasterize_to_pixels_from_world_3dgs_fwd_kernel(
+ 
+             const vec3 gro = iscl_rot * (ray_o - xyz);
+             const vec3 grd = safe_normalize(iscl_rot * ray_d);
++            if (pbf_bounds != nullptr && glm::dot(gro, grd) >= 0.f) {
++                continue; // [P3DCV] closest point behind the camera (GEER only)
++            }
+             const vec3 gcrod = glm::cross(grd, gro);
+             const float grayDist = glm::dot(gcrod, gcrod);
+             const float power = -0.5f * grayDist;
+diff --git a/gsplat/cuda/include/Cameras.cuh b/gsplat/cuda/include/Cameras.cuh
+index cdb624e..57a8a3f 100644
+--- a/gsplat/cuda/include/Cameras.cuh
++++ b/gsplat/cuda/include/Cameras.cuh
+@@ -894,60 +894,24 @@ struct OpenCVFisheyeCameraModel
+             // caller instead of once per pixel / Gaussian.
+             max_angle = precomputed_max_angle;
+         } else {
+-            if (k4 == 0) {
+-                max_angle = std::sqrt(
+-                    compute_opencv_fisheye_max_angle(
+-                        3.f * k1, 5.f * k2, 7.f * k3
+-                    )
+-                );
+-            } else {
+-                std::array<float, 4> ddforward_poly_odd = {
+-                    6 * k1, 20 * k2, 42 * k3, 72 * k4
+-                };
+-                std::array<float, 1> approx = {1.57f};
+-
+-                bool converged = false;
+-                max_angle =
+-                    eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
+-                        PolynomialProxy<PolynomialType::EVEN, 5>{
+-                            dforward_poly_even
+-                        },
+-                        PolynomialProxy<PolynomialType::ODD, 4>{
+-                            ddforward_poly_odd
+-                        },
+-                        PolynomialProxy<PolynomialType::EVEN, 1>{approx},
+-                        0.f,
+-                        converged
+-                    );
+-                if (!converged || max_angle <= 0.f) {
+-                    max_angle = std::numeric_limits<float>::max();
++            // [P3DCV] The lens is usable up to the angle where the forward
++            // polynomial stops increasing. The original Newton solves start far
++            // from the root for strongly distorted lenses and can converge to a
++            // later turning point or not at all, so scan and bisect instead.
++            constexpr float pi = 3.14159265358979f;
++            max_angle = pi;
++            for (int i = 1; i <= 512; ++i) {
++                float hi = pi * i / 512.f;
++                if (eval_poly_even_(hi) <= 0.f) {
++                    float lo = pi * (i - 1) / 512.f;
++                    for (int it = 0; it < 20; ++it) {
++                        float const mid = 0.5f * (lo + hi);
++                        if (eval_poly_even_(mid) <= 0.f) hi = mid; else lo = mid;
++                    }
++                    max_angle = lo;
++                    break;
+                 }
+             }
+-
+-            // Compute the true maximum angle by inverting the forward
+-            // polynomial at the farthest normalized image corner. The
+-            // equidistant approximation is exact only when all distortion
+-            // coefficients are zero; for sub-equidistant lenses it
+-            // underestimates the corner angle and rejects valid pixels.
+-            // Linear (equidistant) initial guess: theta_0 = normalized radius.
+-            std::array<float, 2> corner_approx = {0.f, 1.f};
+-            bool corner_converged = false;
+-            auto corner_max_angle =
+-                eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
+-                    PolynomialProxy<PolynomialType::ODD, 5>{forward_poly_odd},
+-                    PolynomialProxy<PolynomialType::EVEN, 5>{
+-                        dforward_poly_even
+-                    },
+-                    PolynomialProxy<PolynomialType::FULL, 2>{corner_approx},
+-                    max_normalized_dist,
+-                    corner_converged
+-                );
+-            max_angle = min(
+-                max_angle,
+-                corner_converged && corner_max_angle > 0.f
+-                    ? corner_max_angle
+-                    : max_normalized_dist
+-            );
+         }
+ 
+         // approximate backward poly (mapping normalized distances to angles)
+@@ -956,6 +920,20 @@ struct OpenCVFisheyeCameraModel
+         approx_backward_poly = {0.f, max_angle / max_normalized_dist};
+     }
+ 
++    // [P3DCV] derivative of the forward polynomial
++    inline __host__ __device__ float eval_poly_even_(float t) const {
++        float const t2 = t * t;
++        return dforward_poly_even[0] + t2 * (dforward_poly_even[1] +
++            t2 * (dforward_poly_even[2] + t2 * (dforward_poly_even[3] +
++            t2 * dforward_poly_even[4])));
++    }
++    inline __host__ __device__ float eval_poly_odd_(float t) const {
++        float const t2 = t * t;
++        return t * (forward_poly_odd[0] + t2 * (forward_poly_odd[1] +
++            t2 * (forward_poly_odd[2] + t2 * (forward_poly_odd[3] +
++            t2 * forward_poly_odd[4]))));
++    }
++
+     Parameters parameters;
+     float min_2d_norm;
+     std::array<float, 5> forward_poly_odd;
+@@ -1046,20 +1024,19 @@ struct OpenCVFisheyeCameraModel
+         // Compute the radial distance from the principal point
+         auto const delta = length(uv);
+ 
+-        // Evaluate the inverse polynomial to find the angle theta
+-        bool converged = false;
+-        auto const theta = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
+-            PolynomialProxy<PolynomialType::ODD, 5>{forward_poly_odd},
+-            PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
+-            PolynomialProxy<PolynomialType::FULL, 2>{approx_backward_poly},
+-            delta,
+-            converged
+-        );
+-
+-        // Flipped points is not physically meaningful.
+-        if (theta < 0.f || theta >= max_angle || !converged) {
++        // [P3DCV] Invert the forward polynomial by bisection: it increases on
++        // [0, max_angle]. (Newton with an absolute 1e-6 criterion after a few
++        // steps reports "not converged" for strongly distorted lenses, and those
++        // pixels stayed empty.)
++        if (!(delta < eval_poly_odd_(max_angle))) {
+             return {glm::fvec3{0.f, 0.f, 1.f}, false};
+         }
++        float theta_lo = 0.f, theta_hi = max_angle;
++        for (int it = 0; it < 24; ++it) {
++            float const mid = 0.5f * (theta_lo + theta_hi);
++            if (eval_poly_odd_(mid) < delta) theta_lo = mid; else theta_hi = mid;
++        }
++        float const theta = 0.5f * (theta_lo + theta_hi);
+ 
+         // Compute the camera ray and set the ones at the image center to
+         // [0,0,1]

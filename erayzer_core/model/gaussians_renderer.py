@@ -819,9 +819,10 @@ def render_opencv_cam_geer_kb(pc, height, width, C2W, fxfycxcy, sh_degree, near_
     Gaussians. The intrinsics and k1..k4 only describe the projection (detached): the KB camera gets no
     render gradient through the target views (it still learns from the Gaussian placement on the input
     views, the Plücker tokens, the GT and the reprojection losses). camera_model "fisheye" of 3DGEER is
-    Kannala-Brandt with radial_coeffs [v, 4], the model of our KB head. Its "pbf" tiles cull everything
-    behind the camera plane: nothing is drawn beyond 90 degrees off axis (masked out of the loss by the
-    model, see ERayZer._render_theta_limit). Renders one view at a time; 3DGEER is float32 only.
+    Kannala-Brandt with radial_coeffs [v, 4], the model of our KB head. The unmodified build drops every
+    Gaussian that is large relative to its depth or beyond 90 degrees (no gradient: training went blank);
+    use it with slurm/3dgeer_angular_tiles.patch, which slurm/install_gsplat_geer.sh applies. near_plane is
+    then a distance, as for our KB fork. Renders one view at a time; 3DGEER is float32 only.
     """
     with torch.autocast(device_type=C2W.device.type, enabled=False):
         C2W, fxfycxcy = C2W.float(), fxfycxcy.float()

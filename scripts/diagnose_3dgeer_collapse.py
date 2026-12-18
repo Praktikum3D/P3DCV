@@ -45,13 +45,16 @@ def dump(args):
         got = {}
 
         def fake(xyz, features, scaling, rotation, opacity, height, width, C2W, fxfycxcy, *a, **k):
-            got.update(xyz=xyz, features=features, scaling=scaling, rotation=rotation, opacity=opacity, C2W=C2W,
-                       fxfycxcy=fxfycxcy, rc=k.get("radial_coeffs"))
+            if got:  # the model renders a fly-through video afterwards; keep the target views
+                return edict(render=torch.zeros(*C2W.shape[:2], 3, height, width, device=xyz.device), depth=None, alpha=None)
+            got.update(xyz=xyz, features=features, scaling=scaling, rotation=rotation, opacity=opacity, C2W=C2W.clone(),
+                       fxfycxcy=fxfycxcy.clone(), rc=k.get("radial_coeffs"))
             return edict(render=torch.zeros(*C2W.shape[:2], 3, height, width, device=xyz.device), depth=None, alpha=None)
 
         model.renderer.forward = fake
         for s in samples:
             batch = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in _collate([s]).items()}
+            got.clear()
             r = pred(batch)
             idx = r["target_idx"].reshape(-1).long()
             d = {k: v[0].detach().float().cpu() for k, v in got.items()}
@@ -128,6 +131,16 @@ def render(args):
             if args.phase == "geer":
                 print("     near 0.20:", cull_stats(d, 0.2))
                 print("     near 0.01:", cull_stats(d, 0.01), flush=True)
+        if args.phase == "geer" and d["camera"] == "fisheye_fov195":  # training cost, with gradients
+            import time
+            leaf = {k: d[k].clone().requires_grad_(True) for k in ("xyz", "features", "scaling", "rotation", "opacity", "C2W")}
+            torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize(); t = time.time()
+            x = gr.render_opencv_cam_geer_kb(pc_of({**d, **leaf}), H, W, leaf["C2W"], d["fxfycxcy"], deg, near_plane=0.2,
+                                             radial_coeffs=d["rc"])["render"]
+            ((x - d["target"]) ** 2).mean().backward()
+            torch.cuda.synchronize()
+            print("     render + backward %.2fs, peak %.1f GB; share of Gaussians with a position gradient %.3f" % (
+                time.time() - t, torch.cuda.max_memory_allocated() / 2**30, float((leaf["xyz"].grad.abs().sum(-1) > 0).float().mean())), flush=True)
     torchvision.utils.save_image(torch.stack(imgs), args.out.replace(".pt", f"_{args.phase}.png"), nrow=4)
 
 

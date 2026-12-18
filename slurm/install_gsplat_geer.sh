@@ -14,6 +14,13 @@
 GEER_SRC="${GEER_SRC:-$(dirname "${WHEEL_CACHE:-/mnt/home/$USER/.cache/p3dcv-gsplat-kb}")/p3dcv-3dgeer-src}"
 GEER_COMMIT="${GEER_COMMIT:-f15cee225206944e38acdd0ab4a7ab4e4aae78a1}"
 
+# [P3DCV] Our patch on top of it (GEER_PATCH= for the unmodified public build, which went blank in training):
+# Gaussians get tiles from the cone of directions they cover instead of 3DGEER's tangent-space PBF, which drops
+# every Gaussian that is large relative to its depth, far off axis or behind the camera plane; and the fisheye
+# rays are solved by bisection (the original Newton solve leaves pixels of strongly distorted lenses empty).
+# Checked against a brute-force renderer by scripts/check_3dgeer_angular.py.
+GEER_PATCH="${GEER_PATCH-$(dirname "${BASH_SOURCE[0]}")/3dgeer_angular_tiles.patch}"
+
 install_gsplat_geer() {
     local cache="${WHEEL_CACHE:-/mnt/home/$USER/.cache/p3dcv-gsplat-kb}"
     local arch torch_version wheel_dir head
@@ -25,6 +32,11 @@ install_gsplat_geer() {
     arch="$(python -c "import torch; print('%d.%d' % torch.cuda.get_device_capability())")"
     torch_version="$(python -c "import torch; print(torch.__version__)")"
     wheel_dir="$cache/geer-${GEER_COMMIT:0:12}-sm${arch/./}-torch${torch_version}"
+    local patch=""
+    if [[ -n "$GEER_PATCH" ]]; then
+        patch="$(realpath "$GEER_PATCH")"
+        wheel_dir="$wheel_dir-patch$(sha256sum "$patch" | cut -c1-12)"
+    fi
     mkdir -p "$cache"
     if ls "$wheel_dir"/gsplat-*.whl >/dev/null 2>&1; then
         echo "reusing cached 3DGEER wheel $wheel_dir"
@@ -33,6 +45,7 @@ install_gsplat_geer() {
         local build="/tmp/$USER-geer-build-$$"
         cp -r "$GEER_SRC" "$build"
         rm -rf "$build/.git" "$build/gsplat/cuda/csrc/third_party/glm/.git"
+        if [[ -n "$patch" ]]; then (cd "$build" && git apply --verbose "$patch") || return 1; fi
         rm -rf "$wheel_dir.tmp" && mkdir -p "$wheel_dir.tmp"
         (cd "$build" && TORCH_CUDA_ARCH_LIST="$arch" MAX_JOBS=4 \
             pip wheel --no-build-isolation --no-deps -w "$wheel_dir.tmp" .) || return 1

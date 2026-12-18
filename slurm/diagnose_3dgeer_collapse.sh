@@ -16,4 +16,4 @@ in_container bash -c "cd '$REPO_DIR' && export WHEEL_CACHE='$WHEEL_CACHE' && sou
     python scripts/diagnose_3dgeer_collapse.py --phase dump --out '$OUT/d.pt' --ckpt 'geer=$A/last.pt:$A/config.yaml' 'kbfork=$B/last.pt:$B/config.yaml' && \
     python scripts/diagnose_3dgeer_collapse.py --phase kb --out '$OUT/d.pt' && \
     source slurm/install_gsplat_geer.sh && install_gsplat_geer && \
-    python scripts/diagnose_3dgeer_collapse.py --phase geer --out '$OUT/d.pt'"
+    python scripts/diagnose_3dgeer_collapse.py --phase geer --out '$OUT/d.pt'; python scripts/check_3dgeer_angular.py"
