@@ -18,10 +18,8 @@
 #
 # IMAGE picks the container, SCENES a directory of precomputed scene files.
 set -euo pipefail
-# The viewer needs the 3DGEER build with the projection tile mode, so its default image is the
-# beyond 90 one rather than the shared p3dcv.sqsh of common.sh. Set before sourcing, because
-# common.sh only fills IMAGE in when it is still empty.
-export IMAGE="${IMAGE:-/mnt/home/$USER/envs/p3dcv-beyond90-alex.sqsh}"
+# The viewer renders with 3DGEER.
+RENDERER=geer
 source "${REPO_DIR:-/mnt/home/$USER/code/P3DCV}/slurm/common.sh"
 
 SCENES="${SCENES:-/mnt/home/$USER/runs/viewer/scenes}"
@@ -37,7 +35,7 @@ NODE_IP=$(hostname -i | awk '{print $1}')
 echo "URL: http://$NODE_IP:$PORT"
 echo "Tunnel: camp tunnel $NODE_IP:$PORT"
 
-in_container bash -c "cd '$REPO_DIR' && PYTHONPATH='$REPO_DIR' python -u -m viewer.server \
+in_container bash -c "cd '$REPO_DIR' && PYTHONPATH='$GEER_PATH:$REPO_DIR' python -u -m viewer.server \
     --host $HOST --port $PORT \
     --scenes '$SCENES' --out '$OUT_DIR' \
     --pretrained '$PRETRAINED_DIR/erayzer_multi.pt' \

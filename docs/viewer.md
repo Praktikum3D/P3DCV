@@ -24,7 +24,7 @@ for two hours, so cancel it yourself rather than leaving it.
 
 | Variable | Meaning |
 | --- | --- |
-| `IMAGE` | Container, by default `~/envs/p3dcv-beyond90-alex.sqsh` |
+| `IMAGE` | Container, by default the shared `p3dcv.sqsh` |
 | `SCENES` | Directory of precomputed scene files, by default `~/runs/viewer/scenes` |
 | `OUT_DIR` | Uploads and saved images, by default `~/runs/viewer` |
 | `PORT`, `HOST` | Port and bind address, by default a random port on every interface |

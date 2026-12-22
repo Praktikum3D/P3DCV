@@ -22,11 +22,9 @@ RUN pip install -r /tmp/requirements.txt
 # RTX 4090 (8.9), H200 (9.0). gsplat does not compile for anything older
 # (it needs cooperative_groups::labeled_partition), so the image cannot
 # render on the TITAN X / TITAN Xp nodes dortmund, jena and ulm.
-# GSPLAT_REPO and GSPLAT_REF can point to another gsplat, for example the 3DGEER
-# extension https://github.com/Praktikum3D/3dgeer.git at the head of branch
-# gsplat-geer (f15cee225206944e38acdd0ab4a7ab4e4aae78a1). That branch lists glm
-# as a submodule without committing it, so glm is cloned at the commit gsplat
-# 1.5.3 pins when it is missing.
+# GSPLAT_REPO and GSPLAT_REF can point to another gsplat. If that one lists glm
+# as a submodule without committing it, glm is cloned at the commit gsplat
+# 1.5.3 pins.
 ARG GSPLAT_REPO=https://github.com/QitaoZhao/gsplat.git
 ARG GSPLAT_REF=daad91d9e667cf49bab815d872aa65a5cda0a77e
 ENV TORCH_CUDA_ARCH_LIST="7.5 8.6 8.9 9.0"
@@ -36,3 +34,14 @@ RUN git clone "$GSPLAT_REPO" /tmp/gsplat && cd /tmp/gsplat && git checkout "$GSP
     && if [ ! -f "$GLM/glm/glm.hpp" ]; then rm -rf "$GLM" && git clone https://github.com/g-truc/glm.git "$GLM" \
         && git -C "$GLM" checkout 33b4a621a697a305bc3a7610d290677b96beb181; fi \
     && MAX_JOBS=4 pip install --no-build-isolation . && cd / && rm -rf /tmp/gsplat
+
+# Our 3DGEER (https://github.com/Praktikum3D/3dgeer-alex, AGPL 3.0). It is also a
+# Python package named gsplat, but has no gradients w.r.t. pinhole intrinsics, so
+# it must not replace the fork above. It goes to its own folder and is used only
+# when /opt/3dgeer is on PYTHONPATH, which slurm/common.sh does for RENDERER=geer.
+ARG GEER_REPO=https://github.com/Praktikum3D/3dgeer-alex.git
+ARG GEER_REF=a3e7fecdf1d61c274914b05fff7ac5f1d847501e
+RUN git clone "$GEER_REPO" /tmp/3dgeer && cd /tmp/3dgeer && git checkout "$GEER_REF" \
+    && git submodule update --init --recursive \
+    && MAX_JOBS=4 pip install --no-build-isolation --no-deps --target /opt/3dgeer . \
+    && cd / && rm -rf /tmp/3dgeer
