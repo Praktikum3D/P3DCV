@@ -42,6 +42,8 @@ if [[ -z "${CKPT:-}" && -f "$RUN_DIR/last.pt" ]]; then CKPT="$RUN_DIR/last.pt"; 
 CKPT="${CKPT:-$PRETRAINED_DIR/erayzer_multi.pt}"
 if [[ -z "${CONFIG:-}" && -f "$RUN_DIR/config.yaml" ]]; then CONFIG="$RUN_DIR/config.yaml"; fi
 CONFIG="${CONFIG:-config/erayzer_train_tartanair.yaml}"
+# Decides which gsplat build the container uses, see slurm/common.sh.
+RENDERER="${RENDERER:-$(cd "$REPO_DIR" && config_renderer "$CONFIG")}"
 OUT_DIR="${OUT_DIR:-/mnt/home/$USER/runs/eval/$RUN_NAME-$ENV_NAME-${SLURM_JOB_ID:-local}}"
 
 if [[ ! -f "$CKPT" ]]; then echo "No checkpoint at $CKPT" >&2; exit 1; fi

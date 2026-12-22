@@ -11,7 +11,19 @@ export PRETRAINED_DIR="$PROJECT_DIR/checkpoints/pretrained"
 export RUNS_DIR="$PROJECT_DIR/checkpoints/runs"
 export IMAGE="${IMAGE:-$PROJECT_DIR/envs/p3dcv.sqsh}"
 
+# The image holds two builds of the Python package gsplat. The fork of E-RayZer is
+# the default, RENDERER=geer puts our 3DGEER in /opt/3dgeer in front of it.
+GEER_PATH=/opt/3dgeer
+
+# Prints the renderer a run was trained with, read from its config.yaml.
+config_renderer() {
+    sed -n 's/^ *renderer: *\([a-z]*\).*/\1/p' "$1" | head -n 1
+}
+
 # Run a command inside the container with /mnt and /tmp mounted.
 in_container() {
-    enroot start --root --rw --mount /mnt:mnt --mount /tmp:tmp "$IMAGE" "$@"
+    local prefix=()
+    if [[ "${RENDERER:-gsplat}" == geer ]]; then prefix=(env "PYTHONPATH=$GEER_PATH"); fi
+    enroot start --root --rw --mount /mnt:mnt --mount /tmp:tmp "$IMAGE" \
+        ${prefix[@]+"${prefix[@]}"} "$@"
 }
