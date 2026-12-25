@@ -8,7 +8,7 @@ import os
 import random
 import time
 from contextlib import nullcontext
-from typing import Any, Dict, Iterable, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -542,21 +542,41 @@ def save_checkpoint(
     fwdbwd_pass_step: int,
     param_update_step: int,
     config: edict,
+    ema: Optional[dict] = None,
 ) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     module = model.module if isinstance(model, DDP) else model
-    torch.save(
-        {
-            "model": module.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "lr_scheduler": lr_scheduler.state_dict(),
-            "step": fwdbwd_pass_step,
-            "fwdbwd_pass_step": fwdbwd_pass_step,
-            "param_update_step": param_update_step,
-            "config": _to_plain(config),
-        },
-        path,
-    )
+    state = {
+        "model": module.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "lr_scheduler": lr_scheduler.state_dict(),
+        "step": fwdbwd_pass_step,
+        "fwdbwd_pass_step": fwdbwd_pass_step,
+        "param_update_step": param_update_step,
+        "config": _to_plain(config),
+    }
+    if ema is not None:
+        state["ema"] = ema
+    torch.save(state, path)
+
+
+def ema_model_state(model: torch.nn.Module, ema: dict) -> dict:
+    """The model's state dict with every averaged floating point entry replaced by its EMA."""
+    module = model.module if isinstance(model, DDP) else model
+    return {
+        key: ema[key].to(value.dtype) if key in ema else value
+        for key, value in module.state_dict().items()
+    }
+
+
+@torch.no_grad()
+def update_ema(model: torch.nn.Module, ema: dict, decay: float, num_updates: int) -> None:
+    """Exponential moving average of the weights, with the usual warm start of the decay."""
+    module = model.module if isinstance(model, DDP) else model
+    decay = min(decay, (1.0 + num_updates) / (10.0 + num_updates))
+    for key, value in module.state_dict().items():
+        if key in ema:
+            ema[key].lerp_(value.detach().float(), 1.0 - decay)
 
 
 def init_wandb(config: edict, rank: int):
@@ -742,6 +762,28 @@ def main() -> None:
         step = int(checkpoint.get("fwdbwd_pass_step", checkpoint.get("step", 0)))
         param_update_step = int(checkpoint.get("param_update_step", step))
 
+    # training.ema_decay > 0 keeps an exponential moving average of the weights (rank 0 only),
+    # stores it in every checkpoint and writes last_ema.pt with the averaged weights at the end.
+    ema_decay = float(config.training.get("ema_decay", 0.0))
+    ema = None
+    ema_updates = 0
+    if ema_decay > 0.0 and is_rank0(rank):
+        module = model.module if isinstance(model, DDP) else model
+        ema = {
+            key: value.detach().float().clone()
+            for key, value in module.state_dict().items()
+            if value.dtype.is_floating_point
+        }
+        if (
+            resume_ckpt
+            and str(resume_ckpt).lower() != "none"
+            and not bool(config.training.get("reset_training_state", False))
+        ):
+            saved = torch.load(resume_ckpt, map_location=device).get("ema")
+            if saved is not None:
+                ema = {key: saved[key].to(device).float() if key in saved else value for key, value in ema.items()}
+                ema_updates = param_update_step
+
     scaler = torch.cuda.amp.GradScaler(
         enabled=bool(config.training.get("use_amp", True))
         and str(config.training.get("amp_dtype", "bf16")).lower() == "fp16"
@@ -826,6 +868,9 @@ def main() -> None:
                     scaler.step(optimizer)
                     scaler.update()
                     param_update_step += 1
+                    if ema is not None:
+                        update_ema(model, ema, ema_decay, ema_updates)
+                        ema_updates += 1
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
             else:
@@ -897,6 +942,7 @@ def main() -> None:
                     step,
                     param_update_step,
                     config,
+                    ema,
                 )
 
             if step >= max_steps or epoch_steps >= epoch_step_limit:
@@ -911,7 +957,13 @@ def main() -> None:
             step,
             param_update_step,
             config,
+            ema,
         )
+        if ema is not None:
+            torch.save(
+                {"model": ema_model_state(model, ema), "step": step, "config": _to_plain(config)},
+                os.path.join(checkpoint_dir, "last_ema.pt"),
+            )
     if wandb_run is not None:
         wandb_run.finish()
     cleanup_distributed()
