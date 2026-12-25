@@ -337,6 +337,10 @@ class CameraTartanAirDataset(TartanAirDataset):
             "camera_id": camera.camera_id,
             "frames": ",".join(str(i) for i in indices),
         }
+        # dataset.correspondences (training/correspondences.py): matches between the final views for
+        # the epipolar losses. None unless configured, and then the sample is exactly as before.
+        if getattr(self, "correspondences", None) is not None:
+            sample = self.correspondences(sample)
         return sample
 
 

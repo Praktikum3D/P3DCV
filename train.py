@@ -24,6 +24,7 @@ from erayzer_core.losses import PerceptualLoss
 from erayzer_core.model.utils_gaussian import UCM_MODELS, camera_theta, loss_render_mask
 from training.camera_augmentation import MODEL_CODES
 from training.datasets import build_dataset as build_config_dataset
+from training.epipolar_losses import epipolar_losses
 from training.line_geometry import DEFAULT_TRIM, plumbline_residual_mean
 
 
@@ -453,7 +454,7 @@ def plumbline_loss(result: edict, config: edict) -> torch.Tensor:
         return torch.stack(per_sample).mean()
 
 
-def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict) -> edict:
+def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, loss_modules: edict, step: int = 0) -> edict:
     pred = result.render.clamp(0.0, 1.0)
     target = result.get("target_image", batch["image"])
     if pred.shape[-2:] != target.shape[-2:]:
@@ -513,8 +514,16 @@ def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, l
     line_residual = pred.new_tensor(0.0) if residual is None else residual.detach().to(pred.dtype)
     if residual is not None:
         loss = loss + float(config.training.line_loss_weight) * residual
+    # training.epipolar (training/epipolar_losses.py): off unless a term has a positive weight, and
+    # then not even evaluated, so the loss above is untouched.
+    epi = epipolar_losses(result, batch, config.training.get("epipolar"), camera_model, step)
+    epi_stats = {}
+    if epi is not None:
+        loss = loss + epi["total"].to(loss.dtype)
+        epi_stats = {f"epi_{k}": v.detach() for k, v in epi.items()}
     psnr = -10.0 * torch.log10(mse.clamp_min(1e-8))
     return edict(
+        **epi_stats,
         loss=loss,
         mse=mse.detach(),
         l1=l1.detach(),
@@ -789,7 +798,7 @@ def main() -> None:
             with sync_ctx:
                 with autocast_ctx:
                     result = model(batch, iter=step)
-                    metrics = compute_loss(result, batch, config, loss_modules)
+                    metrics = compute_loss(result, batch, config, loss_modules, step=step)
                     loss = metrics.loss / grad_accum
                 scaler.scale(loss).backward()
 
@@ -845,7 +854,8 @@ def main() -> None:
                     f"lr={optimizer.param_groups[0]['lr']:.8f} "
                     f"camera_lr={camera_lr:.8f} "
                     f"grad_norm={float(grad_norm):.3f} "
-                    f"time={elapsed:.1f}s"
+                    + "".join(f"{k}={float(v):.4g} " for k, v in metrics.items() if k.startswith("epi_"))
+                    + f"time={elapsed:.1f}s"
                 )
                 if wandb_run is not None:
                     log_data = {
@@ -864,6 +874,7 @@ def main() -> None:
                         "train/line_residual": metrics.line_residual.item(),
                         "train/line_loss": float(config.training.get("line_loss_weight", 0.0))
                         * metrics.line_residual.item(),
+                        **{f"train/{k}": float(v) for k, v in metrics.items() if k.startswith("epi_")},
                         **camera_stats(result, config.model.get("camera_model", "pinhole")),
                         **aug_stats(result, batch, config.model.get("camera_model", "pinhole")),
                     }

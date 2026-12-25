@@ -110,7 +110,7 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
         # Group loader (docs/group_benchmark.md): TartanAir through any camera, on the group split.
         # split "eval" reads dataset.eval_split of the group split file (val unless set).
         group_split = split if split in ("train", "val", "test") else str(dataset.get("eval_split", "val"))
-        return CameraTartanAirDataset(
+        group_dataset = CameraTartanAirDataset(
             str(dataset.get("data_path") or _get_tartanair_path(config, "train")),
             split=group_split,
             split_file=dataset.get("split_file"),
@@ -140,5 +140,11 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             line_native_size=int(dataset.get("line_native_size", DEFAULT_LINE_NATIVE_SIZE)),
             line_cache_dir=dataset.get("line_cache_dir"),
         )
+        # Matches for the epipolar losses (training/epipolar_losses.py), training samples only.
+        if dataset.get("correspondences") and group_split == "train":
+            from training.correspondences import CorrespondenceBuilder
+
+            group_dataset.correspondences = CorrespondenceBuilder(dict(dataset.correspondences))
+        return group_dataset
 
     raise ValueError(f"Unsupported config.dataset.name: {dataset_name!r}")

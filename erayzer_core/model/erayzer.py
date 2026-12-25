@@ -727,6 +727,10 @@ class ERayZer(nn.Module):
             target_idx=target_idx,
         )
 
+        # Per pixel Gaussian centres of the input views, [b, v_input, 3, h, w], for the epipolar
+        # reprojection loss (training/epipolar_losses.py). A view of a tensor that exists anyway.
+        result.input_xyz_map = img_aligned_xyz
+
         if data_mask_target is not None:
             # The target views are a random subset of all views, so the loss cannot use the batch
             # field directly; it needs the same subset the rendered images belong to.
