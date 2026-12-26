@@ -307,7 +307,7 @@ def test_the_training_step_takes_its_backward_outside_autocast():
     expected = (
         "                with autocast_ctx:\n"
         "                    result = model(batch, iter=step)\n"
-        "                    metrics = compute_loss(result, batch, config, loss_modules)\n"
+        "                    metrics = compute_loss(result, batch, config, loss_modules, step=step)\n"
         "                    loss = metrics.loss / grad_accum\n"
         "                scaler.scale(loss).backward()\n"
     )

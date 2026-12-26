@@ -126,7 +126,10 @@ def project_points(xc: torch.Tensor, k: torch.Tensor, camera_model: str) -> Tupl
         den = alpha * d + (1 - alpha) * c
         ok = den > 1e-6
         rho = s / torch.where(ok, den, torch.ones_like(den))
-        valid = ok & ((1 - (2 * alpha - 1) * _ucm_rho_squared(rho, beta)) >= 0) & (theta < 0.98 * math.pi)
+        # (1 - alpha) d + alpha z > 0 is the unprojection's branch condition (see camera_theta); for
+        # alpha > 0.5 a ray past it lands back inside the image circle at the pixel of a smaller angle.
+        unfolded = (1 - alpha) * d + alpha * c > 1e-6
+        valid = ok & unfolded & ((1 - (2 * alpha - 1) * _ucm_rho_squared(rho, beta)) >= 0) & (theta < 0.98 * math.pi)
     u = k[..., 0] * rho * x / m + k[..., 2]
     v = k[..., 1] * rho * y / m + k[..., 3]
     return torch.stack([u, v], dim=-1), valid

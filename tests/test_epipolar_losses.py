@@ -191,6 +191,7 @@ def test_compute_loss_unchanged_without_config():
     result.render = torch.rand(1, 2, 3, 32, 32)
     result.target_image = torch.rand(1, 2, 3, 32, 32)
     result.fxfycxcy_target = torch.tensor([[[0.5, 0.5, 0.5, 0.5, 0.6, 1.0]] * 2])
+    batch["image"] = result.target_image
     cfg = edict(model=edict(camera_model="pinhole"), training=edict())
     base = train.compute_loss(result, batch, cfg, edict())
     cfg.training.epipolar = {"triple": {"weight": 0.0}}
