@@ -693,9 +693,10 @@ def main() -> None:
 
     config = load_config(args.config, args.set)
     device, rank, local_rank, world_size = setup_distributed()
-    random.seed(777 + rank)
-    np.random.seed(777 + rank)
-    torch.manual_seed(777 + rank)
+    seed = int(config.training.get("seed", 777)) + rank  # training.seed, default 777 as before
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     torch.backends.cuda.matmul.allow_tf32 = bool(config.training.get("use_tf32", True))
     torch.backends.cudnn.allow_tf32 = bool(config.training.get("use_tf32", True))
 
