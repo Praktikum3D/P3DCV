@@ -738,9 +738,14 @@ def main() -> None:
     notice = camera_lr_notice(camera_lr_scale, camera_lr_decay_updates, warmup_steps)
     if notice is not None and is_rank0(rank):
         print(notice)
+    # job_overview rounds up to whole epochs, so the decay normally ends above zero; with
+    # training.anneal_to_max_steps it reaches zero exactly at max_fwdbwd_passes instead.
+    schedule_updates = job_overview.num_param_updates
+    if bool(config.training.get("anneal_to_max_steps", False)):
+        schedule_updates = fwdbwd_passes_to_param_updates(max_steps, grad_accum)
     lr_scheduler = configure_lr_scheduler(
         optimizer,
-        job_overview.num_param_updates,
+        schedule_updates,
         warmup_steps,
         str(config.training.get("scheduler_type", "cosine")),
         camera_lr_scale=camera_lr_scale,
