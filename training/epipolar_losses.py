@@ -275,6 +275,8 @@ def epipolar_losses(result, batch, config_epipolar, camera_model: str, step: int
                     raise KeyError("training.epipolar.reprojection needs result.input_xyz_map from the model")
                 xyz = xyz.float()                               # [b, v_in, 3, H, W]
                 v_in = xyz.shape[1]
+                if xyz.dim() != 5 or v_in != result.input_idx.shape[1]:
+                    raise ValueError(f"input_xyz_map {tuple(xyz.shape)} does not match input_idx {tuple(result.input_idx.shape)}")
                 slot = torch.full((b, v_all), -1, dtype=torch.long, device=device)
                 slot[torch.arange(b, device=device)[:, None], result.input_idx] = torch.arange(v_in, device=device)[None].expand(b, -1)
                 rs, ws = [], []
