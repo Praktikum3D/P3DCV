@@ -410,6 +410,10 @@ class ERayZer(nn.Module):
 
         # pose estimation for all views
         all_tokens = self.run_vggt_encoder(all_tokens, b, v_all, token_valid=pose_token_valid)
+        # [P3DCV-LOOPMAP] training-free replay: feed the pose encoder's output back in as its input
+        # (model.pose_loop_passes, default 1 = original E-RayZer). 16 layers, so input and output layouts match.
+        for _ in range(int(self.config.model.get("pose_loop_passes", 1)) - 1):
+            all_tokens = self.run_vggt_encoder(all_tokens, b, v_all, token_valid=pose_token_valid)
         all_tokens = rearrange(all_tokens, 'b (v n) d -> (b v) n d', v=v_all)
         cam_tokens, _, _ = all_tokens.split([1, self.num_register_tokens, n], dim=1) 
 
