@@ -4,7 +4,7 @@
 # lr 2e-5 with 300 warm-up steps and cosine decay. Checkpoints every 5000 steps.
 # Pose encoder looped (model.pose_loop): K ~ U{1..4} passes per forward, input of the next pass
 # A = W_X X + W_Z Z + b initialised to the identity, so training starts exactly at kb-gt-reproj;
-# only the last pass has a gradient; the mixing layer at 10x lr, no weight decay. Validation uses K = 4.
+# only the last pass has a gradient; the mixing layer at the same lr, no weight decay. Validation uses K = 4.
 # Control without the loop: erayzer_train_kb_gt_reproj_ft10k.yaml.
 # Launch:
 #   sbatch --job-name=kb-gt-reproj-loopmap --export=ALL,INIT_CKPT=/mnt/projects/p3dcv/anycam/checkpoints/runs/kb-gt-reproj/ckpt_0000000000020000.pt,CONFIG=config/erayzer_train_kb_gt_reproj_loopmap.yaml,RUN_NAME=kb-gt-reproj-loopmap slurm/train_frozen_dl3dv.sh
@@ -176,7 +176,10 @@ training:
   beta2: 0.95
   weight_decay: 0.05
   warmup: 300
-  pose_loop_lr_mult: 10.0       # [P3DCV-LOOPMAP] mixing layer at 10x lr
+  # [P3DCV-LOOPMAP] lr of the mixing layer = lr x this. 10x (smoke job 36941, warm-up 20) cost 1.4 dB on DL3DV
+  # and fish195 ray err 2.65 -> 10.3 deg after 100 steps: Adam moves every entry of the 768x768 matrices by ~lr
+  # per step, so W_Z Z grew to about half of the tokens. Same lr as the rest.
+  pose_loop_lr_mult: 1.0
   scheduler_type: cosine
   grad_accum_steps: 4
   grad_clip_norm: 1.0
