@@ -55,7 +55,8 @@ if [[ "${1:-}" != "--inside" ]]; then
         RESUME_CKPT="$LATEST"; RESET_TRAINING_STATE=false
         echo "Continuing run $RUN_NAME from $RESUME_CKPT"
     else
-        RESUME_CKPT="$PRETRAINED_DIR/erayzer_multi.pt"; RESET_TRAINING_STATE=true
+        # [P3DCV-LOOPMAP] INIT_CKPT: start a new run from another run's weights (fresh optimizer and schedule)
+        RESUME_CKPT="${INIT_CKPT:-$PRETRAINED_DIR/erayzer_multi.pt}"; RESET_TRAINING_STATE=true
         echo "Starting run $RUN_NAME from $RESUME_CKPT"
     fi
     prune_checkpoints

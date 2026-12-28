@@ -216,6 +216,7 @@ def configure_optimizer(
     learning_rate: float,
     betas: tuple[float, float],
     camera_lr_mult: float = 1.0,
+    pose_loop_lr_mult: float = 1.0,
 ) -> torch.optim.Optimizer:
     param_dict = {name: param for name, param in model.named_parameters() if param.requires_grad}
     # [P3DCV-KB] the KB camera head can get its own learning rate
@@ -224,8 +225,10 @@ def configure_optimizer(
     camera_names = set()
     if camera_lr_mult != 1.0:
         camera_names = {name for name in param_dict if ".kb_head." in f".{name}"}
-    decay_params = [p for n, p in param_dict.items() if p.dim() >= 2 and n not in camera_names]
-    nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2 and n not in camera_names]
+    # [P3DCV-LOOPMAP] the pose-loop mixing layer: own lr (x pose_loop_lr_mult), no weight decay
+    loop_names = {name for name in param_dict if name.startswith("pose_loop_mix.")}
+    decay_params = [p for n, p in param_dict.items() if p.dim() >= 2 and n not in camera_names | loop_names]
+    nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2 and n not in camera_names | loop_names]
     optim_groups = [
         {"params": decay_params, "weight_decay": weight_decay},
         {"params": nodecay_params, "weight_decay": 0.0},
@@ -238,6 +241,10 @@ def configure_optimizer(
              "weight_decay": 0.0, "lr": learning_rate * camera_lr_mult},
         ]
         print(f"[P3DCV-KB] camera head: {len(camera_names)} tensors at lr x {camera_lr_mult}")
+    if loop_names:
+        optim_groups.append({"params": [param_dict[n] for n in sorted(loop_names)],
+                             "weight_decay": 0.0, "lr": learning_rate * pose_loop_lr_mult})
+        print(f"[P3DCV-LOOPMAP] pose loop: {len(loop_names)} tensors at lr x {pose_loop_lr_mult}, no weight decay")
     fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
     try:
         first_param = next(model.parameters())
@@ -556,6 +563,7 @@ def main() -> None:
         float(config.training.lr),
         (float(config.training.get("beta1", 0.9)), float(config.training.get("beta2", 0.95))),
         camera_lr_mult=float(config.training.get("camera_lr_mult", 1.0)),  # [P3DCV-KB]
+        pose_loop_lr_mult=float(config.training.get("pose_loop_lr_mult", 1.0)),  # [P3DCV-LOOPMAP]
     )
     lr_scheduler = configure_lr_scheduler(
         optimizer,
@@ -734,6 +742,8 @@ def main() -> None:
                     f"lr={optimizer.param_groups[0]['lr']:.8f} "
                     f"grad_norm={float(grad_norm):.3f} "
                     f"time={elapsed:.1f}s"
+                    + (f" pose_loop={getattr(getattr(model, 'module', model), 'last_pose_loop_passes', 0)}"
+                       if getattr(getattr(model, 'module', model), 'pose_loop_enabled', False) else "")  # [P3DCV-LOOPMAP]
                 )
                 if result.get("theta_e") is not None:  # [P3DCV-KB]
                     print(format_camera_log(result, batch, metrics))

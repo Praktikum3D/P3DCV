@@ -114,6 +114,24 @@ class GaussiansUpsampler(nn.Module):
         return gaussians
 
 
+class PoseLoopMix(nn.Module):
+    """[P3DCV-LOOPMAP] Input of the next pose-encoder pass: A = W_X X + W_Z Z + b, written as
+    A = X + D_X X + D_Z Z + b with D_X = W_X - I. D_X, D_Z, b start at 0, so every number of passes
+    gives exactly the one-pass result at the start (also under bf16), and weight decay on D_X pulls
+    W_X towards I. Z is None on the first pass."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.d_x = nn.Linear(d, d, bias=True)
+        self.d_z = nn.Linear(d, d, bias=False)
+        for w in (self.d_x.weight, self.d_x.bias, self.d_z.weight):
+            nn.init.zeros_(w)
+
+    def forward(self, x, z=None):
+        a = x + self.d_x(x)
+        return a if z is None else a + self.d_z(z)
+
+
 class ERayZer(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -237,6 +255,16 @@ class ERayZer(nn.Module):
 
         # pose predictor
         self.pose_predictor = PoseEstimator(self.config)
+
+        # [P3DCV-LOOPMAP] trainable loop over the pose encoder (model.pose_loop, off by default):
+        # training draws K from 1..train_max per forward, passes 1..K-1 without gradient;
+        # evaluation uses eval_passes.
+        pose_loop = self.config.model.get("pose_loop", None) or {}
+        self.pose_loop_enabled = bool(pose_loop.get("enabled", False))
+        if self.pose_loop_enabled:
+            self.pose_loop_train_max = int(pose_loop.get("train_max", 4))
+            self.pose_loop_eval_passes = int(pose_loop.get("eval_passes", 1))
+            self.pose_loop_mix = PoseLoopMix(self.d)
         
         # input pose tokenizer
         self.input_pose_tokenizer = nn.Sequential(
@@ -409,7 +437,10 @@ class ERayZer(nn.Module):
         all_tokens = rearrange(all_tokens, '(b v) n d -> b (v n) d', b=b)         # [b, v_all*n, d]
 
         # pose estimation for all views
-        all_tokens = self.run_vggt_encoder(all_tokens, b, v_all, token_valid=pose_token_valid)
+        if self.pose_loop_enabled:
+            all_tokens = self.run_pose_loop(all_tokens, b, v_all, pose_token_valid)
+        else:
+            all_tokens = self.run_vggt_encoder(all_tokens, b, v_all, token_valid=pose_token_valid)
         # [P3DCV-LOOPMAP] training-free replay: feed the pose encoder's output back in as its input
         # (model.pose_loop_passes, default 1 = original E-RayZer). 16 layers, so input and output layouts match.
         for _ in range(int(self.config.model.get("pose_loop_passes", 1)) - 1):
@@ -808,6 +839,29 @@ class ERayZer(nn.Module):
         # Finally flatten => shape (B*S, ...)
         combined = combined.view(B * S, *combined.shape[2:])
         return combined
+
+    def pose_loop_passes(self):
+        """[P3DCV-LOOPMAP] Number of pose-encoder passes of this forward."""
+        if self.training:
+            return int(torch.randint(1, self.pose_loop_train_max + 1, (1,)).item())
+        return self.pose_loop_eval_passes
+
+    def run_pose_loop(self, x, b, v, token_valid=None):
+        """[P3DCV-LOOPMAP] K passes of the pose encoder, input of pass k+1 = mix(X, Z_k).
+        In training only the last pass gets a gradient (the mixing layer through its input)."""
+        passes = self.pose_loop_passes()
+        self.last_pose_loop_passes = passes
+        z = None
+        for k in range(passes):
+            if self.training and k < passes - 1:
+                with torch.no_grad():
+                    z = self.run_vggt_encoder(self.pose_loop_mix(x, z), b, v, token_valid=token_valid)
+                # torch 2.3: weights cast under no_grad stay cached without grad and break the
+                # checkpointed backward of the last pass
+                torch.clear_autocast_cache()
+            else:
+                z = self.run_vggt_encoder(self.pose_loop_mix(x, z), b, v, token_valid=token_valid)
+        return z
 
     def run_vggt_encoder(self, all_tokens_encoder, b, v, token_valid=None):
         """token_valid: optional [b, v, l] bool, False for tokens not to attend to."""
