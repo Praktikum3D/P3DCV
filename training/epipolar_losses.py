@@ -3,7 +3,7 @@
 The matches come from `training/correspondences.py` (batch fields corr_pairs, corr_uv, corr_w, all
 views of the sample, pixel centres at j + 0.5). Every term works on unit viewing rays from
 `camera_theta`, the camera model of the renderer, so nothing here divides by z and a ray at 120
-degrees off axis is as good as one at 10 degrees. Three terms, each switched on by its own weight
+degrees off axis is as good as one at 10 degrees. Four terms, each switched on by its own weight
 under `training.epipolar.<name>` and absent by default (then the training loss is bit for bit the
 one without this module):
 
@@ -16,6 +16,11 @@ one without this module):
 * ``prd`` (projected ray distance, after SCNeRF): the closest points of the two rays, each projected
   into the OTHER view, error in pixels. No depth. Points behind either camera and nearly parallel
   rays are dropped. Pose detached by default.
+* ``sampson`` (tangent Sampson error, Terekhov and Larsson, ICCV 2023): the triple product divided by
+  the length of its gradient with respect to the four pixel coordinates, which is the reprojection
+  error in pixels to first order, for any central camera and any angle. No depth. A camera that
+  squeezes all rays together makes the triple product small, but its gradient just as small, so
+  unlike ``triple`` this term does not reward a narrow field of view.
 
 The pixel terms use a Cauchy function (scale `robust_c` px) after capping at `max_px`. Everything is
 evaluated in float32 with autocast switched off (see `train.plumbline_loss` for why that matters).
@@ -38,6 +43,7 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
     "triple": {"weight": 0.0, "robust_c": 0.0, "ramp": [500, 1000], "detach_pose": True},
     "prd": {"weight": 0.0, "robust_c": 2.0, "max_px": 64.0, "ramp": [500, 1000], "detach_pose": True,
             "min_ray_angle_sin": 0.01},
+    "sampson": {"weight": 0.0, "robust_c": 2.0, "max_px": 64.0, "ramp": [500, 1000], "detach_pose": False},
 }
 TERMS = tuple(DEFAULTS)
 
@@ -161,6 +167,42 @@ def triple_residual(k_a, k_b, c2w_a, c2w_b, uv, camera_model):
     return torch.where(ok, r, torch.zeros_like(r)), ok
 
 
+def _ray_jacobian(k, camera_model, uv, c2w, h=0.5):
+    """d ray / d pixel in WORLD coordinates, [..., 3, 2], by central differences of h pixels, and
+    whether all four neighbours are inside the image circle of the camera."""
+    columns, valid = [], None
+    for axis in range(2):
+        step = torch.zeros(2, dtype=uv.dtype, device=uv.device)
+        step[axis] = h
+        plus, v1 = pixel_rays(k, camera_model, uv + step)
+        minus, v2 = pixel_rays(k, camera_model, uv - step)
+        columns.append(torch.einsum("...ij,...j->...i", c2w[..., :3, :3], (plus - minus) / (2 * h)))
+        valid = v1 & v2 if valid is None else valid & v1 & v2
+    return torch.stack(columns, dim=-1), valid
+
+
+def sampson_residual(k_a, k_b, c2w_a, c2w_b, uv, camera_model, max_px=64.0):
+    """Tangent Sampson error per match in pixels, and the mask of matches that count. uv [..., 4].
+
+    r = |d_a . (t x d_b)| / |[J_a^T (t x d_b), J_b^T (d_a x t)]| with J = d ray / d pixel. The length
+    of t cancels. Matches whose epipolar plane is undefined (no baseline, or both rays along it) are
+    dropped."""
+    da, va = pixel_rays(k_a, camera_model, uv[..., :2])
+    db, vb = pixel_rays(k_b, camera_model, uv[..., 2:])
+    Ja, ja = _ray_jacobian(k_a, camera_model, uv[..., :2], c2w_a)
+    Jb, jb = _ray_jacobian(k_b, camera_model, uv[..., 2:], c2w_b)
+    da, db = _world(c2w_a, da), _world(c2w_b, db)
+    base = c2w_b[..., :3, 3] - c2w_a[..., :3, 3]
+    length = base.norm(dim=-1, keepdim=True)
+    t = base / length.clamp_min(EPS)
+    na, nb = torch.cross(t, db, dim=-1), torch.cross(da, t, dim=-1)
+    grad = torch.cat([torch.einsum("...ij,...i->...j", Ja, na), torch.einsum("...ij,...i->...j", Jb, nb)], dim=-1)
+    size = torch.sqrt((grad * grad).sum(-1) + EPS)
+    ok = va & vb & ja & jb & (length.squeeze(-1).detach() > 1e-6) & (size.detach() > 1e-5)
+    r = ((da * na).sum(-1).abs() / torch.where(ok, size, torch.ones_like(size))).clamp_max(max_px)
+    return torch.where(ok, r, torch.zeros_like(r)), ok
+
+
 def prd_residual(k_a, k_b, c2w_a, c2w_b, uv, camera_model, min_sin=0.01, max_px=64.0):
     """Projected ray distance in pixels: the closest point on ray a projected into view b against the
     matched pixel there, and the closest point on ray b into view a against its pixel, averaged.
@@ -268,6 +310,10 @@ def epipolar_losses(result, batch, config_epipolar, camera_model: str, step: int
             elif name == "prd":
                 r, ok = prd_residual(ka, kb, pose(ia, cfg["detach_pose"]), pose(ib, cfg["detach_pose"]), uv, camera_model,
                                      min_sin=float(cfg["min_ray_angle_sin"]), max_px=float(cfg["max_px"]))
+                wgt = wts * ok.float()
+            elif name == "sampson":
+                r, ok = sampson_residual(ka, kb, pose(ia, cfg["detach_pose"]), pose(ib, cfg["detach_pose"]), uv,
+                                         camera_model, max_px=float(cfg["max_px"]))
                 wgt = wts * ok.float()
             else:  # reprojection, needs the Gaussian centres of the input views
                 xyz = result.get("input_xyz_map")
