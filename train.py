@@ -52,6 +52,8 @@ def _parse_value(value: str) -> Any:
         return False
     if lowered in {"none", "null"}:
         return None
+    if value.startswith("["):  # a list, e.g. -s training.epipolar.sampson.ramp [2000,4000]
+        return yaml.safe_load(value)
     try:
         return int(value)
     except ValueError:

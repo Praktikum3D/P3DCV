@@ -70,3 +70,10 @@ def test_gradients_are_finite():
     r, ok = sampson_residual(k.expand(len(m), -1), k.expand(len(m), -1), a.float(), bb, m.float(), "eucm")
     r[ok].mean().backward()
     assert torch.isfinite(k.grad).all() and k.grad[4:].abs().min() > 0 and torch.isfinite(bb.grad).all()
+
+
+def test_ramp_can_be_set_on_the_command_line():
+    from train import _parse_value
+
+    assert _parse_value("[2000,4000]") == [2000, 4000]
+    assert _parse_value("0.02") == 0.02
