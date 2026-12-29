@@ -310,7 +310,7 @@ class CameraTartanAirDataset(TartanAirDataset):
         for attempt in range(self.max_resample_tries):
             traj_idx = index % len(self.trajectories) if attempt == 0 else int(np.random.randint(len(self.trajectories)))
             record = self.trajectories[traj_idx]
-            indices = self._select_views(len(record.frame_entries))
+            indices = self._select_views(len(record.frame_entries), traj_idx)
             if len(indices) < self.num_views:
                 continue
             return self._sample(traj_idx, record, indices, self.sampler.camera(index), "train")
@@ -375,6 +375,7 @@ class DL3DVCameraDataset(Dataset):
         scene = os.path.basename(os.path.dirname(scene_path)) or f"{scene_index:06d}"
         size = sample["image"].shape[-1]
         sample.update(fields)
+        sample.update(_aug_fields(camera))
         sample.update(
             {
                 "data_mask": torch.ones(sample["image"].shape[0], 1, sample["image"].shape[-2], size),

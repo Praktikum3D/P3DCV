@@ -285,6 +285,13 @@ def _assert_no_held_out_environments(records: Sequence[_TrajectoryRecord], data_
     )
 
 
+def rotation_angles_deg(c2w: np.ndarray) -> np.ndarray:
+    """[P3DCV-CURRICULUM] Pairwise rotation angles (degrees) between cameras, [n, n]."""
+    rot = c2w[:, :3, :3].astype(np.float64)
+    rel_trace = np.einsum("aji,bjk->abik", rot, rot).trace(axis1=2, axis2=3)
+    return np.degrees(np.arccos(np.clip((rel_trace - 1.0) * 0.5, -1.0, 1.0)))
+
+
 class TartanAirDataset(Dataset):
     """PyTorch dataset for TartanAir V2 trajectories (pinhole or fisheye).
 
@@ -733,7 +740,7 @@ class TartanAirDataset(Dataset):
             pixels[view, : len(order)] = torch.from_numpy(np.ascontiguousarray(mapped[order]))
         return {"line_pixels": pixels, "line_count": counts}
 
-    def _select_views(self, num_frames: int) -> List[int]:
+    def _select_views(self, num_frames: int, traj_idx: Optional[int] = None) -> List[int]:
         if num_frames < self.num_views:
             return []
 
@@ -750,7 +757,81 @@ class TartanAirDataset(Dataset):
         if selector_type == "two_frame":
             return self._select_two_frame(num_frames)
 
+        if selector_type == "angle":  # the frame selection of the group training mix, reads the poses
+            return self._select_angle(num_frames, traj_idx, self.view_selector, random)
+
         raise ValueError(f"Unsupported view_selector.type for TartanAir: {selector_type!r}")
+
+    def _select_angle(self, num_frames: int, traj_idx: int, sel: Dict[str, Any], rng) -> List[int]:
+        """[P3DCV-CURRICULUM] num_views frames from a window of min..max_frame_dist
+        frames whose largest pairwise rotation angle lies in [min_angle_deg,
+        max_angle_deg]. The window end is pulled in (down to num_views - 1 frames)
+        until the angle fits. If no window fits after `tries` attempts, the window
+        closest to the range is used (largest pairwise angle nearest to
+        [min_angle_deg, max_angle_deg]), unless `strict: true`, which returns [] so
+        that __getitem__ tries another trajectory."""
+        n_views = self.num_views
+        min_fd = max(n_views - 1, int(sel.get("min_frame_dist", n_views - 1)))
+        max_fd = min(max(min_fd, int(sel.get("max_frame_dist", min_fd))), num_frames - 1)
+        if max_fd < n_views - 1:
+            return []
+        min_fd = min(min_fd, max_fd)
+        max_angle = float(sel.get("max_angle_deg", 180.0))
+        min_angle = float(sel.get("min_angle_deg", 0.0))
+        c2w = self._load_poses(traj_idx)
+        best = None  # (violation in degrees, start, end offset)
+        for _ in range(int(sel.get("tries", 10))):
+            frame_dist = rng.randint(min_fd, max_fd)
+            start = rng.randint(0, num_frames - 1 - frame_dist)
+            ang = rotation_angles_deg(c2w[start : start + frame_dist + 1])
+            # running max of the pairwise angle of the window [start, start + e]
+            running = np.maximum.accumulate(np.tril(ang).max(axis=1))
+            ends = [e for e in range(n_views - 1, len(ang)) if min_angle <= running[e] <= max_angle]
+            if ends:
+                return self._window_indices(start, start + ends[-1], rng)
+            violation = np.maximum(running[n_views - 1 :] - max_angle, min_angle - running[n_views - 1 :])
+            e = int(np.argmin(violation))
+            if best is None or violation[e] < best[0]:
+                best = (float(violation[e]), start, e + n_views - 1)
+        # Random windows missed (fast camera motion, e.g. Data_hard): search every
+        # start for the shortest window (num_views consecutive frames) that fits,
+        # pick one at random and extend it as far as the angle allows.
+        tight = self._tight_window_angles(traj_idx)
+        ok = np.flatnonzero((tight >= min_angle) & (tight <= max_angle)) if len(tight) else []
+        if len(ok):
+            start = int(ok[rng.randrange(len(ok))])
+            stop = min(num_frames - 1, start + max_fd)
+            ang = rotation_angles_deg(c2w[start : stop + 1])
+            running = np.maximum.accumulate(np.tril(ang).max(axis=1))
+            ends = [e for e in range(n_views - 1, len(ang)) if min_angle <= running[e] <= max_angle]
+            return self._window_indices(start, start + ends[-1], rng)
+        if bool(sel.get("strict", False)):
+            return []
+        if len(tight):  # nothing fits anywhere: the closest shortest window
+            violation = np.maximum(tight - max_angle, min_angle - tight)
+            close = np.flatnonzero(violation <= violation.min() + 1e-6)
+            start = int(close[rng.randrange(len(close))])
+            return self._window_indices(start, start + n_views - 1, rng)
+        return [] if best is None else self._window_indices(best[1], best[1] + best[2], rng)
+
+    def _tight_window_angles(self, traj_idx: int) -> np.ndarray:
+        """[P3DCV-CURRICULUM] For every start frame, the largest pairwise rotation
+        angle of the num_views consecutive frames from there (cached per trajectory)."""
+        cache = self.__dict__.setdefault("_tight_cache", {})
+        if traj_idx not in cache:
+            c2w = self._load_poses(traj_idx)
+            n, k = len(c2w), self.num_views
+            cache[traj_idx] = np.array(
+                [rotation_angles_deg(c2w[s : s + k]).max() for s in range(max(0, n - k + 1))], dtype=np.float32
+            )
+        return cache[traj_idx]
+
+    def _window_indices(self, start: int, end: int, rng) -> List[int]:
+        middle = sorted(rng.sample(range(start + 1, end), self.num_views - 2))
+        indices = [start, *middle, end]
+        if self.random_shuffle:
+            rng.shuffle(indices)
+        return indices
 
     def _select_two_frame(self, num_frames: int) -> List[int]:
         use_curriculum = bool(self.view_selector.get("use_curriculum", False))
@@ -797,7 +878,7 @@ class TartanAirDataset(Dataset):
                 else random.randrange(len(self.trajectories))
             )
             record = self.trajectories[traj_idx]
-            indices = self._select_views(len(record.frame_entries))
+            indices = self._select_views(len(record.frame_entries), traj_idx)
             if len(indices) < self.num_views:
                 continue
 

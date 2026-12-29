@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from easydict import EasyDict as edict
 from torch.utils.data import Dataset
 
 from training.camera_augmentation import DEFAULT_SUPERSAMPLE
-from training.camera_dataset import CameraTartanAirDataset
+from training.camera_dataset import CameraTartanAirDataset, DL3DVCameraDataset
 from training.dl3dv_dataset import DL3DVDataset
 from training.line_detection import DEFAULT_MAX_COUNT, DEFAULT_MIN_LENGTH, DEFAULT_NUM_SAMPLES
+from training.mixed_dataset import MixedDataset
 from training.tartanair_dataset import DEFAULT_LINE_NATIVE_SIZE, TartanAirDataset
 
 
@@ -104,6 +106,39 @@ def build_dataset(config: edict, *, split: str) -> Dataset[Any]:
             line_detect_native=bool(dataset.get("line_detect_native", True)),
             line_native_size=int(dataset.get("line_native_size", DEFAULT_LINE_NATIVE_SIZE)),
             line_cache_dir=dataset.get("line_cache_dir"),
+        )
+
+    if dataset_name == "mixed":
+        # dataset.mix: {<source>: {weight: w, <the dataset keys of that source>}}, the same format as
+        # colin-gt-reproj, so both camera heads train on the same mix.
+        mix = dataset.get("mix") or {}
+        if not mix:
+            raise ValueError("config.dataset.mix is required for dataset.name: mixed")
+        sources, weights = {}, {}
+        for source, entry in mix.items():
+            entry = dict(entry)
+            weights[source] = float(entry.pop("weight", 1.0))
+            entry.setdefault("name", source)
+            entry.setdefault("source_name", source)
+            sub_config = copy.deepcopy(config)
+            own_selector = entry.pop("view_selector", None)
+            if own_selector:
+                sub_config.training.view_selector = edict(dict(own_selector))
+            sub_config.dataset = edict(entry)
+            sources[source] = build_dataset(sub_config, split=split)
+        return MixedDataset(
+            sources,
+            weights,
+            seed=int(dataset.get("mix_seed", 0)),
+            correspondences=dataset.get("correspondences") if split == "train" else None,
+        )
+
+    if dataset_name == "dl3dv_cameras":
+        # DL3DV with the batch fields of the group loader, so it can be mixed with tartanair_cameras.
+        sub_config = copy.deepcopy(config)
+        sub_config.dataset = edict({**dict(dataset), "name": "dl3dv"})
+        return DL3DVCameraDataset(
+            build_dataset(sub_config, split=split), source_name=str(dataset.get("source_name", "dl3dv"))
         )
 
     if dataset_name == "tartanair_cameras":
