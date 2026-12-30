@@ -526,6 +526,15 @@ class ERayZer(nn.Module):
                     # Exactly 1.0 and detached from the head, which makes the camera the plain UCM.
                     beta = torch.ones_like(beta)
                 pred_fxfycxcy = torch.cat([pred_fxfycxcy, beta[:, None].expand(-1, v_all, -1).to(pred_fxfycxcy)], dim=-1)
+        # Build the scene with a camera and poses from outside (scripts/rebuild_val.py), both [b, v_all, ...]
+        # and laid out like the predictions. This is the last place that writes them, so the input rays,
+        # the Gaussians and the target render all follow. Kept in float32, bf16 would round the focal length.
+        if data.get("fxfycxcy_override") is not None:
+            assert data["fxfycxcy_override"].shape == pred_fxfycxcy.shape
+            pred_fxfycxcy = data["fxfycxcy_override"].float()
+        if data.get("c2w_override") is not None:
+            assert data["c2w_override"].shape == pred_c2w.shape
+            pred_c2w = data["c2w_override"].float()
         if iter < self.freeze_focal_steps:
             pred_fxfycxcy = pred_fxfycxcy.detach()
         normalized = True
