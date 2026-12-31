@@ -25,6 +25,7 @@ from erayzer_core.model.utils_gaussian import UCM_MODELS, camera_theta, loss_ren
 from training.camera_augmentation import MODEL_CODES
 from training.datasets import build_dataset as build_config_dataset
 from training.epipolar_losses import epipolar_losses
+from training.self_refine import self_refine_loss
 from training.line_geometry import DEFAULT_TRIM, plumbline_residual_mean
 
 
@@ -523,6 +524,11 @@ def compute_loss(result: edict, batch: Dict[str, torch.Tensor], config: edict, l
     if epi is not None:
         loss = loss + epi["total"].to(loss.dtype)
         epi_stats = {f"epi_{k}": v.detach() for k, v in epi.items()}
+    # training.self_refine (training/self_refine.py): off unless it has a positive weight
+    teacher = self_refine_loss(result, batch, config.training.get("self_refine"), camera_model, step)
+    if teacher is not None:
+        loss = loss + teacher["total"].to(loss.dtype)
+        epi_stats.update({f"epi_teacher_{k}": v.detach() for k, v in teacher.items()})
     psnr = -10.0 * torch.log10(mse.clamp_min(1e-8))
     return edict(
         **epi_stats,
